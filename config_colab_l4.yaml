@@ -186,7 +186,9 @@ runtime:
   shard_min_mb: 256
   shard_max_mb: 512
   max_buffered_rgb_items: 192
-  prefetch_queue_size: 64
+  prefetch_queue_size: 128
+  prefetch_per_source: 24
+  decode_workers: 8
   shuffle_seed: 42
   flush_tail_on_shutdown: false
 

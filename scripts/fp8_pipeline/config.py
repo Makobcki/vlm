@@ -53,6 +53,8 @@ class RuntimeConfig:
     shard_max_mb: int = 512
     max_buffered_rgb_items: int = 64
     prefetch_queue_size: int = 64
+    prefetch_per_source: int = 0
+    decode_workers: int = 2
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
     save_dino_1024: bool = False
@@ -213,6 +215,8 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         shard_max_mb=int(rt.get("shard_max_mb", 512)),
         max_buffered_rgb_items=int(rt.get("max_buffered_rgb_items", 64)),
         prefetch_queue_size=int(rt.get("prefetch_queue_size", 64)),
+        prefetch_per_source=max(0, int(rt.get("prefetch_per_source", 0))),
+        decode_workers=max(1, int(rt.get("decode_workers", 2))),
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
         save_dino_1024=bool(tc.get("save_dino_1024", False)),

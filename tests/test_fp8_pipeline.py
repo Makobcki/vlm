@@ -44,14 +44,18 @@ from fp8_pipeline.encoders import (  # noqa: E402
 from fp8_pipeline.filtering import BooruRecord, filter_booru_records  # noqa: E402
 from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn, quantize_fp8_e4m3fn  # noqa: E402
 from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stats  # noqa: E402
-from fp8_pipeline.orchestrator import run_streaming_pipeline  # noqa: E402
+from fp8_pipeline.orchestrator import _PrefetchProducer, run_streaming_pipeline  # noqa: E402
 from fp8_pipeline.packing import (  # noqa: E402
     EncodedSample,
     pack_samples_to_bytesio,
     read_webdataset_shard,
 )
 from fp8_pipeline.pca import FrozenDinoPCA, StreamingDinoPCABuilder, require_dino_pca  # noqa: E402
-from fp8_pipeline.sources import RawStreamSample, ResumableHTTPStream  # noqa: E402
+from fp8_pipeline.sources import (  # noqa: E402
+    RawStreamSample,
+    ResumableHTTPStream,
+    interleave_weighted_sources,
+)
 from fp8_pipeline.state import PipelineStateDB, build_metadata_parquet_bytes  # noqa: E402
 from fp8_pipeline.text_format import (  # noqa: E402
     format_booru_prompt,
@@ -691,13 +695,18 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert cfg_8g.runtime.vram_ceiling_gb == 6.5
     assert cfg_8g.runtime.batch_size_512 == 8
     assert cfg_8g.runtime.batch_size_1024 == 2
+    assert cfg_8g.runtime.prefetch_queue_size == 64
+    assert cfg_8g.runtime.prefetch_per_source == 0
+    assert cfg_8g.runtime.decode_workers == 2
     assert cfg_8g.state_sync.enabled is False
 
     cfg_l4 = load_config(ROOT / "config_colab_l4.yaml")
     assert cfg_l4.runtime.vram_ceiling_gb == 21.0
     assert cfg_l4.runtime.batch_size_512 == 24
     assert cfg_l4.runtime.batch_size_1024 == 6
-    assert cfg_l4.runtime.prefetch_queue_size == 64
+    assert cfg_l4.runtime.prefetch_queue_size == 128
+    assert cfg_l4.runtime.prefetch_per_source == 24
+    assert cfg_l4.runtime.decode_workers == 8
     assert cfg_l4.state_sync.enabled is True
 
     nb_path = ROOT / "colab" / "colab_l4_pipeline.ipynb"
@@ -1059,3 +1068,205 @@ def test_daily_limit_triggers_final_state_push_and_live_smoke_helper(tmp_path: P
         )
     assert push_count == 1
     assert uploader.remote_state_path("state.db") in remote_fs
+
+
+def test_parallel_interleave_weighted_sources_proportions_shutdown_and_errors() -> None:
+    """Verify parallel per-source reader threads keep ratios, avoid stalls, stop & propagate."""
+
+    def _sample(src: str, idx: int) -> RawStreamSample:
+        return RawStreamSample(
+            sample_uid=f"base:{src}:{idx}",
+            orig_id=str(idx),
+            source=src,
+            pool="base",
+            raw_bytes=b"",
+            width=512,
+            height=512,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="",
+            formatted_caption_512="",
+        )
+
+    # 1. Proportions check with fast bounded queues
+    def _gen(src: str, n: int):
+        for i in range(n):
+            yield _sample(src, i)
+
+    out = list(
+        interleave_weighted_sources(
+            {"a": _gen("a", 400), "b": _gen("b", 400)},
+            {"a": 0.75, "b": 0.25},
+            seed=123,
+            prefetch_per_source=16,
+        )
+    )
+    assert len(out) == 800
+    first_300 = [s.source for s in out[:300]]
+    ratio_a = first_300.count("a") / len(first_300)
+    assert 0.55 <= ratio_a <= 0.90, f"unexpected ratio_a={ratio_a:.3f}"
+
+    # 2. Non-blocking failover when one source stalls + clean shutdown on early close
+    release_slow = threading.Event()
+    closed_flags: set[str] = set()
+
+    def _slow_gen():
+        try:
+            yield _sample("slow", 0)
+            release_slow.wait(timeout=2.0)
+            for i in range(1, 50):
+                yield _sample("slow", i)
+        finally:
+            closed_flags.add("slow")
+
+    def _fast_gen():
+        try:
+            for i in range(50):
+                yield _sample("fast", i)
+        finally:
+            closed_flags.add("fast")
+
+    base_threads = {t.name for t in threading.enumerate() if t.name.startswith("src-prefetch-")}
+    gen_par = interleave_weighted_sources(
+        {"slow": _slow_gen(), "fast": _fast_gen()},
+        {"slow": 0.9, "fast": 0.1},
+        seed=7,
+        prefetch_per_source=4,
+    )
+    t0 = time.monotonic()
+    got = [next(gen_par) for _ in range(15)]
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"fast source stalled behind slow source: {elapsed:.2f}s"
+    assert any(s.source == "fast" for s in got)
+    release_slow.set()
+    gen_par.close()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        alive = {t.name for t in threading.enumerate() if t.name.startswith("src-prefetch-")}
+        if alive == base_threads:
+            break
+        time.sleep(0.02)
+    assert closed_flags == {"slow", "fast"}
+    assert {
+        t.name for t in threading.enumerate() if t.name.startswith("src-prefetch-")
+    } == base_threads
+
+    # 3. Error propagation + sibling reader cleanup
+    err_closed: set[str] = set()
+
+    def _bad_gen():
+        try:
+            yield _sample("bad", 0)
+            raise RuntimeError("source boom")
+        finally:
+            err_closed.add("bad")
+
+    def _infinite_gen():
+        try:
+            i = 0
+            while True:
+                yield _sample("ok", i)
+                i += 1
+        finally:
+            err_closed.add("ok")
+
+    with pytest.raises(RuntimeError, match="source boom"):
+        list(
+            interleave_weighted_sources(
+                {"bad": _bad_gen(), "ok": _infinite_gen()},
+                {"bad": 0.5, "ok": 0.5},
+                seed=9,
+                prefetch_per_source=4,
+            )
+        )
+    assert err_closed == {"bad", "ok"}
+
+
+def test_multithreaded_prefetch_producer_pool_and_thread_local_tokenizer(tmp_path: Path) -> None:
+    """Verify coordinator-only SQLite dedup, worker pool decode, and per-worker tokenizer clone."""
+    arr = np.full((512, 512, 3), 120, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    samples = [
+        RawStreamSample(
+            sample_uid=f"base:mt:{i}",
+            orig_id=str(i),
+            source="mt_src",
+            pool="base",
+            raw_bytes=png_bytes,
+            width=512,
+            height=512,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption=f"tag_{i}",
+            formatted_caption_512="",
+            format_fn_512=lambda tc, _i=i: f"fmt {_i} len={tc(f'tok_{_i}')}",
+        )
+        for i in range(16)
+    ]
+
+    db_tids: set[int] = set()
+    clone_tids: list[int] = []
+    clone_lock = threading.Lock()
+
+    class _TrackingStateDB:
+        def is_sample_complete(self, sample_uid: str, require_1024: bool = False) -> bool:
+            db_tids.add(threading.get_ident())
+            return sample_uid.endswith(":0")
+
+    def _clone_tok() -> object:
+        tid = threading.get_ident()
+        with clone_lock:
+            clone_tids.append(tid)
+
+        class _FakeTok:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                time.sleep(0.01)
+                return list(range(len(text.split())))
+
+        return _FakeTok()
+
+    stop_event = threading.Event()
+    producer = _PrefetchProducer(
+        stream=iter(samples),
+        state_db=_TrackingStateDB(),  # type: ignore[arg-type]
+        resolutions=[512],
+        require_1024=False,
+        max_l512=64,
+        max_l1024=64,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=stop_event,
+        queue_size=8,
+        pool_name="base",
+        decode_workers=4,
+        tokenizer_factory=_clone_tok,
+    )
+    collected = []
+    try:
+        while True:
+            producer.check_error()
+            item = producer.queue.get(timeout=5.0)
+            if item is None:
+                producer.check_error()
+                break
+            collected.extend(item)
+    finally:
+        producer.stop_and_join()
+
+    # Sample 0 was filtered out by coordinator SQLite dedup.
+    assert len(collected) == 15
+    assert all(it.sample.sample_uid != "base:mt:0" for it in collected)
+    # SQLite dedup ran strictly on a single coordinator thread.
+    assert len(db_tids) == 1
+    # Tokenizer cloned at most once per worker thread, and multiple workers were utilized.
+    assert len(clone_tids) == len(set(clone_tids))
+    assert 1 <= len(clone_tids) <= 4
+    # Deferred formatting ran and cleared closures + raw bytes.
+    assert all(it.prompt.startswith("fmt ") and "len=1" in it.prompt for it in collected)
+    assert all(it.sample.raw_bytes == b"" for it in collected)
+    assert all(it.sample.format_fn_512 is None for it in collected)

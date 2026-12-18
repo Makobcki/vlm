@@ -9,8 +9,10 @@ import io
 import json
 import logging
 import math
+import queue
 import random
 import tarfile
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -296,6 +298,8 @@ class RawStreamSample:
     formatted_caption_512: str
     formatted_caption_1024: str = ""
     archive_name: str = ""
+    format_fn_512: Callable[[Callable[[str], int]], str] | None = None
+    format_fn_1024: Callable[[Callable[[str], int]], str] | None = None
 
 
 def _extract_year(ts: Any) -> int:
@@ -511,9 +515,7 @@ def build_danbooru_index_parquet(
                 break
 
         if writer is None:
-            empty_schema = schema_out or pa.schema(
-                [pf.schema_arrow.field(c) for c in present]
-            )
+            empty_schema = schema_out or pa.schema([pf.schema_arrow.field(c) for c in present])
             empty_tbl = empty_schema.empty_table()
             writer = pq.ParquetWriter(tmp_path, empty_schema, compression="zstd")
             writer.write_table(empty_tbl)
@@ -708,6 +710,45 @@ def _update_stream_stats(
     stats_out["hit_rate"] = (tot_m / tot_s) if tot_s > 0 else 0.0
 
 
+def _make_booru_formatter(
+    rec: BooruRecord,
+    max_tokens: int,
+    seed: int,
+    source_name: str,
+    pid: int,
+) -> Callable[[Callable[[str], int]], str]:
+    """Create a deferred booru prompt formatter capturing immutable sample values."""
+
+    def _format(tok_counter: Callable[[str], int]) -> str:
+        sample_rng = random.Random(hash((seed, source_name, pid)))
+        return format_booru_prompt(rec, max_tokens, sample_rng, tok_counter)
+
+    return _format
+
+
+def _make_vlm_formatter(
+    caption: str,
+    max_tokens: int,
+    cliche_strip_prob: float,
+    seed: int,
+    source_name: str,
+    item_key: tuple[str, ...],
+) -> Callable[[Callable[[str], int]], str]:
+    """Create a deferred VLM caption formatter capturing immutable sample values."""
+
+    def _format(tok_counter: Callable[[str], int]) -> str:
+        sample_rng = random.Random(hash((seed, source_name, *item_key)))
+        return format_vlm_caption(
+            caption,
+            max_tokens=max_tokens,
+            rng=sample_rng,
+            cliche_strip_prob=cliche_strip_prob,
+            token_counter=tok_counter,
+        )
+
+    return _format
+
+
 def _stream_booru_bucket_archive(
     repo_id: str,
     tar_rel: str,
@@ -723,6 +764,7 @@ def _stream_booru_bucket_archive(
     seed: int,
     stats_out: dict[str, Any] | None = None,
     miss_warn_interval: int = 1000,
+    defer_formatting: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Stream one booru `.tar` archive with per-archive hit-rate & consecutive-miss logging."""
     scanned = 0
@@ -843,19 +885,35 @@ def _stream_booru_bucket_archive(
                         matched,
                         yielded,
                     )
-                    sample_rng = random.Random(hash((seed, source_name, pid)))
                     orig_cap = ", ".join(rec.tags_general + rec.tags_character + rec.tags_artist)
-                    fmt_512 = format_booru_prompt(rec, max_text_len_512, sample_rng, tok_counter)
-                    fmt_1024 = (
-                        format_booru_prompt(
-                            rec,
-                            max_text_len_1024,
-                            random.Random(hash((seed, source_name, pid))),
-                            tok_counter,
+                    if defer_formatting:
+                        fmt_512 = ""
+                        fmt_1024 = ""
+                        fn_512: Callable[[Callable[[str], int]], str] | None = (
+                            _make_booru_formatter(rec, max_text_len_512, seed, source_name, pid)
                         )
-                        if pool == "golden"
-                        else ""
-                    )
+                        fn_1024: Callable[[Callable[[str], int]], str] | None = (
+                            _make_booru_formatter(rec, max_text_len_1024, seed, source_name, pid)
+                            if pool == "golden"
+                            else None
+                        )
+                    else:
+                        sample_rng = random.Random(hash((seed, source_name, pid)))
+                        fmt_512 = format_booru_prompt(
+                            rec, max_text_len_512, sample_rng, tok_counter
+                        )
+                        fmt_1024 = (
+                            format_booru_prompt(
+                                rec,
+                                max_text_len_1024,
+                                random.Random(hash((seed, source_name, pid))),
+                                tok_counter,
+                            )
+                            if pool == "golden"
+                            else ""
+                        )
+                        fn_512 = None
+                        fn_1024 = None
                     yield RawStreamSample(
                         sample_uid=f"{pool}:{source_name}:{pid}",
                         orig_id=str(pid),
@@ -871,6 +929,8 @@ def _stream_booru_bucket_archive(
                         formatted_caption_512=fmt_512,
                         formatted_caption_1024=fmt_1024,
                         archive_name=tar_rel,
+                        format_fn_512=fn_512,
+                        format_fn_1024=fn_1024,
                     )
     finally:
         _update_stream_stats(
@@ -915,6 +975,7 @@ def stream_booru_tar_source(
     target_buckets: list[int] | tuple[int, ...] | None = None,
     bucket_batch_size: int = 25,
     stats_out: dict[str, Any] | None = None,
+    defer_formatting: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Filter cached Parquet metadata aligned to `.tar` buckets, then HTTP-stream (`mode='r|'`).
 
@@ -929,9 +990,7 @@ def stream_booru_tar_source(
         5+ GB RAM spikes.
     """
     completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
-    completed_buckets = {
-        b for b in range(1000) if tar_pattern.format(bucket=b) in completed
-    }
+    completed_buckets = {b for b in range(1000) if tar_pattern.format(bucket=b) in completed}
     tok_counter = make_token_counter(tokenizer)
     is_danbooru = "danbooru" in source_name.lower() or "posts-snapshot" in metadata_file.lower()
 
@@ -1080,6 +1139,7 @@ def stream_booru_tar_source(
                     tok_counter=tok_counter,
                     seed=seed,
                     stats_out=stats_out,
+                    defer_formatting=defer_formatting,
                 )
                 if on_archive_finished is not None:
                     on_archive_finished(pool, source_name, tar_rel)
@@ -1140,6 +1200,7 @@ def stream_booru_tar_source(
             tok_counter=tok_counter,
             seed=seed,
             stats_out=stats_out,
+            defer_formatting=defer_formatting,
         )
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
@@ -1172,6 +1233,7 @@ def stream_hf_webdataset_tar_source(
     on_archive_finished: Callable[[str, str, str], None] | None = None,
     tokenizer: Any | None = None,
     seed: int = 42,
+    defer_formatting: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Zero-disk forward streaming (`tarfile mode='r|'`) of WebDataset `.tar` shards from HF Hub.
 
@@ -1207,25 +1269,42 @@ def stream_hf_webdataset_tar_source(
             return None
         img.close()
 
-        sample_rng = random.Random(hash((seed, source_name, tar_rel, key)))
-        fmt_512 = format_vlm_caption(
-            caption,
-            max_tokens=max_text_len_512,
-            rng=sample_rng,
-            cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
-            token_counter=tok_counter,
-        )
-        fmt_1024 = (
-            format_vlm_caption(
+        if defer_formatting:
+            fmt_512 = ""
+            fmt_1024 = ""
+            prob = cfg.filters.vlm_cliche_strip_prob
+            fn_512: Callable[[Callable[[str], int]], str] | None = _make_vlm_formatter(
+                caption, max_text_len_512, prob, seed, source_name, (tar_rel, key)
+            )
+            fn_1024: Callable[[Callable[[str], int]], str] | None = (
+                _make_vlm_formatter(
+                    caption, max_text_len_1024, prob, seed, source_name, (tar_rel, key)
+                )
+                if pool == "golden"
+                else None
+            )
+        else:
+            sample_rng = random.Random(hash((seed, source_name, tar_rel, key)))
+            fmt_512 = format_vlm_caption(
                 caption,
-                max_tokens=max_text_len_1024,
-                rng=random.Random(hash((seed, source_name, tar_rel, key))),
+                max_tokens=max_text_len_512,
+                rng=sample_rng,
                 cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
                 token_counter=tok_counter,
             )
-            if pool == "golden"
-            else ""
-        )
+            fmt_1024 = (
+                format_vlm_caption(
+                    caption,
+                    max_tokens=max_text_len_1024,
+                    rng=random.Random(hash((seed, source_name, tar_rel, key))),
+                    cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                    token_counter=tok_counter,
+                )
+                if pool == "golden"
+                else ""
+            )
+            fn_512 = None
+            fn_1024 = None
         orig_id = f"{Path(tar_rel).stem}_{key.replace('/', '_')}"
         return RawStreamSample(
             sample_uid=f"{pool}:{source_name}:{orig_id}",
@@ -1242,6 +1321,8 @@ def stream_hf_webdataset_tar_source(
             formatted_caption_512=fmt_512,
             formatted_caption_1024=fmt_1024,
             archive_name=tar_rel,
+            format_fn_512=fn_512,
+            format_fn_1024=fn_1024,
         )
 
     for tar_rel in tar_files:
@@ -1303,6 +1384,7 @@ def stream_hf_parquet_image_source(
     on_archive_finished: Callable[[str, str, str], None] | None = None,
     tokenizer: Any | None = None,
     seed: int = 42,
+    defer_formatting: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Stream remote HF Parquet image-caption shards row-group by row-group (zero local files)."""
     api = HfApi(token=cfg.env.hf_token)
@@ -1363,25 +1445,42 @@ def stream_hf_parquet_image_source(
                     orig_id = (
                         str(raw_id) if raw_id is not None else f"{Path(pq_rel).stem}_{row_idx}"
                     )
-                    sample_rng = random.Random(hash((seed, source_name, orig_id)))
-                    fmt_512 = format_vlm_caption(
-                        caption,
-                        max_tokens=max_text_len_512,
-                        rng=sample_rng,
-                        cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
-                        token_counter=tok_counter,
-                    )
-                    fmt_1024 = (
-                        format_vlm_caption(
+                    if defer_formatting:
+                        fmt_512 = ""
+                        fmt_1024 = ""
+                        prob = cfg.filters.vlm_cliche_strip_prob
+                        fn_512: Callable[[Callable[[str], int]], str] | None = _make_vlm_formatter(
+                            caption, max_text_len_512, prob, seed, source_name, (orig_id,)
+                        )
+                        fn_1024: Callable[[Callable[[str], int]], str] | None = (
+                            _make_vlm_formatter(
+                                caption, max_text_len_1024, prob, seed, source_name, (orig_id,)
+                            )
+                            if pool == "golden"
+                            else None
+                        )
+                    else:
+                        sample_rng = random.Random(hash((seed, source_name, orig_id)))
+                        fmt_512 = format_vlm_caption(
                             caption,
-                            max_tokens=max_text_len_1024,
-                            rng=random.Random(hash((seed, source_name, orig_id))),
+                            max_tokens=max_text_len_512,
+                            rng=sample_rng,
                             cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
                             token_counter=tok_counter,
                         )
-                        if pool == "golden"
-                        else ""
-                    )
+                        fmt_1024 = (
+                            format_vlm_caption(
+                                caption,
+                                max_tokens=max_text_len_1024,
+                                rng=random.Random(hash((seed, source_name, orig_id))),
+                                cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                                token_counter=tok_counter,
+                            )
+                            if pool == "golden"
+                            else ""
+                        )
+                        fn_512 = None
+                        fn_1024 = None
                     yield RawStreamSample(
                         sample_uid=f"{pool}:{source_name}:{orig_id}",
                         orig_id=orig_id,
@@ -1397,6 +1496,8 @@ def stream_hf_parquet_image_source(
                         formatted_caption_512=fmt_512,
                         formatted_caption_1024=fmt_1024,
                         archive_name=pq_rel,
+                        format_fn_512=fn_512,
+                        format_fn_1024=fn_1024,
                     )
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, pq_rel)
@@ -1472,6 +1573,7 @@ def build_pool_stream_iterators(
     tokenizer: Any | None = None,
     seed: int = 42,
     max_booru_candidates: int | None = None,
+    defer_formatting: bool = False,
 ) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
@@ -1505,6 +1607,7 @@ def build_pool_stream_iterators(
                 tokenizer=tokenizer,
                 seed=seed,
                 max_candidates=max_booru_candidates,
+                defer_formatting=defer_formatting,
             )
         if "anime_vlm" in weights:
             sub_iters = [
@@ -1521,6 +1624,7 @@ def build_pool_stream_iterators(
                     on_archive_finished=on_archive_finished,
                     tokenizer=tokenizer,
                     seed=seed + idx,
+                    defer_formatting=defer_formatting,
                 )
                 for idx, entry in enumerate(srcs["anime_vlm"])
             ]
@@ -1540,6 +1644,7 @@ def build_pool_stream_iterators(
                     on_archive_finished=on_archive_finished,
                     tokenizer=tokenizer,
                     seed=seed + 10 + idx,
+                    defer_formatting=defer_formatting,
                 )
                 for idx, entry in enumerate(srcs["real_photo"])
             ]
@@ -1559,6 +1664,7 @@ def build_pool_stream_iterators(
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 20,
+                defer_formatting=defer_formatting,
             )
         return iters, weights
 
@@ -1594,6 +1700,7 @@ def build_pool_stream_iterators(
                 tokenizer=tokenizer,
                 seed=seed + 100,
                 max_candidates=max_booru_candidates,
+                defer_formatting=defer_formatting,
             )
         if "yandere2026" in weights:
             yc = srcs["yandere2026"]
@@ -1615,6 +1722,7 @@ def build_pool_stream_iterators(
                 tokenizer=tokenizer,
                 seed=seed + 101,
                 max_candidates=max_booru_candidates,
+                defer_formatting=defer_formatting,
             )
         if "curated_danbooru_2026" in weights:
             cc = srcs["curated_danbooru_2026"]
@@ -1631,6 +1739,7 @@ def build_pool_stream_iterators(
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 102,
+                defer_formatting=defer_formatting,
             )
         if "highres_art" in weights:
             sub_iters = [
@@ -1647,6 +1756,7 @@ def build_pool_stream_iterators(
                     on_archive_finished=on_archive_finished,
                     tokenizer=tokenizer,
                     seed=seed + 110 + idx,
+                    defer_formatting=defer_formatting,
                 )
                 for idx, entry in enumerate(srcs["highres_art"])
             ]
@@ -1666,6 +1776,7 @@ def build_pool_stream_iterators(
                     on_archive_finished=on_archive_finished,
                     tokenizer=tokenizer,
                     seed=seed + 120 + idx,
+                    defer_formatting=defer_formatting,
                 )
                 for idx, entry in enumerate(srcs["highres_photo"])
             ]
@@ -1688,19 +1799,155 @@ def _round_robin_iters(iters: list[Iterator[RawStreamSample]]) -> Iterator[RawSt
         active = next_active
 
 
+_SOURCE_EOF = object()
+
+
+@dataclass(frozen=True)
+class _SourceError:
+    exc: BaseException
+
+
+def _put_source_control(
+    src_q: queue.Queue[Any],
+    sentinel: Any,
+    stop_event: threading.Event,
+) -> None:
+    """Enqueue EOF/error sentinel without deadlocking if the source queue is full."""
+    while True:
+        try:
+            src_q.put(sentinel, timeout=0.05)
+            return
+        except queue.Full:
+            if stop_event.is_set():
+                try:
+                    src_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    src_q.put_nowait(sentinel)
+                except queue.Full:
+                    pass
+                return
+
+
 def interleave_weighted_sources(
     iters: dict[str, Iterator[RawStreamSample]],
     weights: dict[str, float],
     seed: int = 42,
+    prefetch_per_source: int = 0,
 ) -> Iterator[RawStreamSample]:
-    """Yield samples across active sources proportionally to their configured mix weights."""
+    """Yield samples across active sources proportionally to their configured mix weights.
+
+    When `prefetch_per_source > 0`, launches one lightweight daemon reader thread per active
+    source backed by a bounded `Queue(maxsize=prefetch_per_source)`. While one source blocks on
+    HTTP Range reads or skipped `.tar` entries, the remaining sources keep buffering and can be
+    consumed immediately via non-blocking failover.
+    """
     rng = random.Random(seed)
-    active = dict(iters)
-    while active:
-        names = list(active.keys())
-        probs = [weights.get(n, 1.0) for n in names]
-        chosen = rng.choices(names, weights=probs, k=1)[0]
+    if prefetch_per_source <= 0:
+        active = dict(iters)
+        while active:
+            names = list(active.keys())
+            probs = [weights.get(n, 1.0) for n in names]
+            chosen = rng.choices(names, weights=probs, k=1)[0]
+            try:
+                yield next(active[chosen])
+            except StopIteration:
+                del active[chosen]
+        return
+
+    if not iters:
+        return
+
+    q_cap = max(1, int(prefetch_per_source))
+    stop_event = threading.Event()
+    queues: dict[str, queue.Queue[Any]] = {}
+    threads: list[threading.Thread] = []
+
+    def _reader_worker(
+        src_name: str,
+        src_it: Iterator[RawStreamSample],
+        src_q: queue.Queue[Any],
+    ) -> None:
         try:
-            yield next(active[chosen])
-        except StopIteration:
-            del active[chosen]
+            for item in src_it:
+                while not stop_event.is_set():
+                    try:
+                        src_q.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if stop_event.is_set():
+                    break
+        except BaseException as exc:
+            _put_source_control(src_q, _SourceError(exc), stop_event)
+        finally:
+            close_fn = getattr(src_it, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            _put_source_control(src_q, _SOURCE_EOF, stop_event)
+
+    for src_name, src_it in iters.items():
+        src_q: queue.Queue[Any] = queue.Queue(maxsize=q_cap)
+        queues[src_name] = src_q
+        t = threading.Thread(
+            target=_reader_worker,
+            args=(src_name, src_it, src_q),
+            name=f"src-prefetch-{src_name}",
+            daemon=True,
+        )
+        threads.append(t)
+        t.start()
+
+    active_qs = dict(queues)
+    try:
+        while active_qs:
+            names = list(active_qs.keys())
+            probs = [weights.get(n, 1.0) for n in names]
+            chosen = rng.choices(names, weights=probs, k=1)[0]
+
+            got_name: str | None = None
+            got_item: Any = None
+            try:
+                # Brief grace wait lets a healthy reader thread refill across a GIL slice,
+                # preserving mix weights while still failing over quickly from stalled HTTP.
+                got_item = active_qs[chosen].get(timeout=0.002)
+                got_name = chosen
+            except queue.Empty:
+                # Chosen source is busy waiting on HTTP/tar; consume any other ready source.
+                others = [n for n in names if n != chosen]
+                rng.shuffle(others)
+                for other in others:
+                    try:
+                        got_item = active_qs[other].get_nowait()
+                        got_name = other
+                        break
+                    except queue.Empty:
+                        continue
+
+            if got_name is None:
+                try:
+                    got_item = active_qs[chosen].get(timeout=0.05)
+                    got_name = chosen
+                except queue.Empty:
+                    continue
+
+            if got_item is _SOURCE_EOF:
+                del active_qs[got_name]
+                continue
+            if isinstance(got_item, _SourceError):
+                raise got_item.exc
+            yield got_item
+    finally:
+        stop_event.set()
+        for src_q in queues.values():
+            while True:
+                try:
+                    src_q.get_nowait()
+                except queue.Empty:
+                    break
+        for t in threads:
+            t.join(timeout=2.0)

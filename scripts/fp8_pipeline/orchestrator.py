@@ -9,6 +9,8 @@ import queue
 import signal
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +30,7 @@ from .sources import (
     interleave_weighted_sources,
 )
 from .state import PipelineStateDB, build_metadata_parquet_bytes
+from .text_format import make_token_counter
 from .uploader import DailyUploadLimitReachedError, RcloneRcatUploader
 
 logger = logging.getLogger(__name__)
@@ -116,10 +119,13 @@ class _ShardAccumulator:
 
 
 class _PrefetchProducer:
-    """Background HTTP + PIL decode/smart-crop producer bounded by `Queue(maxsize=N)`.
+    """Background HTTP + multi-threaded PIL decode/crop/tokenize producer.
 
-    Decouples network I/O and CPU image decoding/resizing from the GPU encoding loop so L4
-    (24 GB VRAM) and desktop GPUs never stall waiting on HTTP chunks or PIL resizes.
+    A single coordinator thread pulls from `stream` and performs SQLite deduplication
+    (`state_db.is_sample_complete`) before submitting raw bytes to a bounded
+    `ThreadPoolExecutor(max_workers=decode_workers)`. Each worker thread lazily creates its own
+    tokenizer via `threading.local()` + `tokenizer_factory` (e.g. `encoder.clone_tokenizer`) so
+    Rust tokenizer state is never shared across threads.
     """
 
     def __init__(
@@ -135,6 +141,8 @@ class _PrefetchProducer:
         stop_event: threading.Event,
         queue_size: int = 64,
         pool_name: str = "base",
+        decode_workers: int = 2,
+        tokenizer_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._stream = stream
         self._state_db = state_db
@@ -146,12 +154,17 @@ class _PrefetchProducer:
         self._max_samples = max_samples
         self._stop_event = stop_event
         self._local_stop = threading.Event()
+        self._decode_workers = max(1, int(decode_workers))
+        self._max_in_flight = self._decode_workers * 4
+        self._tokenizer_factory = tokenizer_factory
+        self._tls = threading.local()
         self.queue: queue.Queue[list[_MicroBucketItem] | None] = queue.Queue(
             maxsize=max(1, int(queue_size))
         )
         self._error: BaseException | None = None
         self._error_lock = threading.Lock()
         self.ingested_count = 0
+        self.in_flight_count = 0
         self._thread = threading.Thread(
             target=self._producer_loop,
             name=f"http-pil-prefetch-{pool_name}",
@@ -173,6 +186,70 @@ class _PrefetchProducer:
             err = self._error
         if err is not None:
             raise err
+
+    def _get_worker_token_counter(self) -> Callable[[str], int]:
+        tc: Callable[[str], int] | None = getattr(self._tls, "token_counter", None)
+        if tc is None:
+            tok = self._tokenizer_factory() if self._tokenizer_factory is not None else None
+            self._tls.tokenizer = tok
+            tc = make_token_counter(tok)
+            self._tls.token_counter = tc
+        return tc
+
+    def _decode_and_format_sample(self, sample: RawStreamSample) -> list[_MicroBucketItem] | None:
+        """Decode bytes with PIL, smart-crop for each resolution, and format captions on worker."""
+        with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
+            rgb_im = opened.convert("RGB")
+            w, h = rgb_im.size
+            assigned: dict[int, tuple[int, int]] = {}
+            for res in self._resolutions:
+                b_hw = assign_bucket_no_upscale(w, h, base_res=res)
+                if b_hw is None:
+                    sample.raw_bytes = b""
+                    sample.format_fn_512 = None
+                    sample.format_fn_1024 = None
+                    return None
+                assigned[res] = b_hw
+
+            sample.raw_bytes = b""
+            fn_512 = sample.format_fn_512
+            fn_1024 = sample.format_fn_1024
+            sample.format_fn_512 = None
+            sample.format_fn_1024 = None
+
+            cap_512 = sample.formatted_caption_512
+            cap_1024 = sample.formatted_caption_1024
+            if fn_512 is not None or fn_1024 is not None:
+                tok_counter = self._get_worker_token_counter()
+                if fn_512 is not None:
+                    cap_512 = fn_512(tok_counter)
+                    sample.formatted_caption_512 = cap_512
+                if fn_1024 is not None:
+                    cap_1024 = fn_1024(tok_counter)
+                    sample.formatted_caption_1024 = cap_1024
+
+            cropped_items: list[_MicroBucketItem] = []
+            for res in self._resolutions:
+                bh, bw = assigned[res]
+                cropped = smart_crop_resize(
+                    rgb_im,
+                    target_h=bh,
+                    target_w=bw,
+                    portrait_y_offset=self._portrait_y_offset,
+                )
+                prompt = cap_1024 if (res == 1024 and cap_1024) else cap_512
+                l_max = self._max_l1024 if res == 1024 else self._max_l512
+                cropped_items.append(
+                    _MicroBucketItem(
+                        sample=sample,
+                        resolution_tier=res,
+                        bucket_hw=(bh, bw),
+                        rgb_u8=cropped,
+                        prompt=prompt,
+                        max_text_len=l_max,
+                    )
+                )
+            return cropped_items
 
     def _put_item(self, item: list[_MicroBucketItem]) -> bool:
         """Enqueue a cropped item list while remaining responsive to shutdown signals."""
@@ -202,65 +279,80 @@ class _PrefetchProducer:
                         pass
                     return
 
+    def _drain_completed(
+        self,
+        in_flight: set[Future[list[_MicroBucketItem] | None]],
+        *,
+        block_for_one: bool,
+    ) -> bool:
+        """Collect finished futures and enqueue decoded items. Returns False when stopped."""
+        if not in_flight:
+            return True
+        if block_for_one:
+            done, _ = wait(in_flight, timeout=0.05, return_when=FIRST_COMPLETED)
+        else:
+            done = {f for f in in_flight if f.done()}
+        for fut in done:
+            in_flight.remove(fut)
+            self.in_flight_count = len(in_flight)
+            if self._should_stop():
+                return False
+            res_items = fut.result()
+            if res_items is None:
+                continue
+            if self._max_samples is not None and self.ingested_count >= self._max_samples:
+                return False
+            self.ingested_count += 1
+            if not self._put_item(res_items):
+                return False
+        self.in_flight_count = len(in_flight)
+        return True
+
     def _producer_loop(self) -> None:
+        in_flight: set[Future[list[_MicroBucketItem] | None]] = set()
+        executor = ThreadPoolExecutor(
+            max_workers=self._decode_workers,
+            thread_name_prefix="pil-decode",
+        )
         try:
             for sample in self._stream:
                 if self._should_stop():
                     break
                 if self._max_samples is not None and self.ingested_count >= self._max_samples:
                     break
+                if not self._drain_completed(in_flight, block_for_one=False):
+                    break
+                if self._max_samples is not None and self.ingested_count >= self._max_samples:
+                    break
+                # Keep SQLite deduplication strictly on the single coordinator thread.
                 if self._state_db.is_sample_complete(
                     sample.sample_uid, require_1024=self._require_1024
                 ):
                     continue
 
-                with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
-                    rgb_im = opened.convert("RGB")
-                    w, h = rgb_im.size
-                    assigned: dict[int, tuple[int, int]] = {}
-                    ok_all = True
-                    for res in self._resolutions:
-                        b_hw = assign_bucket_no_upscale(w, h, base_res=res)
-                        if b_hw is None:
-                            ok_all = False
-                            break
-                        assigned[res] = b_hw
-                    if not ok_all:
-                        continue
+                while len(in_flight) >= self._max_in_flight and not self._should_stop():
+                    if not self._drain_completed(in_flight, block_for_one=True):
+                        break
+                if self._should_stop():
+                    break
+                if self._max_samples is not None and self.ingested_count >= self._max_samples:
+                    break
 
-                    sample.raw_bytes = b""
-                    cropped_items: list[_MicroBucketItem] = []
-                    for res in self._resolutions:
-                        bh, bw = assigned[res]
-                        cropped = smart_crop_resize(
-                            rgb_im,
-                            target_h=bh,
-                            target_w=bw,
-                            portrait_y_offset=self._portrait_y_offset,
-                        )
-                        prompt = (
-                            sample.formatted_caption_1024
-                            if (res == 1024 and sample.formatted_caption_1024)
-                            else sample.formatted_caption_512
-                        )
-                        l_max = self._max_l1024 if res == 1024 else self._max_l512
-                        cropped_items.append(
-                            _MicroBucketItem(
-                                sample=sample,
-                                resolution_tier=res,
-                                bucket_hw=(bh, bw),
-                                rgb_u8=cropped,
-                                prompt=prompt,
-                                max_text_len=l_max,
-                            )
-                        )
+                fut = executor.submit(self._decode_and_format_sample, sample)
+                in_flight.add(fut)
+                self.in_flight_count = len(in_flight)
 
-                self.ingested_count += 1
-                if not self._put_item(cropped_items):
+            while in_flight and not self._should_stop():
+                if not self._drain_completed(in_flight, block_for_one=True):
                     break
         except BaseException as exc:
             self._set_error(exc)
         finally:
+            for fut in in_flight:
+                fut.cancel()
+            in_flight.clear()
+            self.in_flight_count = 0
+            executor.shutdown(wait=True, cancel_futures=True)
             self._push_sentinel()
 
     def stop_and_join(self, timeout: float = 10.0) -> None:
@@ -595,6 +687,9 @@ def run_streaming_pipeline(
                                     total_enc_1024 += 1
 
                         # Construct zero-disk source stream
+                        tok_factory: Callable[[], Any] | None = (
+                            encoder.clone_tokenizer if hasattr(encoder, "clone_tokenizer") else None
+                        )
                         if stream_override is not None:
                             stream: Any = stream_override
                         elif synthetic_samples is not None:
@@ -606,20 +701,26 @@ def run_streaming_pipeline(
                                 seed=cfg.runtime.shuffle_seed,
                             )
                         else:
-                            if hasattr(encoder, "clone_tokenizer"):
-                                tok = encoder.clone_tokenizer()
-                            else:
-                                tok = getattr(encoder, "tokenizer", None)
+                            # Defer tokenization to _PrefetchProducer's thread-local workers so
+                            # HTTP reader threads never block on Rust tokenizer work or share state.
                             iters, weights = build_pool_stream_iterators(
                                 pool=cur_pool,
                                 cfg=cfg,
                                 state_db=state_db,
                                 on_archive_finished=_on_archive_finished,
-                                tokenizer=tok,
+                                tokenizer=(
+                                    None
+                                    if tok_factory is not None
+                                    else getattr(encoder, "tokenizer", None)
+                                ),
                                 seed=cfg.runtime.shuffle_seed,
+                                defer_formatting=(tok_factory is not None),
                             )
                             stream = interleave_weighted_sources(
-                                iters, weights, seed=cfg.runtime.shuffle_seed
+                                iters,
+                                weights,
+                                seed=cfg.runtime.shuffle_seed,
+                                prefetch_per_source=cfg.runtime.prefetch_per_source,
                             )
 
                         producer = _PrefetchProducer(
@@ -634,8 +735,12 @@ def run_streaming_pipeline(
                             stop_event=stop_event,
                             queue_size=cfg.runtime.prefetch_queue_size,
                             pool_name=cur_pool,
+                            decode_workers=cfg.runtime.decode_workers,
+                            tokenizer_factory=tok_factory,
                         )
                         pool_had_error = False
+                        last_prog_t = time.monotonic()
+                        last_prog_count = total_enc_512 + total_enc_1024
                         try:
                             while True:
                                 worker.check_error()
@@ -671,6 +776,28 @@ def run_streaming_pipeline(
                                     if not micro_queues[largest]:
                                         break
                                     _flush_micro_bucket(largest)
+
+                                now_t = time.monotonic()
+                                total_enc = total_enc_512 + total_enc_1024
+                                if (total_enc - last_prog_count) >= 256 or (
+                                    now_t - last_prog_t
+                                ) >= 15.0:
+                                    elapsed_s = max(1e-6, now_t - t0)
+                                    logger.info(
+                                        "Pool %s progress: enc_512=%d enc_1024=%d (%.2f img/s) | "
+                                        "prefetch_q=%d/%d in_flight=%d buf_rgb=%d shards=%d",
+                                        cur_pool,
+                                        total_enc_512,
+                                        total_enc_1024,
+                                        total_enc / elapsed_s,
+                                        producer.queue.qsize(),
+                                        producer.queue.maxsize,
+                                        producer.in_flight_count,
+                                        buffered_rgb_count,
+                                        len(uploaded_reports),
+                                    )
+                                    last_prog_t = now_t
+                                    last_prog_count = total_enc
                         except BaseException:
                             pool_had_error = True
                             raise

@@ -105,7 +105,12 @@ def fit_and_save_dino_pca(
             seed=seed,
             max_booru_candidates=max_booru_candidates,
         )
-        stream = interleave_weighted_sources(iters, weights, seed=seed)
+        stream = interleave_weighted_sources(
+            iters,
+            weights,
+            seed=seed,
+            prefetch_per_source=cfg.runtime.prefetch_per_source,
+        )
 
     dino_model, backend, num_prefix = load_dinov3_small(manifest, use_device)
     bucket_buf: dict[tuple[int, int], list[np.ndarray]] = {}
@@ -179,6 +184,9 @@ def fit_and_save_dino_pca(
         for hw in list(bucket_buf.keys()):
             _flush_bucket(hw, dino_model)
     finally:
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            close_fn()
         del dino_model
         release_cuda_memory("fit_pca (DINOv3-Small)")
 

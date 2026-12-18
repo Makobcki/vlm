@@ -7,6 +7,8 @@ import argparse
 import io
 import logging
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -108,6 +110,27 @@ def fit_and_save_dino_pca(
     dino_model, backend, num_prefix = load_dinov3_small(manifest, use_device)
     bucket_buf: dict[tuple[int, int], list[np.ndarray]] = {}
     processed = 0
+    source_counts: Counter[str] = Counter()
+    t_start = time.monotonic()
+    last_log_t = t_start
+    last_log_count = 0
+
+    def _log_progress(force: bool = False) -> None:
+        nonlocal last_log_t, last_log_count
+        now = time.monotonic()
+        if not force and (processed - last_log_count) < 500 and (now - last_log_t) < 15.0:
+            return
+        elapsed = max(1e-6, now - t_start)
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(source_counts.items()))
+        logger.info(
+            "fit_pca progress: %d/%d images (%.2f img/s) | sources: %s",
+            processed,
+            target_images,
+            processed / elapsed,
+            breakdown or "none",
+        )
+        last_log_t = now
+        last_log_count = processed
 
     def _flush_bucket(hw: tuple[int, int], model_obj: object) -> None:
         imgs = bucket_buf.get(hw)
@@ -145,11 +168,14 @@ def fit_and_save_dino_pca(
                 )
             bucket_buf.setdefault(b_hw, []).append(cropped)
             processed += 1
+            source_counts[sample.source] += 1
             if len(bucket_buf[b_hw]) >= batch_size:
                 _flush_bucket(b_hw, dino_model)
+            _log_progress()
             if processed >= target_images:
                 break
 
+        _log_progress(force=True)
         for hw in list(bucket_buf.keys()):
             _flush_bucket(hw, dino_model)
     finally:

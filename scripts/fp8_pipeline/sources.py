@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import http.client
 import io
 import json
 import logging
+import math
 import random
 import tarfile
 import time
@@ -320,6 +322,26 @@ def _and_mask(current: pa.Array | None, cond: pa.Array) -> pa.Array:
     return cond if current is None else pc.and_(current, cond)
 
 
+def select_danbooru_buckets(
+    num_buckets: int,
+    seed: int = 42,
+    exclude: set[int] | None = None,
+) -> list[int]:
+    """Select deterministic Danbooru2026 `.tar` bucket IDs (`post_id % 1000`, 0..999)."""
+    excl = exclude or set()
+    pool = [b for b in range(1000) if b not in excl]
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    return sorted(pool[: max(0, min(num_buckets, len(pool)))])
+
+
+def _buckets_cache_tag(buckets: list[int]) -> str:
+    """Stable short cache suffix identifying an exact bucket subset."""
+    joined = ",".join(str(b) for b in sorted(buckets))
+    digest = hashlib.sha1(joined.encode("ascii")).hexdigest()[:8]
+    return f"b{len(buckets)}_{digest}"
+
+
 def _filter_danbooru_table_vectorized(
     table: pa.Table,
     *,
@@ -327,10 +349,13 @@ def _filter_danbooru_table_vectorized(
     min_file_bytes: int | None = None,
     max_aspect_ratio: float | None = None,
     min_score: int | None = None,
+    target_buckets: set[int] | list[int] | tuple[int, ...] | None = None,
 ) -> pa.Table:
     """Filter a Danbooru row-group Table vectorized in PyArrow before Python conversion.
 
     Preserves ALL booru ratings (g, s, q, e) — zero censorship policy.
+    When `target_buckets` is set, restricts rows to `id % 1000 in target_buckets` so every
+    opened `.tar` archive receives 100% of its valid posts.
     """
     if table.num_rows == 0:
         return table
@@ -339,7 +364,17 @@ def _filter_danbooru_table_vectorized(
     mask: pa.Array | None = None
 
     if "id" in col_names:
-        mask = _and_mask(mask, pc.is_valid(table.column("id")))
+        id_col = table.column("id")
+        mask = _and_mask(mask, pc.is_valid(id_col))
+        if target_buckets is not None:
+            norm_buckets = sorted({int(b) % 1000 for b in target_buckets})
+            if not norm_buckets:
+                return table.slice(0, 0)
+            id_i64 = pc.cast(id_col, pa.int64())
+            non_neg = pc.fill_null(pc.greater_equal(id_i64, 0), False)
+            bucket_arr = pc.remainder(pc.fill_null(id_i64, 0), 1000)
+            bucket_ok = pc.is_in(bucket_arr, value_set=pa.array(norm_buckets, type=pa.int64()))
+            mask = _and_mask(mask, pc.and_(non_neg, pc.fill_null(bucket_ok, False)))
 
     for flag_col in ("is_deleted", "is_banned"):
         if flag_col in col_names:
@@ -409,12 +444,15 @@ def build_danbooru_index_parquet(
     min_file_bytes: int | None = None,
     max_aspect_ratio: float | None = None,
     min_score: int | None = None,
+    target_buckets: set[int] | list[int] | tuple[int, ...] | None = None,
     max_candidates: int | None = None,
 ) -> Path:
     """Stream `posts-snapshot.parquet` row-group by row-group and save a lightweight index.
 
     Applies vectorized `pyarrow.compute` filtering on each row-group before writing directly
     via `ParquetWriter`, keeping peak RAM bounded to a single row-group.
+    When `target_buckets` is set, ALWAYS scans all row-groups so the selected `.tar` buckets
+    receive 100% of their valid posts (preventing low hit-rate streaming).
     """
     pf = pq.ParquetFile(parquet_path)
     col_names = set(pf.schema_arrow.names)
@@ -429,6 +467,7 @@ def build_danbooru_index_parquet(
     written_rows = 0
     num_rgs = pf.metadata.num_row_groups
     schema_out: pa.Schema | None = None
+    effective_cap = None if target_buckets is not None else max_candidates
 
     try:
         for rg_idx in range(num_rgs):
@@ -443,11 +482,12 @@ def build_danbooru_index_parquet(
                 min_file_bytes=min_file_bytes,
                 max_aspect_ratio=max_aspect_ratio,
                 min_score=min_score,
+                target_buckets=target_buckets,
             )
             del table
 
-            if max_candidates is not None and written_rows + filtered.num_rows > max_candidates:
-                filtered = filtered.slice(0, max(0, max_candidates - written_rows))
+            if effective_cap is not None and written_rows + filtered.num_rows > effective_cap:
+                filtered = filtered.slice(0, max(0, effective_cap - written_rows))
 
             if filtered.num_rows > 0:
                 if writer is None:
@@ -456,11 +496,11 @@ def build_danbooru_index_parquet(
                 written_rows += filtered.num_rows
 
             del filtered
-            if max_candidates is not None and written_rows >= max_candidates:
+            if effective_cap is not None and written_rows >= effective_cap:
                 logger.info(
                     "Reached max_candidates=%d after row-group %d/%d (scanned %d rows); "
                     "stopping early.",
-                    max_candidates,
+                    effective_cap,
                     rg_idx + 1,
                     num_rgs,
                     total_rows_read,
@@ -498,6 +538,7 @@ def load_booru_parquet_records(
     min_file_bytes: int | None = None,
     max_aspect_ratio: float | None = None,
     min_score: int | None = None,
+    target_buckets: set[int] | list[int] | tuple[int, ...] | None = None,
     index_output_path: Path | None = None,
 ) -> list[BooruRecord]:
     """Parse Danbooru2026 (`posts-snapshot.parquet`) or Yandere2026 (`metadata.parquet`).
@@ -567,6 +608,7 @@ def load_booru_parquet_records(
                 min_file_bytes=min_file_bytes,
                 max_aspect_ratio=max_aspect_ratio,
                 min_score=min_score,
+                target_buckets=target_buckets,
             )
             del table
 
@@ -642,129 +684,64 @@ def load_booru_parquet_records(
     return records
 
 
-def stream_booru_tar_source(
+def _update_stream_stats(
+    stats_out: dict[str, Any] | None,
+    base_scanned: int,
+    base_matched: int,
+    base_yielded: int,
+    scanned: int,
+    matched: int,
+    yielded: int,
+) -> None:
+    """Update cumulative hit-rate counters in `stats_out` without double-counting."""
+    if stats_out is None:
+        return
+    tot_s = base_scanned + scanned
+    tot_m = base_matched + matched
+    tot_y = base_yielded + yielded
+    stats_out["scanned_members"] = tot_s
+    stats_out["matched_members"] = tot_m
+    stats_out["yielded_members"] = tot_y
+    stats_out["hit_rate"] = (tot_m / tot_s) if tot_s > 0 else 0.0
+
+
+def _stream_booru_bucket_archive(
     repo_id: str,
-    metadata_file: str,
-    tar_pattern: str,
+    tar_rel: str,
+    bucket: int,
+    wanted_map: dict[int, BooruRecord],
     source_name: str,
     pool: str,
     cfg: PipelineConfig,
     min_short_side: int,
     max_text_len_512: int,
     max_text_len_1024: int,
-    priority_years: tuple[int, int],
-    min_percentile: float,
-    target_count: int,
-    state_db: PipelineStateDB | None = None,
-    on_archive_finished: Callable[[str, str, str], None] | None = None,
-    tokenizer: Any | None = None,
-    seed: int = 42,
-    max_candidates: int | None = None,
+    tok_counter: Callable[[str], int],
+    seed: int,
+    stats_out: dict[str, Any] | None = None,
+    miss_warn_interval: int = 1000,
 ) -> Iterator[RawStreamSample]:
-    """Filter cached Parquet metadata, then zero-disk HTTP-stream `.tar` buckets (`mode='r|'`).
+    """Stream one booru `.tar` archive with per-archive hit-rate & consecutive-miss logging."""
+    scanned = 0
+    matched = 0
+    yielded = 0
+    consecutive_misses = 0
+    next_warn_at = miss_warn_interval
+    base_scanned = int(stats_out.get("scanned_members", 0)) if stats_out is not None else 0
+    base_matched = int(stats_out.get("matched_members", 0)) if stats_out is not None else 0
+    base_yielded = int(stats_out.get("yielded_members", 0)) if stats_out is not None else 0
 
-    For Danbooru snapshots, builds and reuses a lightweight filtered Parquet index under
-    `cfg.env.state_dir / f"danbooru_index_{pool}.parquet"`. When `max_candidates` is set
-    (e.g. `fit_pca.py`), stops reading row-groups early and caches under a `_cap<N>` suffix
-    so the full pool index is never overwritten with a truncated sample.
-
-    Skips archives already marked complete in `state.db`, skips unselected post IDs without
-    decoding PIL, and notifies `on_archive_finished(pool, source_name, tar_rel)` when each
-    archive finishes cleanly.
-    """
-    is_danbooru = "danbooru" in source_name.lower() or "posts-snapshot" in metadata_file.lower()
-    if is_danbooru:
-        full_index_path = cfg.env.state_dir / f"danbooru_index_{pool}.parquet"
-        capped_index_path = (
-            cfg.env.state_dir / f"danbooru_index_{pool}_cap{max_candidates}.parquet"
-            if max_candidates is not None
-            else full_index_path
-        )
-        if full_index_path.is_file() and full_index_path.stat().st_size > 0:
-            index_to_load = full_index_path
-            logger.info("Reusing cached %s full index %s", source_name, index_to_load)
-        elif (
-            max_candidates is not None
-            and capped_index_path.is_file()
-            and capped_index_path.stat().st_size > 0
-        ):
-            index_to_load = capped_index_path
-            logger.info("Reusing cached %s capped index %s", source_name, index_to_load)
-        else:
-            # Small metadata index stays in HF native cache (allowed by zero-disk spec)
-            meta_local = Path(
-                hf_hub_download(
-                    repo_id=repo_id,
-                    filename=metadata_file,
-                    repo_type="dataset",
-                    token=cfg.env.hf_token,
-                )
-            )
-            logger.info(
-                "Building lightweight %s index from %s (max_candidates=%s)...",
-                source_name,
-                meta_local,
-                max_candidates,
-            )
-            index_to_load = build_danbooru_index_parquet(
-                parquet_path=meta_local,
-                index_output_path=capped_index_path,
-                min_short_side=min_short_side,
-                min_file_bytes=cfg.filters.min_file_bytes,
-                max_aspect_ratio=cfg.filters.max_aspect_ratio,
-                max_candidates=max_candidates,
-            )
-        all_records = load_booru_parquet_records(
-            index_to_load,
-            source_name=source_name,
-            max_rows=max_candidates,
-            min_short_side=min_short_side,
-            min_file_bytes=cfg.filters.min_file_bytes,
-            max_aspect_ratio=cfg.filters.max_aspect_ratio,
-        )
-    else:
-        # Small metadata index stays in HF native cache (allowed by zero-disk spec)
-        meta_local = Path(
-            hf_hub_download(
-                repo_id=repo_id,
-                filename=metadata_file,
-                repo_type="dataset",
-                token=cfg.env.hf_token,
-            )
-        )
-        logger.info("Filtering %s metadata from %s...", source_name, meta_local)
-        all_records = load_booru_parquet_records(
-            meta_local, source_name=source_name, max_rows=max_candidates
-        )
-
-    selected, stats = filter_booru_records(
-        records=all_records,
-        filter_cfg=cfg.filters,
-        min_short_side=min_short_side,
-        priority_years=priority_years,
-        min_percentile=min_percentile,
-        target_count=target_count,
-        seed=seed,
+    logger.info(
+        "Opening %s archive %s (bucket=%04d, wanted=%d posts)...",
+        source_name,
+        tar_rel,
+        bucket,
+        len(wanted_map),
     )
-    del all_records
-    logger.info("Filtered %s metadata stats: %s", source_name, stats)
+    if stats_out is not None:
+        stats_out["archives_opened"] = int(stats_out.get("archives_opened", 0)) + 1
 
-    by_bucket: dict[int, dict[int, BooruRecord]] = defaultdict(dict)
-    for rec in selected:
-        by_bucket[rec.post_id % 1000][rec.post_id] = rec
-
-    completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
-    tok_counter = make_token_counter(tokenizer)
-    rng = random.Random(seed)
-    bucket_keys = sorted(by_bucket.keys())
-    rng.shuffle(bucket_keys)
-
-    for bucket in bucket_keys:
-        tar_rel = tar_pattern.format(bucket=bucket)
-        if tar_rel in completed:
-            logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
-            continue
-        wanted_map = by_bucket[bucket]
+    try:
         with open_hf_resumable_stream(
             repo_id=repo_id,
             filename=tar_rel,
@@ -775,15 +752,63 @@ def stream_booru_tar_source(
                 for member in tf:
                     if not member.isfile():
                         continue
+                    scanned += 1
                     stem = Path(member.name).stem
                     if not stem.isdigit():
+                        consecutive_misses += 1
+                        _update_stream_stats(
+                            stats_out,
+                            base_scanned,
+                            base_matched,
+                            base_yielded,
+                            scanned,
+                            matched,
+                            yielded,
+                        )
                         continue
                     pid = int(stem)
                     rec = wanted_map.get(pid)
                     if rec is None:
+                        consecutive_misses += 1
+                        _update_stream_stats(
+                            stats_out,
+                            base_scanned,
+                            base_matched,
+                            base_yielded,
+                            scanned,
+                            matched,
+                            yielded,
+                        )
+                        if consecutive_misses >= next_warn_at:
+                            logger.warning(
+                                "Source %s archive %s: %d consecutive skipped files "
+                                "(scanned=%d, matched=%d, wanted=%d). "
+                                "Check bucket/index alignment!",
+                                source_name,
+                                tar_rel,
+                                consecutive_misses,
+                                scanned,
+                                matched,
+                                len(wanted_map),
+                            )
+                            next_warn_at += miss_warn_interval
                         continue
+
+                    matched += 1
+                    consecutive_misses = 0
+                    next_warn_at = miss_warn_interval
+
                     fobj = tf.extractfile(member)
                     if fobj is None:
+                        _update_stream_stats(
+                            stats_out,
+                            base_scanned,
+                            base_matched,
+                            base_yielded,
+                            scanned,
+                            matched,
+                            yielded,
+                        )
                         continue
                     raw_bytes = fobj.read()
                     img, check = decode_and_validate_image(
@@ -793,9 +818,28 @@ def stream_booru_tar_source(
                         max_aspect_ratio=cfg.filters.max_aspect_ratio,
                     )
                     if img is None:
+                        _update_stream_stats(
+                            stats_out,
+                            base_scanned,
+                            base_matched,
+                            base_yielded,
+                            scanned,
+                            matched,
+                            yielded,
+                        )
                         continue
                     img.close()
 
+                    yielded += 1
+                    _update_stream_stats(
+                        stats_out,
+                        base_scanned,
+                        base_matched,
+                        base_yielded,
+                        scanned,
+                        matched,
+                        yielded,
+                    )
                     sample_rng = random.Random(hash((seed, source_name, pid)))
                     orig_cap = ", ".join(rec.tags_general + rec.tags_character + rec.tags_artist)
                     fmt_512 = format_booru_prompt(rec, max_text_len_512, sample_rng, tok_counter)
@@ -825,6 +869,275 @@ def stream_booru_tar_source(
                         formatted_caption_1024=fmt_1024,
                         archive_name=tar_rel,
                     )
+    finally:
+        _update_stream_stats(
+            stats_out,
+            base_scanned,
+            base_matched,
+            base_yielded,
+            scanned,
+            matched,
+            yielded,
+        )
+        hit_rate = (matched / scanned) if scanned > 0 else 0.0
+        logger.info(
+            "Finished %s archive %s: scanned=%d matched=%d yielded=%d hit_rate=%.1f%%",
+            source_name,
+            tar_rel,
+            scanned,
+            matched,
+            yielded,
+            hit_rate * 100.0,
+        )
+
+
+def stream_booru_tar_source(
+    repo_id: str,
+    metadata_file: str,
+    tar_pattern: str,
+    source_name: str,
+    pool: str,
+    cfg: PipelineConfig,
+    min_short_side: int,
+    max_text_len_512: int,
+    max_text_len_1024: int,
+    priority_years: tuple[int, int],
+    min_percentile: float,
+    target_count: int,
+    state_db: PipelineStateDB | None = None,
+    on_archive_finished: Callable[[str, str, str], None] | None = None,
+    tokenizer: Any | None = None,
+    seed: int = 42,
+    max_candidates: int | None = None,
+    target_buckets: list[int] | tuple[int, ...] | None = None,
+    bucket_batch_size: int = 25,
+    stats_out: dict[str, Any] | None = None,
+) -> Iterator[RawStreamSample]:
+    """Filter cached Parquet metadata aligned to `.tar` buckets, then HTTP-stream (`mode='r|'`).
+
+    For Danbooru2026 (`post_id % 1000` buckets 0000..0999):
+      - **Limited mode** (`target_buckets` or `max_candidates`): chooses a small set of `.tar`
+        buckets first, scans ALL row-groups of `posts-snapshot.parquet` vectorized via PyArrow,
+        and keeps 100% of valid posts for those chosen buckets so opened `.tar` archives achieve
+        high hit-rate (~40-70% in base pool) instead of discarding >99% of entries.
+      - **Full mode** (`max_candidates=None` and `target_buckets=None`): builds/reuses the full
+        lightweight `pipeline_state/danbooru_index_<pool>.parquet` row-group by row-group, then
+        loads and streams uncompleted buckets in bounded batches of `bucket_batch_size` to avoid
+        5+ GB RAM spikes.
+    """
+    completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
+    completed_buckets = {
+        b for b in range(1000) if tar_pattern.format(bucket=b) in completed
+    }
+    tok_counter = make_token_counter(tokenizer)
+    is_danbooru = "danbooru" in source_name.lower() or "posts-snapshot" in metadata_file.lower()
+
+    if is_danbooru:
+        if target_buckets is not None:
+            chosen_buckets: list[int] | None = sorted(
+                {int(b) % 1000 for b in target_buckets if (int(b) % 1000) not in completed_buckets}
+            )
+        elif max_candidates is not None:
+            # Each Danbooru2026 bucket holds ~1/1000 of the dataset (~3.5k-8k valid posts).
+            est_valid_per_bucket = 3500
+            num_buckets = max(1, min(1000, math.ceil(max_candidates / est_valid_per_bucket)))
+            chosen_buckets = select_danbooru_buckets(
+                num_buckets=num_buckets,
+                seed=seed,
+                exclude=completed_buckets,
+            )
+        else:
+            chosen_buckets = None
+
+        full_index_path = cfg.env.state_dir / f"danbooru_index_{pool}.parquet"
+        if chosen_buckets is not None:
+            scoped_index_path = (
+                cfg.env.state_dir
+                / f"danbooru_index_{pool}_{_buckets_cache_tag(chosen_buckets)}.parquet"
+            )
+        else:
+            scoped_index_path = full_index_path
+
+        if full_index_path.is_file() and full_index_path.stat().st_size > 0:
+            index_to_load = full_index_path
+            logger.info("Reusing cached %s full index %s", source_name, index_to_load)
+        elif (
+            chosen_buckets is not None
+            and scoped_index_path.is_file()
+            and scoped_index_path.stat().st_size > 0
+        ):
+            index_to_load = scoped_index_path
+            logger.info(
+                "Reusing cached %s bucket-aligned index %s (%d buckets)",
+                source_name,
+                index_to_load,
+                len(chosen_buckets),
+            )
+        else:
+            meta_local = Path(
+                hf_hub_download(
+                    repo_id=repo_id,
+                    filename=metadata_file,
+                    repo_type="dataset",
+                    token=cfg.env.hf_token,
+                )
+            )
+            logger.info(
+                "Building bucket-aligned %s index from %s (buckets=%s)...",
+                source_name,
+                meta_local,
+                f"{len(chosen_buckets)} selected" if chosen_buckets is not None else "all 1000",
+            )
+            index_to_load = build_danbooru_index_parquet(
+                parquet_path=meta_local,
+                index_output_path=scoped_index_path,
+                min_short_side=min_short_side,
+                min_file_bytes=cfg.filters.min_file_bytes,
+                max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                target_buckets=chosen_buckets,
+            )
+
+        rng = random.Random(seed)
+        if chosen_buckets is not None:
+            pending_buckets = list(chosen_buckets)
+        else:
+            pending_buckets = [b for b in range(1000) if b not in completed_buckets]
+        rng.shuffle(pending_buckets)
+
+        step = max(1, int(bucket_batch_size))
+        for start in range(0, len(pending_buckets), step):
+            batch_buckets = pending_buckets[start : start + step]
+            batch_records = load_booru_parquet_records(
+                index_to_load,
+                source_name=source_name,
+                min_short_side=min_short_side,
+                min_file_bytes=cfg.filters.min_file_bytes,
+                max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                target_buckets=batch_buckets,
+            )
+            if not batch_records:
+                logger.info(
+                    "No valid %s records found for bucket batch %d..%d (%d buckets).",
+                    source_name,
+                    start,
+                    start + len(batch_buckets),
+                    len(batch_buckets),
+                )
+                continue
+
+            batch_target = (
+                max(1, math.ceil(target_count * len(batch_buckets) / 1000))
+                if (chosen_buckets is None and target_count > 0)
+                else target_count
+            )
+            selected, stats = filter_booru_records(
+                records=batch_records,
+                filter_cfg=cfg.filters,
+                min_short_side=min_short_side,
+                priority_years=priority_years,
+                min_percentile=min_percentile,
+                target_count=batch_target,
+                seed=seed + start,
+            )
+            del batch_records
+            logger.info(
+                "Filtered %s bucket batch (%d..%d/%d, %d buckets): %s",
+                source_name,
+                start + 1,
+                min(start + step, len(pending_buckets)),
+                len(pending_buckets),
+                len(batch_buckets),
+                stats,
+            )
+
+            by_bucket: dict[int, dict[int, BooruRecord]] = defaultdict(dict)
+            for rec in selected:
+                by_bucket[rec.post_id % 1000][rec.post_id] = rec
+            del selected
+
+            for bucket in batch_buckets:
+                wanted_map = by_bucket.get(bucket)
+                if not wanted_map:
+                    continue
+                tar_rel = tar_pattern.format(bucket=bucket)
+                if tar_rel in completed:
+                    logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
+                    continue
+                yield from _stream_booru_bucket_archive(
+                    repo_id=repo_id,
+                    tar_rel=tar_rel,
+                    bucket=bucket,
+                    wanted_map=wanted_map,
+                    source_name=source_name,
+                    pool=pool,
+                    cfg=cfg,
+                    min_short_side=min_short_side,
+                    max_text_len_512=max_text_len_512,
+                    max_text_len_1024=max_text_len_1024,
+                    tok_counter=tok_counter,
+                    seed=seed,
+                    stats_out=stats_out,
+                )
+                if on_archive_finished is not None:
+                    on_archive_finished(pool, source_name, tar_rel)
+            del by_bucket
+        return
+
+    # Non-Danbooru booru source (e.g. Yandere2026)
+    meta_local = Path(
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=metadata_file,
+            repo_type="dataset",
+            token=cfg.env.hf_token,
+        )
+    )
+    logger.info("Filtering %s metadata from %s...", source_name, meta_local)
+    all_records = load_booru_parquet_records(
+        meta_local, source_name=source_name, max_rows=max_candidates
+    )
+    selected, stats = filter_booru_records(
+        records=all_records,
+        filter_cfg=cfg.filters,
+        min_short_side=min_short_side,
+        priority_years=priority_years,
+        min_percentile=min_percentile,
+        target_count=target_count,
+        seed=seed,
+    )
+    del all_records
+    logger.info("Filtered %s metadata stats: %s", source_name, stats)
+
+    by_bucket_other: dict[int, dict[int, BooruRecord]] = defaultdict(dict)
+    for rec in selected:
+        by_bucket_other[rec.post_id % 1000][rec.post_id] = rec
+    del selected
+
+    rng = random.Random(seed)
+    bucket_keys = sorted(by_bucket_other.keys())
+    rng.shuffle(bucket_keys)
+
+    for bucket in bucket_keys:
+        tar_rel = tar_pattern.format(bucket=bucket)
+        if tar_rel in completed:
+            logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
+            continue
+        wanted_map = by_bucket_other[bucket]
+        yield from _stream_booru_bucket_archive(
+            repo_id=repo_id,
+            tar_rel=tar_rel,
+            bucket=bucket,
+            wanted_map=wanted_map,
+            source_name=source_name,
+            pool=pool,
+            cfg=cfg,
+            min_short_side=min_short_side,
+            max_text_len_512=max_text_len_512,
+            max_text_len_1024=max_text_len_1024,
+            tok_counter=tok_counter,
+            seed=seed,
+            stats_out=stats_out,
+        )
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
 

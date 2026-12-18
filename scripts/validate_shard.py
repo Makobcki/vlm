@@ -37,6 +37,8 @@ from fp8_pipeline.pca import require_dino_pca  # noqa: E402
 from fp8_pipeline.sources import (  # noqa: E402
     RawStreamSample,
     generate_synthetic_stream,
+    select_danbooru_buckets,
+    stream_booru_tar_source,
     stream_hf_webdataset_tar_source,
 )
 
@@ -50,10 +52,64 @@ def _iter_validation_samples(
     source_mode: str,
     repo_id: str,
     tar_glob: str,
+    danbooru_buckets: list[int] | None = None,
+    stream_stats: dict[str, Any] | None = None,
 ) -> list[RawStreamSample]:
     """Collect `num_samples` samples strictly in RAM (zero disk writes)."""
     if source_mode == "synthetic":
         return list(generate_synthetic_stream("base", count=num_samples, resolution=resolution))
+
+    if source_mode == "danbooru2026":
+        pool_name = "golden" if resolution == 1024 else "base"
+        pool_cfg = cfg.raw["dataset_mix"][f"{pool_name}_pool"]
+        src_key = "danbooru2026_top" if pool_name == "golden" else "danbooru2026"
+        dc = pool_cfg["sources"][src_key]
+        chosen_buckets = (
+            danbooru_buckets
+            if danbooru_buckets
+            else select_danbooru_buckets(num_buckets=2, seed=42)
+        )
+        logger.info(
+            "Validating %s using explicit buckets=%s (target %d samples)...",
+            src_key,
+            chosen_buckets,
+            num_samples,
+        )
+        stream = stream_booru_tar_source(
+            repo_id=dc["repo_id"],
+            metadata_file=dc["metadata_file"],
+            tar_pattern=dc["tar_pattern"],
+            source_name=src_key,
+            pool=pool_name,
+            cfg=cfg,
+            min_short_side=resolution,
+            max_text_len_512=int(cfg.raw["dataset_mix"]["base_pool"]["max_text_len"]),
+            max_text_len_1024=int(cfg.raw["dataset_mix"]["golden_pool"]["max_text_len"]),
+            priority_years=tuple(dc.get("priority_years", [2018, 2026])),
+            min_percentile=float(dc.get("min_percentile", 0.0)),
+            target_count=max(num_samples * 100, 10000),
+            state_db=None,
+            tokenizer=None,
+            seed=42,
+            target_buckets=chosen_buckets,
+            stats_out=stream_stats,
+        )
+        out_booru: list[RawStreamSample] = []
+        for sample in stream:
+            out_booru.append(sample)
+            if len(out_booru) >= num_samples:
+                break
+        if stream_stats is not None:
+            logger.info(
+                "Danbooru2026 validation hit-rate: archives=%d scanned=%d matched=%d "
+                "yielded=%d hit_rate=%.1f%%",
+                int(stream_stats.get("archives_opened", 0)),
+                int(stream_stats.get("scanned_members", 0)),
+                int(stream_stats.get("matched_members", 0)),
+                int(stream_stats.get("yielded_members", 0)),
+                float(stream_stats.get("hit_rate", 0.0)) * 100.0,
+            )
+        return out_booru
 
     stream = stream_hf_webdataset_tar_source(
         repo_id=repo_id,
@@ -111,6 +167,7 @@ def run_validation(
     device: str = "cuda",
     output_grid: Path = Path("pipeline_state/validate_shard_grid.png"),
     num_visual: int = 8,
+    danbooru_buckets: list[int] | None = None,
 ) -> dict[str, Any]:
     """Run full Zero-Disk validation without uploading to GDrive."""
     pca = require_dino_pca(cfg.pca_path)
@@ -122,6 +179,7 @@ def run_validation(
         source_mode,
         resolution,
     )
+    stream_stats: dict[str, Any] = {}
     raw_samples = _iter_validation_samples(
         cfg=cfg,
         num_samples=num_samples,
@@ -129,6 +187,8 @@ def run_validation(
         source_mode=source_mode,
         repo_id=repo_id,
         tar_glob=tar_glob,
+        danbooru_buckets=danbooru_buckets,
+        stream_stats=stream_stats,
     )
     if not raw_samples:
         raise RuntimeError("No valid samples collected for validation.")
@@ -378,6 +438,8 @@ def run_validation(
         "max_channel_mean_drift": max_ch_drift,
         "visual_grid_path": str(grid_path),
     }
+    if stream_stats:
+        report["stream_hit_rate"] = stream_stats
 
     if peak_vram_gb > cfg.runtime.vram_ceiling_gb:
         raise RuntimeError(
@@ -404,9 +466,16 @@ def main() -> int:
     )
     parser.add_argument(
         "--source-mode",
-        choices=("hf", "synthetic"),
+        choices=("hf", "danbooru2026", "synthetic"),
         default="hf",
-        help="Stream real images from HF Hub (`hf`) or use offline synthetic data (`synthetic`).",
+        help="Stream from HF WebDataset (`hf`), bucket-aligned `danbooru2026`, or `synthetic`.",
+    )
+    parser.add_argument(
+        "--danbooru-buckets",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Explicit bucket IDs (0..999) for `--source-mode danbooru2026`.",
     )
     parser.add_argument(
         "--repo-id",
@@ -441,6 +510,7 @@ def main() -> int:
         tar_glob=args.tar_glob,
         device=args.device,
         output_grid=args.output_grid,
+        danbooru_buckets=args.danbooru_buckets,
     )
     print(json.dumps(report, indent=2))
     return 0

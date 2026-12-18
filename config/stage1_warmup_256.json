@@ -1,0 +1,20 @@
+{
+  "stage": 1,
+  "resolution": 256,
+  "target_height": 256,
+  "target_width": 256,
+  "shift_alpha": 1.0,
+  "lambda_rf": 1.0,
+  "lambda_repa": 0.5,
+  "cfg_dropout": 0.10,
+  "max_warmup_steps": 15000,
+  "precision": "fp8",
+  "rope_scaling": "none",
+  "grad_checkpoint_dit": false,
+  "enable_ema": true,
+  "muon_lr": 0.001,
+  "adamw_lr": 0.0001,
+  "weight_decay": 0.01,
+  "d_txt": 1024,
+  "d_dino": 768
+}

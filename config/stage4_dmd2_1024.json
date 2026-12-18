@@ -1,0 +1,19 @@
+{
+  "stage": 4,
+  "resolution": 1024,
+  "target_height": 1024,
+  "target_width": 1024,
+  "shift_alpha": 3.0,
+  "nfe_steps": 4,
+  "ttur_critic_steps": 5,
+  "lambda_gan": 0.05,
+  "teacher_cfg_scale": 4.0,
+  "precision": "fp8",
+  "rope_scaling": "ntk",
+  "grad_checkpoint_dit": true,
+  "enable_ema": true,
+  "muon_lr": 0.0002,
+  "adamw_lr": 0.00002,
+  "weight_decay": 0.01,
+  "d_txt": 1024
+}

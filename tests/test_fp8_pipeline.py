@@ -1,0 +1,1061 @@
+"""Comprehensive unit and integration tests for the Zero-Disk FP8 streaming pipeline (2026)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import random
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+import requests
+import torch
+import torch.nn.functional as F
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from fp8_pipeline.bucketing import (  # noqa: E402
+    ANIME_BUCKETS_512,
+    ANIME_BUCKETS_1024,
+    assign_bucket_no_upscale,
+    check_image_geometry,
+    decode_and_validate_image,
+    smart_crop_resize,
+)
+from fp8_pipeline.config import FilterConfig, load_config  # noqa: E402
+from fp8_pipeline.encoders import (  # noqa: E402
+    EncodedBatchItem,
+    extract_masked_hidden_states,
+    flux2_bn_denormalize,
+    flux2_bn_normalize,
+)
+from fp8_pipeline.filtering import BooruRecord, filter_booru_records  # noqa: E402
+from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn, quantize_fp8_e4m3fn  # noqa: E402
+from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stats  # noqa: E402
+from fp8_pipeline.orchestrator import run_streaming_pipeline  # noqa: E402
+from fp8_pipeline.packing import (  # noqa: E402
+    EncodedSample,
+    pack_samples_to_bytesio,
+    read_webdataset_shard,
+)
+from fp8_pipeline.pca import FrozenDinoPCA, StreamingDinoPCABuilder, require_dino_pca  # noqa: E402
+from fp8_pipeline.sources import RawStreamSample, ResumableHTTPStream  # noqa: E402
+from fp8_pipeline.state import PipelineStateDB, build_metadata_parquet_bytes  # noqa: E402
+from fp8_pipeline.text_format import (  # noqa: E402
+    format_booru_prompt,
+    format_vlm_caption,
+    strip_vlm_cliche,
+    truncate_to_sentence_boundary,
+)
+from fp8_pipeline.uploader import (  # noqa: E402
+    DailyUploadLimitReachedError,
+    RcloneRcatUploader,
+    build_rclone_rcat_cmd,
+    normalize_rclone_target,
+)
+
+
+def test_config_and_textatlas_weight_reallocation() -> None:
+    """Verify config.yaml loads Zero-Disk fields and disabling TextAtlas folds 5% into danbooru."""
+    cfg = load_config(ROOT / "config.yaml")
+    assert cfg.runtime.vram_ceiling_gb == 6.5
+    assert cfg.runtime.save_dino_1024 is False
+    assert cfg.runtime.vae_channels_last is True
+    assert cfg.runtime.compile_vae is True
+    assert cfg.rclone.verify_remote_hash is True
+
+    w_on = cfg.base_pool_weights()
+    assert pytest.approx(sum(w_on.values()), abs=1e-6) == 1.0
+    assert pytest.approx(w_on["danbooru2026"], abs=1e-6) == 0.55
+    assert pytest.approx(w_on["typography"], abs=1e-6) == 0.05
+
+    cfg.raw["dataset_mix"]["enable_textatlas"] = False
+    w_off = cfg.base_pool_weights()
+    assert "typography" not in w_off
+    assert pytest.approx(w_off["danbooru2026"], abs=1e-6) == 0.60
+
+
+def test_resumable_http_stream_range_retry_and_tar_streaming() -> None:
+    """Simulate mid-stream ChunkedEncodingError + HTTP 503 + URL refresh + Range 206 + tar r|."""
+    # Build a real in-memory tar archive (~220 KB)
+    tar_buf = io.BytesIO()
+    expected_files: dict[str, bytes] = {}
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        for i in range(5):
+            name = f"sample_{i:02d}.bin"
+            payload = bytes([(i * 37 + j) % 256 for j in range(40_000)])
+            expected_files[name] = payload
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    full_bytes = tar_buf.getvalue()
+
+    resolve_calls = 0
+
+    def resolver() -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return f"https://cdn.example.invalid/signed-v{resolve_calls}/data.tar"
+
+    class _FakeResponse:
+        def __init__(
+            self,
+            status_code: int,
+            data: bytes,
+            headers: dict[str, str],
+            fail_after_bytes: int | None = None,
+        ) -> None:
+            self.status_code = status_code
+            self._data = data
+            self.headers = headers
+            self._fail_after = fail_after_bytes
+
+        def iter_content(self, chunk_size: int = 16384):
+            sent = 0
+            while sent < len(self._data):
+                if self._fail_after is not None and sent >= self._fail_after:
+                    raise requests.exceptions.ChunkedEncodingError("simulated TCP drop")
+                end = min(sent + chunk_size, len(self._data))
+                if self._fail_after is not None:
+                    end = min(end, self._fail_after)
+                chunk = self._data[sent:end]
+                sent = end
+                yield chunk
+
+        def close(self) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, str]]] = []
+            self.attempt = 0
+
+        def get(
+            self,
+            url: str,
+            headers: dict[str, str],
+            stream: bool,
+            timeout: float,
+            allow_redirects: bool,
+        ) -> _FakeResponse:
+            self.calls.append((url, dict(headers)))
+            self.attempt += 1
+            rng_hdr = headers.get("Range")
+            if rng_hdr:
+                assert rng_hdr.startswith("bytes=") and rng_hdr.endswith("-")
+                start = int(rng_hdr[len("bytes=") : -1])
+            else:
+                start = 0
+
+            # Attempt 1: drop TCP halfway through
+            if self.attempt == 1:
+                return _FakeResponse(
+                    200,
+                    full_bytes,
+                    {"Content-Length": str(len(full_bytes))},
+                    fail_after_bytes=65_536,
+                )
+            # Attempt 2: transient HTTP 503
+            if self.attempt == 2:
+                return _FakeResponse(503, b"", {})
+            # Attempt 3: return 206 Partial Content cleanly from exact `start`
+            sub = full_bytes[start:]
+            return _FakeResponse(
+                206,
+                sub,
+                {"Content-Range": f"bytes {start}-{len(full_bytes) - 1}/{len(full_bytes)}"},
+            )
+
+    fake_sess = _FakeSession()
+    sleeps: list[float] = []
+    stream = ResumableHTTPStream(
+        url_or_resolver=resolver,
+        headers={"Authorization": "Bearer test_tok"},
+        chunk_size=16_384,
+        max_retries=5,
+        backoff_base=0.5,
+        session=fake_sess,  # type: ignore[arg-type]
+        sleep_fn=sleeps.append,
+    )
+
+    recovered: dict[str, bytes] = {}
+    with stream:
+        assert stream.readable() and not stream.seekable()
+        with tarfile.open(fileobj=stream, mode="r|") as tf:
+            for member in tf:
+                fobj = tf.extractfile(member)
+                assert fobj is not None
+                recovered[member.name] = fobj.read()
+
+    assert recovered == expected_files
+    assert stream.retries_performed == 2
+    assert resolve_calls == 3  # Re-resolved fresh signed URL on every reconnect!
+    assert fake_sess.calls[2][1]["Range"] == "bytes=65536-"
+    assert sleeps == [0.5, 1.0]
+
+
+def test_qwen_boolean_mask_extraction_left_and_right_padding() -> None:
+    """Verify `extract_masked_hidden_states` works for BOTH right- and left-padded batches."""
+    # Batch of 2 sequences with L_pad=6, D=4
+    hs = torch.arange(2 * 6 * 4, dtype=torch.float32).reshape(2, 6, 4)
+
+    # Right-padded: sample 0 has 3 real tokens [0,1,2], sample 1 has 5 real tokens [0..4]
+    mask_right = torch.tensor([[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 0]], dtype=torch.long)
+    out_r = extract_masked_hidden_states(hs, mask_right)
+    assert torch.equal(out_r[0], hs[0, :3])
+    assert torch.equal(out_r[1], hs[1, :5])
+
+    # Left-padded: sample 0 has real tokens at [3,4,5], sample 1 at [1,2,3,4,5]
+    # A naive `hs[i, :L_real]` slice would return garbage padding!
+    mask_left = torch.tensor([[0, 0, 0, 1, 1, 1], [0, 1, 1, 1, 1, 1]], dtype=torch.long)
+    out_l = extract_masked_hidden_states(hs, mask_left)
+    assert torch.equal(out_l[0], hs[0, 3:6])
+    assert torch.equal(out_l[1], hs[1, 1:6])
+
+
+def test_pixel_unshuffle_vae_bn_and_rf_health_gate() -> None:
+    """Verify F.pixel_unshuffle(2) parity with Flux2KleinPipeline, bn roundtrip, and RF MSE gate."""
+    from diffusers import Flux2KleinPipeline
+
+    z = torch.randn(2, 32, 16, 16)
+    assert torch.equal(F.pixel_unshuffle(z, 2), Flux2KleinPipeline._patchify_latents(z))
+    assert torch.equal(
+        F.pixel_shuffle(F.pixel_unshuffle(z, 2), 2),
+        Flux2KleinPipeline._unpatchify_latents(Flux2KleinPipeline._patchify_latents(z)),
+    )
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.bn = torch.nn.BatchNorm2d(128)
+            self.bn.running_mean.copy_(torch.randn(128) * 0.5)
+            self.bn.running_var.copy_(torch.rand(128) * 1.5 + 0.5)
+            self.config = type("Cfg", (), {"batch_norm_eps": 1e-4})()
+
+    vae = _DummyVAE()
+    # Construct raw latent whose 2x2-patchified channels match vae.bn mean/var
+    gen = torch.Generator().manual_seed(7)
+    unit_128 = torch.randn(4, 128, 16, 16, generator=gen)
+    std = torch.sqrt(vae.bn.running_var.view(1, 128, 1, 1) + 1e-4)
+    mean = vae.bn.running_mean.view(1, 128, 1, 1)
+    raw = F.pixel_shuffle(unit_128 * std + mean, 2)
+
+    normed = flux2_bn_normalize(raw, vae)
+    denormed = flux2_bn_denormalize(normed, vae)
+    assert torch.allclose(denormed, raw, atol=1e-5)
+
+    rf = evaluate_latent_rf_stats(normed, seed=1234)
+    assert abs(rf["latent_mean"]) <= 0.15
+    assert 0.80 <= rf["latent_std"] <= 1.25
+    assert 1.80 <= rf["sim_rf_loss"] <= 2.20
+    assert_flux2_vae_health({**rf, "recon_psnr_db": 35.0, "max_channel_mean_drift": 0.005})
+
+    # Scrambled / uncalibrated scale must FAIL assert_flux2_vae_health loudly
+    bad_rf = evaluate_latent_rf_stats(normed * 3.0, seed=1234)
+    with pytest.raises(RuntimeError, match="sim_rf_loss|latent_std"):
+        assert_flux2_vae_health({**bad_rf, "recon_psnr_db": 35.0, "max_channel_mean_drift": 0.005})
+
+
+def test_bytesio_packing_has_dino_false_and_rclone_rcat_rollback(tmp_path: Path) -> None:
+    """Verify BytesIO packing (has_dino=False), rclone rcat --size, and zero-commit on failure."""
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.rclone.retries = 3
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    assert normalize_rclone_target("gdrive:udit_fp8_dataset", "shards_512") == (
+        "gdrive:udit_fp8_dataset/shards_512"
+    )
+    cmd = build_rclone_rcat_cmd("gdrive:udit_fp8_dataset/shards_512/a.tar", 12345, cfg)
+    assert cmd == [
+        "rclone",
+        "rcat",
+        "gdrive:udit_fp8_dataset/shards_512/a.tar",
+        "--size",
+        "12345",
+        "--retries",
+        "3",
+        "--low-level-retries",
+        "10",
+    ]
+
+    # Build 1024px samples WITHOUT DINO (`dino_pca=None`)
+    samples: list[EncodedSample] = []
+    for i in range(3):
+        samples.append(
+            EncodedSample(
+                sample_uid=f"golden:dan:{i}",
+                sample_key=f"k{i:03d}_1024",
+                orig_id=f"id_{i}",
+                source="danbooru2026_top",
+                pool="golden",
+                resolution_tier=1024,
+                bucket_hw=(1024, 1024),
+                rating="explicit",
+                year=2026,
+                quality_tag="masterpiece",
+                original_caption="orig",
+                formatted_caption="fmt",
+                caption_len=8,
+                latent=quantize_fp8_e4m3fn(torch.randn(32, 128, 128)),
+                dino_pca=None,
+                text_emb=quantize_fp8_e4m3fn(torch.randn(8, 1024)),
+            )
+        )
+
+    packed = pack_samples_to_bytesio(
+        samples=samples,
+        shard_name="golden_1024px_000000.tar",
+        pool="golden",
+        resolution_tier=1024,
+        shuffle_seed=42,
+    )
+    rows = read_webdataset_shard(packed.tar_buffer, dequantize=True)
+    assert len(rows) == 3
+    for r in rows:
+        assert r["meta"]["has_dino"] is False
+        assert "dino_pca" not in r["meta"]["tensors"]
+        assert r["dino_pca"] is None
+        assert tuple(r["latent"].shape) == (32, 128, 128)
+        assert tuple(r["text_emb"].shape) == (8, 1024)
+
+    # Verify partitioned metadata parquet bytes in memory
+    meta_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
+    tbl = pq.read_table(io.BytesIO(meta_bytes))
+    assert tbl.num_rows == 3
+    assert tbl.column("has_dino").to_pylist() == [False, False, False]
+
+    # Mock rclone that FAILS every attempt -> uploader raises and state.db commits NOTHING!
+    rcat_calls: list[list[str]] = []
+
+    def failing_runner(cmd_arg: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        rcat_calls.append(cmd_arg)
+        return subprocess.CompletedProcess(cmd_arg, 1, b"", b"simulated GDrive 503 error")
+
+    db = PipelineStateDB(tmp_path / "state.db")
+    uploader_fail = RcloneRcatUploader(cfg, runner=failing_runner, sleep_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="exhausted 3 attempts"):
+        uploader_fail.upload_shard_and_metadata(
+            shard_name=packed.shard_name,
+            resolution_tier=1024,
+            tar_buffer=packed.tar_buffer,
+            metadata_part_name="part_000000.parquet",
+            metadata_parquet_bytes=meta_bytes,
+            state_db=db,
+        )
+    assert len(rcat_calls) == 3
+    # Rollback verified: nothing committed to state.db
+    assert not db.is_sample_complete("golden:dan:0", require_1024=True)
+    assert db.next_shard_index("golden", 1024) == 0
+    assert db.get_daily_uploaded_bytes() == 0
+
+    # Mock rclone that succeeds on attempt 2 + passes lsjson size & sha256 check -> commits
+    attempts = 0
+    uploaded_blobs: dict[str, bytes] = {}
+
+    def flaky_then_ok_runner(cmd_arg: list[str], **kwargs: Any) -> Any:
+        nonlocal attempts
+        if cmd_arg[1] == "rcat":
+            attempts += 1
+            if attempts == 1:
+                return subprocess.CompletedProcess(cmd_arg, 1, b"", b"transient reset")
+            dst = cmd_arg[2]
+            expected_sz = int(cmd_arg[cmd_arg.index("--size") + 1])
+            raw_in = kwargs["input"]
+            assert len(raw_in) == expected_sz
+            uploaded_blobs[dst] = raw_in
+            return subprocess.CompletedProcess(cmd_arg, 0, b"", b"")
+        if cmd_arg[1] == "lsjson":
+            assert "--hash" in cmd_arg
+            dst = cmd_arg[-1]
+            blob = uploaded_blobs[dst]
+            out = json.dumps(
+                [
+                    {
+                        "Name": Path(dst).name,
+                        "Size": len(blob),
+                        "Hashes": {"sha256": hashlib.sha256(blob).hexdigest()},
+                    }
+                ]
+            )
+            return subprocess.CompletedProcess(cmd_arg, 0, out, "")
+        raise AssertionError(f"Unexpected rclone cmd: {cmd_arg}")
+
+    # Corrupt remote SHA-256 must fail verification
+    def bad_hash_runner(cmd_arg: list[str], **kwargs: Any) -> Any:
+        if cmd_arg[1] == "rcat":
+            return subprocess.CompletedProcess(cmd_arg, 0, b"", b"")
+        if cmd_arg[1] == "lsjson":
+            dst = cmd_arg[-1]
+            out = json.dumps(
+                [{"Name": Path(dst).name, "Size": len(meta_bytes), "Hashes": {"sha256": "0" * 64}}]
+            )
+            return subprocess.CompletedProcess(cmd_arg, 0, out, "")
+        raise AssertionError(cmd_arg)
+
+    uploader_bad_hash = RcloneRcatUploader(cfg, runner=bad_hash_runner, sleep_fn=lambda _: None)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        uploader_bad_hash.upload_bytes(meta_bytes, "gdrive:udit_fp8_dataset/metadata/bad.parquet")
+
+    uploader_ok = RcloneRcatUploader(cfg, runner=flaky_then_ok_runner, sleep_fn=lambda _: None)
+    r_tar, r_meta = uploader_ok.upload_shard_and_metadata(
+        shard_name=packed.shard_name,
+        resolution_tier=1024,
+        tar_buffer=packed.tar_buffer,
+        metadata_part_name="part_000000.parquet",
+        metadata_parquet_bytes=meta_bytes,
+        state_db=db,
+    )
+    db.commit_uploaded_shard(
+        shard_name=packed.shard_name,
+        pool="golden",
+        resolution_tier=1024,
+        remote_path=r_tar,
+        metadata_remote_path=r_meta,
+        num_samples=packed.num_samples,
+        size_bytes=packed.size_bytes,
+        metadata_size_bytes=len(meta_bytes),
+        sha256=packed.sha256,
+        sample_records=packed.sample_records,
+        completed_archives=[("golden", "danbooru2026_top", "original/data-0001.tar")],
+    )
+    assert db.next_shard_index("golden", 1024) == 1
+    assert db.is_archive_completed("golden", "danbooru2026_top", "original/data-0001.tar")
+    assert db.get_daily_uploaded_bytes() == packed.size_bytes + len(meta_bytes)
+
+    # Daily 700 GB cap enforcement
+    limit = cfg.rclone.daily_upload_limit_bytes
+    db.commit_uploaded_shard(
+        shard_name="filler.tar",
+        pool="base",
+        resolution_tier=512,
+        remote_path="gdrive:x",
+        metadata_remote_path="gdrive:m",
+        num_samples=1,
+        size_bytes=limit,
+        metadata_size_bytes=0,
+        sha256="abc",
+        sample_records=[],
+    )
+    with pytest.raises(DailyUploadLimitReachedError):
+        uploader_ok.upload_shard_and_metadata(
+            shard_name="over_cap.tar",
+            resolution_tier=1024,
+            tar_buffer=packed.tar_buffer,
+            metadata_part_name="part_000001.parquet",
+            metadata_parquet_bytes=meta_bytes,
+            state_db=db,
+        )
+    db.close()
+
+
+def test_zero_disk_orchestrator_golden_dual_res_and_no_disk_artifacts(tmp_path: Path) -> None:
+    """Verify Zero-Disk orchestrator writes ZERO .tar/raw files, skips DINO on 1024, commits DB."""
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.runtime.batch_size_512 = 2
+    cfg.runtime.batch_size_1024 = 2
+    cfg.runtime.save_dino_1024 = False
+
+    # Missing dino_pca.pt fails fast
+    with pytest.raises(FileNotFoundError, match="fit_pca.py"):
+        run_streaming_pipeline(cfg, pool="golden", synthetic_samples=2, local_only=True)
+
+    pca = FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test",
+    )
+    pca.save(cfg.pca_path)
+
+    class _MockUnifiedEncoder:
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            b, bh, bw, _ = rgb_batch_u8.shape
+            out: list[EncodedBatchItem] = []
+            for i in range(b):
+                l_real = min(max_text_len, max(1, len(prompts[i].split())))
+                dino_payload = (
+                    quantize_fp8_e4m3fn(torch.randn(bh // 16, bw // 16, 64))
+                    if resolution_tier == 512
+                    else None
+                )
+                out.append(
+                    EncodedBatchItem(
+                        latent=quantize_fp8_e4m3fn(torch.randn(32, bh // 8, bw // 8)),
+                        dino_pca=dino_payload,
+                        text_emb=quantize_fp8_e4m3fn(torch.randn(l_real, 1024)),
+                        caption_len=l_real,
+                    )
+                )
+            return out
+
+        def peak_vram_gb(self) -> float:
+            return 3.8
+
+    captured_uploads: dict[str, bytes] = {}
+
+    def capture_runner(cmd_arg: list[str], **kwargs: Any) -> Any:
+        if cmd_arg[1] == "rcat":
+            dst = cmd_arg[2]
+            captured_uploads[dst] = kwargs["input"]
+            return subprocess.CompletedProcess(cmd_arg, 0, b"", b"")
+        if cmd_arg[1] == "lsjson":
+            dst = cmd_arg[-1]
+            blob = captured_uploads[dst]
+            return subprocess.CompletedProcess(
+                cmd_arg,
+                0,
+                json.dumps(
+                    [
+                        {
+                            "Name": Path(dst).name,
+                            "Size": len(blob),
+                            "Hashes": {"sha256": hashlib.sha256(blob).hexdigest()},
+                        }
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(cmd_arg)
+
+    uploader = RcloneRcatUploader(cfg, runner=capture_runner, sleep_fn=lambda _: None)
+    summary = run_streaming_pipeline(
+        cfg=cfg,
+        pool="golden",
+        synthetic_samples=4,
+        encoder_override=_MockUnifiedEncoder(),
+        uploader_override=uploader,
+    )
+
+    assert summary.samples_encoded_512 == 4
+    assert summary.samples_encoded_1024 == 4
+    assert len(summary.uploaded_shards) == 2
+
+    # Strictly ZERO .tar or image files written anywhere under tmp_path!
+    disk_files = [p.name for p in tmp_path.rglob("*") if p.is_file()]
+    assert not any(name.endswith((".tar", ".png", ".webp", ".img")) for name in disk_files)
+
+    # Inspect captured remote 512px & 1024px .tar bytes
+    tar_512_key = next(k for k in captured_uploads if "shards_512/" in k)
+    tar_1024_key = next(k for k in captured_uploads if "shards_1024/" in k)
+    s512 = read_webdataset_shard(captured_uploads[tar_512_key])
+    s1024 = read_webdataset_shard(captured_uploads[tar_1024_key])
+    assert len(s512) == 4 and len(s1024) == 4
+    assert all(x["meta"]["has_dino"] is True and x["dino_pca"] is not None for x in s512)
+    assert all(x["meta"]["has_dino"] is False and x["dino_pca"] is None for x in s1024)
+
+    with PipelineStateDB(cfg.state_db_path) as db:
+        for i in range(4):
+            assert db.is_sample_complete(f"golden:synthetic:{i}", require_1024=True)
+
+
+def test_bucketing_no_upscale_and_smart_portrait_crop() -> None:
+    """Verify 32px bucket tables, strict no-upscale guard, and upward-biased portrait crop."""
+    for h, w in (*ANIME_BUCKETS_512, *ANIME_BUCKETS_1024):
+        assert h % 32 == 0 and w % 32 == 0
+        assert max(h / w, w / h) <= 2.5
+
+    assert not check_image_geometry(480, 640, 40_000, min_short_side=512).ok
+    assert not check_image_geometry(1024, 1024, 10_000, min_short_side=512).ok
+    assert not check_image_geometry(3000, 1000, 100_000, min_short_side=512).ok
+    assert check_image_geometry(1024, 1536, 100_000, min_short_side=1024).ok
+    assert assign_bucket_no_upscale(500, 500, 512) is None
+
+    tiny_img = Image.new("RGB", (400, 400), (10, 20, 30))
+    with pytest.raises(ValueError, match="Refusing to upscale"):
+        smart_crop_resize(tiny_img, 512, 512)
+
+    arr = np.zeros((1200, 600, 3), dtype=np.uint8)
+    arr[0:300, :, 0] = 255
+    arr[900:1200, :, 2] = 255
+    cropped = smart_crop_resize(Image.fromarray(arr, mode="RGB"), 512, 512, portrait_y_offset=0.25)
+    assert cropped[:, :, 0].mean() > 20.0
+    assert cropped[:, :, 2].mean() < 1.0
+
+    img, check = decode_and_validate_image(b"not_an_image" * 5000, min_short_side=512)
+    assert img is None and check.reason == "corrupt_image"
+
+
+def test_uncensored_filtering_text_fp8_and_pca(tmp_path: Path) -> None:
+    """Verify uncensored booru filter, text formatting, FP8 quantization, and IncrementalPCA."""
+    fcfg = FilterConfig(
+        technical_blacklist=["comic", "sketch", "watermark"],
+        max_simple_bg_ratio=0.12,
+        min_artist_character_freq=25,
+    )
+    ratings = ["general", "sensitive", "questionable", "explicit"]
+    records = [
+        BooruRecord(
+            post_id=i + 1,
+            source="danbooru2026",
+            rating=ratings[i % 4],
+            year=2024,
+            score=i * 10,
+            fav_count=i * 10,
+            width=1024,
+            height=1024,
+            file_size=120_000,
+            tags_general=["1girl", "solo", "blue_sky"],
+            tags_character=["frequent_char" if i < 40 else f"rare_char_{i}"],
+            tags_artist=["frequent_artist" if i < 30 else f"rare_artist_{i}"],
+        )
+        for i in range(100)
+    ] + [
+        BooruRecord(
+            post_id=1000 + i,
+            source="danbooru2026",
+            rating="explicit",
+            year=2024,
+            score=5000 + i,
+            fav_count=5000 + i,
+            width=1024,
+            height=1024,
+            file_size=120_000,
+            tags_general=["1girl", "white_background"],
+        )
+        for i in range(40)
+    ]
+    selected, stats = filter_booru_records(records, fcfg, min_short_side=512, seed=7)
+    assert {r.rating for r in selected} == set(ratings)
+    assert stats["simple_bg_ratio"] <= 0.12 + 1e-9
+    assert {a for r in selected for a in r.tags_artist} == {"frequent_artist"}
+
+    prompt = format_booru_prompt(
+        BooruRecord(
+            post_id=1,
+            source="danbooru2026",
+            rating="e",
+            year=2025,
+            score=100,
+            fav_count=100,
+            width=1024,
+            height=1024,
+            file_size=80_000,
+            tags_general=["1girl", "solo"] + [f"tag_{i}" for i in range(50)],
+            quality_tag="masterpiece",
+        ),
+        max_tokens=16,
+        rng=random.Random(1),
+    )
+    assert prompt.startswith("explicit,") and prompt.endswith("2025, masterpiece")
+
+    stripped = strip_vlm_cliche(
+        "The image depicts a neon anime cityscape. Rain reflects purple lights.",
+        rng=random.Random(0),
+        prob=1.0,
+    )
+    assert stripped.startswith("A neon anime")
+    assert truncate_to_sentence_boundary(stripped, max_tokens=8).endswith(".")
+    assert format_vlm_caption(stripped, max_tokens=8, rng=random.Random(1)).endswith(".")
+
+    # FP8 + PCA
+    x = torch.randn((32, 16, 16), generator=torch.Generator().manual_seed(5)) * 2.0
+    p = quantize_fp8_e4m3fn(x)
+    rec = dequantize_fp8_e4m3fn(p.raw_bytes, p.shape, p.scale)
+    assert float((x - rec).abs().mean() / x.abs().mean()) < 0.05
+
+    builder = StreamingDinoPCABuilder(n_components=64, fit_batch_patches=256)
+    rng = np.random.default_rng(7)
+    for _ in range(4):
+        builder.add_patches(rng.standard_normal((256, 384)).astype(np.float32), n_images=4)
+    pca_path = tmp_path / "dino_pca.pt"
+    builder.finalize().save(pca_path)
+    loaded = require_dino_pca(pca_path)
+    assert tuple(loaded.project(torch.randn(2, 16, 16, 384)).shape) == (2, 16, 16, 64)
+
+
+def test_colab_l4_config_and_notebook_structure() -> None:
+    """Verify config_colab_l4.yaml preserves 8 GB default while setting L4 24 GB & 6-cell nb."""
+    cfg_8g = load_config(ROOT / "config.yaml")
+    assert cfg_8g.runtime.vram_ceiling_gb == 6.5
+    assert cfg_8g.runtime.batch_size_512 == 8
+    assert cfg_8g.runtime.batch_size_1024 == 2
+    assert cfg_8g.state_sync.enabled is False
+
+    cfg_l4 = load_config(ROOT / "config_colab_l4.yaml")
+    assert cfg_l4.runtime.vram_ceiling_gb == 21.0
+    assert cfg_l4.runtime.batch_size_512 == 24
+    assert cfg_l4.runtime.batch_size_1024 == 6
+    assert cfg_l4.runtime.prefetch_queue_size == 64
+    assert cfg_l4.state_sync.enabled is True
+
+    nb_path = ROOT / "colab" / "colab_l4_pipeline.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert len(nb["cells"]) == 6
+    sources = ["".join(c["source"]) for c in nb["cells"]]
+    assert "nvidia-smi" in sources[0] and "rclone" in sources[0]
+    assert "MyDrive/udit_secrets" in sources[1] and "rclone.conf" in sources[1]
+    assert "test_rclone_live.py" in sources[2] and "setup_models.py" in sources[2]
+    assert "fit_pca.py --config config_colab_l4.yaml" in sources[3]
+    assert (
+        "run_fp8_pipeline.py --config config_colab_l4.yaml --sync-state --pool base" in sources[4]
+    )
+    assert (
+        "run_fp8_pipeline.py --config config_colab_l4.yaml --sync-state --pool golden" in sources[5]
+    )
+
+
+def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> None:
+    """Verify sqlite3.backup() WAL flush, state.db.new->state.db/bak rotation & .bak restore."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.env.state_dir = tmp_path / "state_a"
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    remote_fs: dict[str, bytes] = {}
+    recorded_ops: list[tuple[str, str, str]] = []
+
+    def mock_rclone(cmd_arg: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        op = cmd_arg[1]
+        if op == "lsjson":
+            target = cmd_arg[-1]
+            if target in remote_fs:
+                payload = remote_fs[target]
+                out = json.dumps([{"Name": Path(target).name, "Size": len(payload)}])
+                return subprocess.CompletedProcess(cmd_arg, 0, out, "")
+            return subprocess.CompletedProcess(cmd_arg, 0, "[]", "")
+        if op == "copyto":
+            assert "--checksum" in cmd_arg
+            src, dst = cmd_arg[2], cmd_arg[3]
+            recorded_ops.append(("copyto", src, dst))
+            if src in remote_fs:
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(remote_fs[src])
+            else:
+                remote_fs[dst] = Path(src).read_bytes()
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        if op == "moveto":
+            src, dst = cmd_arg[2], cmd_arg[3]
+            recorded_ops.append(("moveto", src, dst))
+            assert src in remote_fs, f"moveto missing source {src}"
+            remote_fs[dst] = remote_fs.pop(src)
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        raise AssertionError(f"Unexpected rclone op: {cmd_arg}")
+
+    uploader = RcloneRcatUploader(cfg, runner=mock_rclone, sleep_fn=lambda _: None)
+    r_cur = uploader.remote_state_path("state.db")
+    r_bak = uploader.remote_state_path("state.db.bak")
+    r_new = uploader.remote_state_path("state.db.new")
+    r_pca = uploader.remote_pca_path()
+
+    with PipelineStateDB(cfg.state_db_path) as db:
+        # Commit 1 -> first push (no prior remote state.db -> no .bak yet)
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="gdrive:udit_fp8_dataset/shards_512/base_512px_000000.tar",
+            metadata_remote_path="gdrive:udit_fp8_dataset/metadata/part_000000.parquet",
+            num_samples=2,
+            size_bytes=4096,
+            metadata_size_bytes=512,
+            sha256="aaa",
+            sample_records=[("base:s:0", "0", "s", "base"), ("base:s:1", "1", "s", "base")],
+        )
+        assert uploader.push_remote_state(db) is True
+        assert not cfg.state_snapshot_path.exists()
+        assert r_cur in remote_fs and r_new not in remote_fs and r_bak not in remote_fs
+
+        # Commit 2 -> rotate state.db -> state.db.bak, then state.db.new -> state.db
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000001.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="gdrive:udit_fp8_dataset/shards_512/base_512px_000001.tar",
+            metadata_remote_path="gdrive:udit_fp8_dataset/metadata/part_000001.parquet",
+            num_samples=1,
+            size_bytes=2048,
+            metadata_size_bytes=256,
+            sha256="bbb",
+            sample_records=[("base:s:2", "2", "s", "base")],
+        )
+        assert uploader.push_remote_state(db) is True
+        assert not cfg.state_snapshot_path.exists()
+        assert r_cur in remote_fs and r_bak in remote_fs and r_new not in remote_fs
+
+    # Verify exact rotation sequence on second push
+    assert recorded_ops[-3][0] == "copyto" and recorded_ops[-3][2] == r_new
+    assert recorded_ops[-2] == ("moveto", r_cur, r_bak)
+    assert recorded_ops[-1] == ("moveto", r_new, r_cur)
+
+    # Verify standalone SQLite snapshot integrity (no WAL sidecars required)
+    verify_db_path = tmp_path / "verify_cur.db"
+    verify_db_path.write_bytes(remote_fs[r_cur])
+    conn = sqlite3.connect(str(verify_db_path))
+    try:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        cnt = conn.execute("SELECT COUNT(*) FROM processed_samples").fetchone()[0]
+        assert cnt == 3
+    finally:
+        conn.close()
+
+    # Simulate fresh Colab session where primary state.db is missing -> fallback to state.db.bak!
+    del remote_fs[r_cur]
+    pca_tmp = tmp_path / "orig_pca.pt"
+    FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=5,
+        n_patches=320,
+        model_id="test",
+    ).save(pca_tmp)
+    remote_fs[r_pca] = pca_tmp.read_bytes()
+
+    cfg_b = load_config(ROOT / "config_colab_l4.yaml")
+    cfg_b.env.state_dir = tmp_path / "state_b"
+    uploader_b = RcloneRcatUploader(cfg_b, runner=mock_rclone, sleep_fn=lambda _: None)
+    pulled = uploader_b.pull_remote_state(force=False)
+    assert pulled == {"state_db_source": "state.db.bak", "dino_pca_restored": True}
+    assert cfg_b.state_db_path.is_file()
+    assert cfg_b.pca_path.is_file()
+
+    # Reopen restored .bak DB -> contains commit 1's 2 samples (and not commit 2's 3rd sample)
+    with PipelineStateDB(cfg_b.state_db_path) as restored_db:
+        assert restored_db.is_sample_complete("base:s:0")
+        assert restored_db.is_sample_complete("base:s:1")
+        assert not restored_db.is_sample_complete("base:s:2")
+
+
+def test_background_prefetch_producer_concurrency_and_error_shutdown(tmp_path: Path) -> None:
+    """Verify prefetch producer runs off the main thread and propagates producer errors cleanly."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.runtime.batch_size_512 = 2
+    cfg.runtime.prefetch_queue_size = 4
+    cfg.state_sync.enabled = False
+
+    FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test",
+    ).save(cfg.pca_path)
+
+    def _make_sample(idx: int) -> RawStreamSample:
+        arr = np.full((512, 512, 3), (idx * 31) % 255, dtype=np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        return RawStreamSample(
+            sample_uid=f"base:prefetch:{idx}",
+            orig_id=str(idx),
+            source="test_src",
+            pool="base",
+            raw_bytes=buf.getvalue(),
+            width=512,
+            height=512,
+            rating="general",
+            year=2026,
+            quality_tag="best quality",
+            original_caption=f"sample {idx}",
+            formatted_caption_512=f"general, sample {idx}",
+            formatted_caption_1024="",
+        )
+
+    main_tid = threading.get_ident()
+    producer_tids: set[int] = set()
+    encoder_tids: set[int] = set()
+    produced_times: list[float] = []
+
+    def _good_stream():
+        for i in range(6):
+            producer_tids.add(threading.get_ident())
+            produced_times.append(time.monotonic())
+            yield _make_sample(i)
+
+    class _MockEncoder:
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            encoder_tids.add(threading.get_ident())
+            time.sleep(0.02)
+            b, bh, bw, _ = rgb_batch_u8.shape
+            return [
+                EncodedBatchItem(
+                    latent=quantize_fp8_e4m3fn(torch.randn(32, bh // 8, bw // 8)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.randn(bh // 16, bw // 16, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.randn(4, 1024)),
+                    caption_len=4,
+                )
+                for _ in range(b)
+            ]
+
+        def peak_vram_gb(self) -> float:
+            return 4.2
+
+    summary = run_streaming_pipeline(
+        cfg=cfg,
+        pool="base",
+        local_only=True,
+        sync_state=False,
+        encoder_override=_MockEncoder(),
+        stream_override=_good_stream(),
+    )
+    assert summary.samples_encoded_512 == 6
+    assert encoder_tids == {main_tid}
+    assert len(producer_tids) == 1 and main_tid not in producer_tids
+
+    # Producer raises mid-stream -> must propagate cleanly and not deadlock or leak threads
+    threads_before = {t.name for t in threading.enumerate()}
+
+    def _failing_stream():
+        yield _make_sample(100)
+        yield _make_sample(101)
+        raise RuntimeError("simulated fatal HF HTTP stream error")
+
+    with pytest.raises(RuntimeError, match="simulated fatal HF HTTP stream error"):
+        run_streaming_pipeline(
+            cfg=cfg,
+            pool="base",
+            local_only=True,
+            sync_state=False,
+            encoder_override=_MockEncoder(),
+            stream_override=_failing_stream(),
+        )
+
+    # Confirm prefetch producer & upload worker threads exited cleanly
+    remaining = {t.name for t in threading.enumerate()} - threads_before
+    assert not any("prefetch" in name or "rclone-rcat" in name for name in remaining)
+
+
+def test_daily_limit_triggers_final_state_push_and_live_smoke_helper(tmp_path: Path) -> None:
+    """Verify final push_remote_state runs on daily quota hit and test_rclone_live round-trip."""
+    from test_rclone_live import run_live_rclone_smoke_test
+
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.runtime.batch_size_512 = 1
+    cfg.rclone.daily_upload_limit_gb = 0.000001  # Tiny cap -> immediate DailyUploadLimitReached
+    cfg.rclone.retries = 1
+
+    FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test",
+    ).save(cfg.pca_path)
+
+    remote_fs: dict[str, bytes] = {}
+    push_count = 0
+
+    def mock_rclone(cmd_arg: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        nonlocal push_count
+        op = cmd_arg[1]
+        if op == "rcat":
+            dst = cmd_arg[2]
+            remote_fs[dst] = kwargs["input"]
+            return subprocess.CompletedProcess(cmd_arg, 0, b"", b"")
+        if op == "lsjson":
+            dst = cmd_arg[-1]
+            if dst in remote_fs:
+                blob = remote_fs[dst]
+                out = json.dumps(
+                    [
+                        {
+                            "Name": Path(dst).name,
+                            "Size": len(blob),
+                            "Hashes": {"sha256": hashlib.sha256(blob).hexdigest()},
+                        }
+                    ]
+                )
+                return subprocess.CompletedProcess(cmd_arg, 0, out, "")
+            return subprocess.CompletedProcess(cmd_arg, 0, "[]", "")
+        if op == "cat":
+            dst = cmd_arg[2]
+            return subprocess.CompletedProcess(cmd_arg, 0, remote_fs[dst], b"")
+        if op == "deletefile":
+            dst = cmd_arg[2]
+            remote_fs.pop(dst, None)
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        if op == "copyto":
+            src, dst = cmd_arg[2], cmd_arg[3]
+            if src in remote_fs:
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(remote_fs[src])
+            else:
+                remote_fs[dst] = Path(src).read_bytes()
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        if op == "moveto":
+            src, dst = cmd_arg[2], cmd_arg[3]
+            remote_fs[dst] = remote_fs.pop(src)
+            if dst.endswith("/state/state.db"):
+                push_count += 1
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        raise AssertionError(cmd_arg)
+
+    uploader = RcloneRcatUploader(cfg, runner=mock_rclone, sleep_fn=lambda _: None)
+
+    # 1. Verify test_rclone_live helper end-to-end (upload -> lsjson -> cat SHA-256 -> deletefile)
+    smoke_res = run_live_rclone_smoke_test(cfg, size_bytes=65_536, uploader=uploader)
+    assert smoke_res["roundtrip_match"] is True
+    assert smoke_res["deleted"] is True
+    assert smoke_res["remote_size"] == 65_536
+    assert smoke_res["remote_path"] not in remote_fs
+
+    # 2. Verify DailyUploadLimitReachedError triggers final push_remote_state
+    class _FastMockEncoder:
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            b, bh, bw, _ = rgb_batch_u8.shape
+            return [
+                EncodedBatchItem(
+                    latent=quantize_fp8_e4m3fn(torch.randn(32, bh // 8, bw // 8)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.randn(bh // 16, bw // 16, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.randn(4, 1024)),
+                    caption_len=4,
+                )
+                for _ in range(b)
+            ]
+
+    with pytest.raises(DailyUploadLimitReachedError):
+        run_streaming_pipeline(
+            cfg=cfg,
+            pool="base",
+            synthetic_samples=1,
+            sync_state=True,
+            encoder_override=_FastMockEncoder(),
+            uploader_override=uploader,
+        )
+    assert push_count == 1
+    assert uploader.remote_state_path("state.db") in remote_fs

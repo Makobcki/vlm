@@ -1,0 +1,213 @@
+# Zero-Disk Streaming FP8 Dataset Pipeline Configuration for U-DiT-0.4B (2026)
+# Sensitive credentials (HF_TOKEN) are loaded from environment / .env (gitignored).
+
+environment:
+  rclone_remote: "gdrive:udit_fp8_dataset"
+  state_dir: "pipeline_state"
+  env_file: ".env"
+
+models:
+  manifest_filename: "models_manifest.json"
+  flux2_vae:
+    primary_repo: "black-forest-labs/FLUX.2-klein-4B"
+    subfolder: "vae"
+    fallback_repos:
+      - "Comfy-Org/Flux-2-Klein-4B"
+    search_query: "AutoencoderKLFlux2"
+    required_files:
+      - "config.json"
+      - "diffusion_pytorch_model.safetensors"
+  text_encoder:
+    primary_repo: "Qwen/Qwen3.5-0.8B"
+    fallback_repos:
+      - "Qwen/Qwen3.5-0.8B-Base"
+    search_query: "Qwen3.5-0.8B"
+    hidden_state_index: -2
+    expected_hidden_size: 1024
+    # Weight-only quantization via torchao: "int8", "fp8", or "none"
+    weight_only_quant: "int8"
+  dino:
+    primary_repo: "timm/vit_small_patch16_dinov3.lvd1689m"
+    timm_model_name: "vit_small_patch16_dinov3.lvd1689m"
+    fallback_repos:
+      - "facebook/dinov3-vits16-pretrain-lvd1689m"
+    search_query: "vit_small_patch16_dinov3"
+    patch_size: 16
+
+pca:
+  artifact_filename: "dino_pca.pt"
+  remote_subpath: "dino_pca.pt"
+  n_components: 64
+  sample_images: 30000
+  patches_per_image: 64
+  batch_size: 8
+  fit_batch_patches: 4096
+  seed: 42
+
+tensor_contract:
+  # Matches U-DiT-0.4B Input Stem (NCHW [32, H/8, W/8]) and C++ REPA (NHWC [H/16, W/16, 64])
+  latent_layout: "NCHW"
+  latent_channels: 32
+  latent_downsample: 8
+  dino_layout: "NHWC"
+  dino_pca_dim: 64
+  dino_downsample: 16
+  # Skip DINOv3 encoding for 1024px shards by default (sets "has_dino": false in meta.json)
+  save_dino_1024: false
+  text_hidden_dim: 1024
+  fp8_dtype: "float8_e4m3fn"
+  fp8_max: 448.0
+  fp8_scale_min: 1.0e-12
+  shard_storage: "raw_u8"
+
+dataset_mix:
+  enable_textatlas: true
+  base_pool:
+    total_samples: 2000000
+    resolution: 512
+    max_text_len: 64
+    weights:
+      danbooru2026: 0.55
+      anime_vlm: 0.20
+      real_photo: 0.20
+      typography: 0.05
+    sources:
+      danbooru2026:
+        repo_id: "nyanko-devs/danbooru2026"
+        metadata_file: "metadata/posts-snapshot.parquet"
+        tar_pattern: "original/data-{bucket:04d}.tar"
+        priority_years: [2018, 2026]
+      anime_vlm:
+        - repo_id: "BLIP3o/BLIP3o-Pretrain-JourneyDB"
+          weight: 0.5
+          tar_glob: "JourneyDB_*.tar"
+        - repo_id: "jackyhate/text-to-image-2M"
+          weight: 0.5
+          tar_glob: "data_512_2M/data_*.tar"
+      real_photo:
+        - repo_id: "BLIP3o/BLIP3o-Pretrain-Long-Caption"
+          weight: 0.5
+          tar_glob: "sa_*.tar"
+        - repo_id: "BLIP3o/BLIP3o-Pretrain-Short-Caption"
+          weight: 0.5
+          tar_glob: "*.tar"
+      typography:
+        repo_id: "CSU-JPG/TextAtlas5M"
+        parquet_glob: "CleanTextSynth/train-*.parquet"
+  golden_pool:
+    total_samples: 500000
+    resolution: 1024
+    dual_encode_512: true
+    max_text_len: 128
+    max_text_len_512: 64
+    weights:
+      danbooru2026_top: 0.40
+      yandere2026: 0.20
+      curated_danbooru_2026: 0.15
+      highres_art: 0.15
+      highres_photo: 0.10
+    sources:
+      danbooru2026_top:
+        repo_id: "nyanko-devs/danbooru2026"
+        metadata_file: "metadata/posts-snapshot.parquet"
+        tar_pattern: "original/data-{bucket:04d}.tar"
+        priority_years: [2020, 2026]
+        min_percentile: 0.85
+      yandere2026:
+        repo_id: "nyanko-devs/yandere2026"
+        metadata_file: "metadata/metadata.parquet"
+        tar_pattern: "original/data-{bucket:04d}.tar"
+        priority_years: [2018, 2026]
+        min_percentile: 0.50
+      curated_danbooru_2026:
+        repo_id: "aipracticecafe/curated-danbooru-2026"
+        parquet_glob: "data_shard_*.parquet"
+      highres_art:
+        - repo_id: "BLIP3o/BLIP3o-Pretrain-JourneyDB"
+          weight: 0.6
+          tar_glob: "JourneyDB_*.tar"
+        - repo_id: "BLIP3o/BLIP3o-60k"
+          weight: 0.4
+          tar_glob: "*.tar"
+      highres_photo:
+        - repo_id: "BLIP3o/BLIP3o-Pretrain-Long-Caption"
+          weight: 0.7
+          tar_glob: "sa_*.tar"
+        - repo_id: "jackyhate/text-to-image-2M"
+          weight: 0.3
+          tar_glob: "data_1024_10K/data_*.tar"
+
+filters:
+  # Policy: ZERO censorship. All ratings (g, s, q, e) are explicitly allowed.
+  allow_all_ratings: true
+  min_file_bytes: 25600
+  max_aspect_ratio: 2.5
+  portrait_crop_y_offset: 0.28
+  max_simple_bg_ratio: 0.12
+  simple_bg_tags:
+    - "white_background"
+    - "simple_background"
+  min_artist_character_freq: 25
+  quality_percentiles:
+    masterpiece_min: 0.90
+    best_quality_min: 0.65
+    low_quality_max: 0.10
+  # Technical trash blacklist ONLY (editable without code changes)
+  technical_blacklist:
+    - "comic"
+    - "4koma"
+    - "speech_bubble"
+    - "monochrome"
+    - "greyscale"
+    - "sketch"
+    - "lineart"
+    - "wip"
+    - "scan"
+    - "photo"
+    - "cosplay"
+    - "lowres"
+    - "bad_anatomy"
+    - "jpeg_artifacts"
+    - "watermark"
+    - "pixel_art"
+  vlm_cliche_strip_prob: 0.50
+  cfg_dropout_prob: 0.0
+
+runtime:
+  # Simultaneous 3-encoder GPU limits (RTX 5060 Ti 8 GB VRAM)
+  vram_ceiling_gb: 6.5
+  batch_size_512: 8
+  batch_size_1024: 2
+  vae_channels_last: true
+  compile_vae: true
+  # Bounded in-memory shard accumulation (256-512 MB per shard, Queue(maxsize=1) double buffer)
+  shard_min_mb: 256
+  shard_max_mb: 512
+  max_buffered_rgb_items: 64
+  prefetch_queue_size: 64
+  shuffle_seed: 42
+  flush_tail_on_shutdown: false
+
+state_sync:
+  enabled: false
+  remote_state_subdir: "state"
+  snapshot_filename: "state.snapshot.db"
+
+http_stream:
+  chunk_size_bytes: 131072
+  timeout_sec: 30.0
+  max_retries: 8
+  backoff_base_sec: 1.0
+  backoff_max_sec: 60.0
+
+rclone:
+  retries: 5
+  low_level_retries: 10
+  rcat_backoff_base_sec: 2.0
+  verify_remote_size: true
+  verify_remote_hash: true
+  daily_upload_limit_gb: 700.0
+  shards_512_subdir: "shards_512"
+  shards_1024_subdir: "shards_1024"
+  metadata_subdir: "metadata"
+  save_local_metadata_parts: false

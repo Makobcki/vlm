@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Main CLI entrypoint for the Zero-Disk streaming FP8 dataset preparation pipeline (2026)."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from fp8_pipeline.config import load_config  # noqa: E402
+from fp8_pipeline.orchestrator import run_streaming_pipeline  # noqa: E402
+from fp8_pipeline.uploader import DailyUploadLimitReachedError  # noqa: E402
+
+
+def main() -> int:
+    """CLI entrypoint for running the Zero-Disk resumable FP8 dataset pipeline."""
+    parser = argparse.ArgumentParser(
+        description="Run Zero-Disk streaming FP8 dataset pipeline for U-DiT-0.4B (2026)."
+    )
+    parser.add_argument(
+        "--config", type=Path, default=Path("config.yaml"), help="Path to config.yaml."
+    )
+    parser.add_argument(
+        "--pool",
+        choices=("base", "golden", "both"),
+        default="base",
+        help="Target pool: base (512px), golden (dual 512px+1024px), or both.",
+    )
+    parser.add_argument(
+        "--max-samples",
+        type=int,
+        default=None,
+        help="Optional cap on total ingested images per pool.",
+    )
+    parser.add_argument(
+        "--synthetic-samples",
+        type=int,
+        default=None,
+        help="Run end-to-end on N synthetic images in RAM (no HF stream; for smoke tests).",
+    )
+    parser.add_argument(
+        "--sync-state",
+        action="store_true",
+        default=None,
+        help=(
+            "Force pull of remote state.db / dino_pca.pt before start and push atomic "
+            "state.db backups after every shard (overrides state_sync.enabled)."
+        ),
+    )
+    parser.add_argument(
+        "--flush-tail-on-shutdown",
+        action="store_true",
+        default=None,
+        help="Flush partial tail buffer as a mini-shard on Ctrl+C / SIGTERM.",
+    )
+    parser.add_argument("--device", default="cuda", help="Torch device (cuda or cpu).")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Pass --dry-run to `rclone rcat` (no files written on Google Drive).",
+    )
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Skip `rclone rcat` uploads completely (for local benchmarking/tests).",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    cfg = load_config(args.config)
+    try:
+        summary = run_streaming_pipeline(
+            cfg=cfg,
+            pool=args.pool,
+            max_samples=args.max_samples,
+            synthetic_samples=args.synthetic_samples,
+            device=args.device,
+            dry_run=args.dry_run,
+            local_only=args.local_only,
+            flush_tail_on_shutdown=args.flush_tail_on_shutdown,
+            sync_state=args.sync_state,
+        )
+    except DailyUploadLimitReachedError as exc:
+        logging.warning(
+            "%s — Final state.db sync complete (if enabled). "
+            "Safe to resume tomorrow with the same command (exit code 0).",
+            exc,
+        )
+        return 0
+
+    logging.info(
+        "Zero-Disk pipeline finished (pool=%s, interrupted=%s): 512px=%d, 1024px=%d, "
+        "shards=%d, peak VRAM=%.2f GB, elapsed=%.1fs",
+        summary.pool,
+        summary.interrupted,
+        summary.samples_encoded_512,
+        summary.samples_encoded_1024,
+        len(summary.uploaded_shards),
+        summary.peak_vram_gb,
+        summary.elapsed_sec,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

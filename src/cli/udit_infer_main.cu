@@ -1,0 +1,123 @@
+/**
+ * @file udit_infer_main.cu
+ * @brief Native CUDA 13.4 CLI sampler for 4-NFE CFG-free DMD2 & N-step CFG inference + profiler.
+ */
+
+#include "udit_ops_train.h"
+
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void print_help() {
+    std::cout
+        << "Usage: udit_infer [options]\n"
+        << "Options:\n"
+        << "  --config <path>          JSON config (optional, defaults to canonical 0.4B)\n"
+        << "  --checkpoint <path>      Optional .udit backbone checkpoint\n"
+        << "  --height <H>             Image height (multiple of 32, default: 1024)\n"
+        << "  --width <W>              Image width (multiple of 32, default: 1024)\n"
+        << "  --text-len <L>           Prompt token length <= 256 (default: 128)\n"
+        << "  --nfe <N>                Euler NFE steps (default: 4 for DMD2)\n"
+        << "  --shift-alpha <A>        Flow shift alpha (default: 3.0 at 1024px)\n"
+        << "  --precision <mode>       bf16 | fp8 | mxfp8 (default: fp8)\n"
+        << "  --looped                 Enable Looped-DiT v1.1 (34 effective DiT blocks)\n"
+        << "  --help                   Show this help\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string config_path;
+    std::string ckpt_path;
+    std::string prec = "fp8";
+    int H = 1024, W = 1024, L = 128, nfe = 4;
+    float shift_alpha = 3.0f;
+    bool looped = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            print_help();
+            return 0;
+        } else if (arg == "--config" && i + 1 < argc) {
+            config_path = argv[++i];
+        } else if (arg == "--checkpoint" && i + 1 < argc) {
+            ckpt_path = argv[++i];
+        } else if (arg == "--height" && i + 1 < argc) {
+            H = std::stoi(argv[++i]);
+        } else if (arg == "--width" && i + 1 < argc) {
+            W = std::stoi(argv[++i]);
+        } else if (arg == "--text-len" && i + 1 < argc) {
+            L = std::stoi(argv[++i]);
+        } else if (arg == "--nfe" && i + 1 < argc) {
+            nfe = std::stoi(argv[++i]);
+        } else if (arg == "--shift-alpha" && i + 1 < argc) {
+            shift_alpha = std::stof(argv[++i]);
+        } else if (arg == "--precision" && i + 1 < argc) {
+            prec = argv[++i];
+        } else if (arg == "--looped") {
+            looped = true;
+        } else {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            print_help();
+            return 2;
+        }
+    }
+
+    try {
+        udit::UDiTConfig cfg = config_path.empty() ? udit::UDiTConfig::canonical_0_4b()
+                                                   : udit::UDiTConfig::from_json_file(config_path);
+        cfg.looped_dit_v11 = looped;
+        if (prec == "bf16") cfg.precision = udit::PrecisionMode::BF16_BASE;
+        else if (prec == "fp8") cfg.precision = udit::PrecisionMode::FP8_DYNAMIC;
+        else if (prec == "mxfp8") cfg.precision = udit::PrecisionMode::MXFP8_SM120F;
+        else {
+            std::cerr << "Invalid --precision value: " << prec << "\n";
+            return 2;
+        }
+
+        udit::CudaContext ctx(0);
+        udit::UDiTModel model(ctx, cfg, false, false);
+        if (!ckpt_path.empty()) model.load_checkpoint(ckpt_path);
+
+        auto rep = model.audit_parameter_budget();
+        udit::UDiTTrainer trainer(model);
+
+        std::vector<udit::bf16> h_txt(static_cast<size_t>(L) * cfg.d_txt, udit::f32_to_bf16(0.1f));
+        std::vector<uint8_t> h_mask(L, 1);
+        udit::DeviceBuffer<udit::bf16> d_txt, d_lat;
+        udit::DeviceBuffer<uint8_t> d_mask;
+        d_txt.copy_from_host(h_txt.data(), h_txt.size(), ctx.stream);
+        d_mask.copy_from_host(h_mask.data(), h_mask.size(), ctx.stream);
+        ctx.sync();
+
+        // Warmup 1 step
+        trainer.sample_euler_rf(d_txt.data(), d_mask.data(), nullptr, nullptr, 1, L, H, W, 1,
+                                shift_alpha, 1.0f, d_lat);
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        trainer.sample_euler_rf(d_txt.data(), d_mask.data(), nullptr, nullptr, 1, L, H, W, nfe,
+                                shift_alpha, 1.0f, d_lat);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        double gmac_step = (L <= 128) ? rep.gmac_1024_l128 : rep.gmac_1024_l256;
+        std::printf("U-DiT-0.4B Inference (%s, sm_%d%d, %s)\n", ctx.props.name, ctx.props.major,
+                    ctx.props.minor, prec.c_str());
+        std::printf("  Backbone params : %.2fM (effective DiT blocks: %d)\n",
+                    rep.backbone_total / 1e6, model.last_effective_dit_passes());
+        std::printf("  Resolution / L  : %dx%d (latent [1, 32, %d, %d]), L=%d\n", H, W, H / 8,
+                    W / 8, L);
+        std::printf("  NFE=%d latency  : %.2f ms total (%.2f ms/NFE) | ~%.2f TMAC total\n", nfe,
+                    total_ms, total_ms / nfe, (gmac_step * nfe) / 1000.0);
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}

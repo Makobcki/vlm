@@ -1,0 +1,727 @@
+"""Zero-Disk streaming orchestrator: micro-buffer + dual RAM-buffer + background rclone rcat."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+import queue
+import signal
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from .bucketing import assign_bucket_no_upscale, smart_crop_resize
+from .config import PipelineConfig
+from .encoders import UnifiedFP8Encoder
+from .models import ModelsManifest
+from .packing import EncodedSample, PackedShardBuffer, pack_samples_to_bytesio
+from .pca import require_dino_pca
+from .sources import (
+    RawStreamSample,
+    build_pool_stream_iterators,
+    generate_synthetic_stream,
+    interleave_weighted_sources,
+)
+from .state import PipelineStateDB, build_metadata_parquet_bytes
+from .uploader import DailyUploadLimitReachedError, RcloneRcatUploader
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _MicroBucketItem:
+    sample: RawStreamSample
+    resolution_tier: int
+    bucket_hw: tuple[int, int]
+    rgb_u8: np.ndarray
+    prompt: str
+    max_text_len: int
+
+
+@dataclass
+class ShardUploadJob:
+    """In-memory shard + partitioned metadata payload queued for background `rclone rcat`."""
+
+    packed: PackedShardBuffer
+    metadata_part_name: str
+    metadata_parquet_bytes: bytes
+    completed_archives: list[tuple[str, str, str]] = field(default_factory=list)
+
+
+@dataclass
+class UploadedShardReport:
+    """Summary of one confirmed zero-disk uploaded shard."""
+
+    shard_name: str
+    pool: str
+    resolution_tier: int
+    num_samples: int
+    size_bytes: int
+    remote_path: str
+    metadata_remote_path: str
+
+
+@dataclass
+class PipelineRunSummary:
+    """Aggregated telemetry returned by `run_streaming_pipeline`."""
+
+    pool: str
+    samples_encoded_512: int
+    samples_encoded_1024: int
+    uploaded_shards: list[UploadedShardReport]
+    peak_vram_gb: float
+    elapsed_sec: float
+    interrupted: bool = False
+
+
+def _short_uid_hash(uid: str) -> str:
+    return hashlib.blake2b(uid.encode("utf-8"), digest_size=8).hexdigest()
+
+
+class _ShardAccumulator:
+    """In-memory FP8 sample accumulator for a single resolution tier (256-512 MB target)."""
+
+    def __init__(self, pool: str, resolution_tier: int, start_shard_idx: int) -> None:
+        self.pool = pool
+        self.resolution_tier = resolution_tier
+        self.shard_idx = start_shard_idx
+        self.samples: list[EncodedSample] = []
+        self.est_bytes: int = 1024
+
+    def add(self, sample: EncodedSample) -> int:
+        """Append one encoded sample and return updated estimated `.tar` size."""
+        self.samples.append(sample)
+        self.est_bytes += sample.estimated_tar_bytes()
+        return self.est_bytes
+
+    def pop_packed(self, shuffle_seed: int) -> PackedShardBuffer:
+        """Pack accumulated samples into `io.BytesIO`, advance shard index, and clear RAM list."""
+        shard_name = f"{self.pool}_{self.resolution_tier}px_{self.shard_idx:06d}.tar"
+        packed = pack_samples_to_bytesio(
+            samples=self.samples,
+            shard_name=shard_name,
+            pool=self.pool,
+            resolution_tier=self.resolution_tier,
+            shuffle_seed=shuffle_seed + self.shard_idx * 17 + self.resolution_tier,
+        )
+        self.shard_idx += 1
+        self.samples.clear()
+        self.est_bytes = 1024
+        return packed
+
+
+class _PrefetchProducer:
+    """Background HTTP + PIL decode/smart-crop producer bounded by `Queue(maxsize=N)`.
+
+    Decouples network I/O and CPU image decoding/resizing from the GPU encoding loop so L4
+    (24 GB VRAM) and desktop GPUs never stall waiting on HTTP chunks or PIL resizes.
+    """
+
+    def __init__(
+        self,
+        stream: Any,
+        state_db: PipelineStateDB,
+        resolutions: list[int],
+        require_1024: bool,
+        max_l512: int,
+        max_l1024: int,
+        portrait_y_offset: float,
+        max_samples: int | None,
+        stop_event: threading.Event,
+        queue_size: int = 64,
+        pool_name: str = "base",
+    ) -> None:
+        self._stream = stream
+        self._state_db = state_db
+        self._resolutions = list(resolutions)
+        self._require_1024 = require_1024
+        self._max_l512 = max_l512
+        self._max_l1024 = max_l1024
+        self._portrait_y_offset = portrait_y_offset
+        self._max_samples = max_samples
+        self._stop_event = stop_event
+        self._local_stop = threading.Event()
+        self.queue: queue.Queue[list[_MicroBucketItem] | None] = queue.Queue(
+            maxsize=max(1, int(queue_size))
+        )
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self.ingested_count = 0
+        self._thread = threading.Thread(
+            target=self._producer_loop,
+            name=f"http-pil-prefetch-{pool_name}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _should_stop(self) -> bool:
+        return self._stop_event.is_set() or self._local_stop.is_set()
+
+    def _set_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = exc
+
+    def check_error(self) -> None:
+        """Re-raise any exception encountered inside the background prefetch producer."""
+        with self._error_lock:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def _put_item(self, item: list[_MicroBucketItem]) -> bool:
+        """Enqueue a cropped item list while remaining responsive to shutdown signals."""
+        while not self._should_stop():
+            try:
+                self.queue.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _push_sentinel(self) -> None:
+        """Signal EOF to consumer without ever deadlocking on a full queue."""
+        while True:
+            try:
+                self.queue.put(None, timeout=0.1)
+                return
+            except queue.Full:
+                if self._should_stop():
+                    try:
+                        self.queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        self.queue.put_nowait(None)
+                    except queue.Full:
+                        pass
+                    return
+
+    def _producer_loop(self) -> None:
+        try:
+            for sample in self._stream:
+                if self._should_stop():
+                    break
+                if self._max_samples is not None and self.ingested_count >= self._max_samples:
+                    break
+                if self._state_db.is_sample_complete(
+                    sample.sample_uid, require_1024=self._require_1024
+                ):
+                    continue
+
+                with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
+                    rgb_im = opened.convert("RGB")
+                    w, h = rgb_im.size
+                    assigned: dict[int, tuple[int, int]] = {}
+                    ok_all = True
+                    for res in self._resolutions:
+                        b_hw = assign_bucket_no_upscale(w, h, base_res=res)
+                        if b_hw is None:
+                            ok_all = False
+                            break
+                        assigned[res] = b_hw
+                    if not ok_all:
+                        continue
+
+                    sample.raw_bytes = b""
+                    cropped_items: list[_MicroBucketItem] = []
+                    for res in self._resolutions:
+                        bh, bw = assigned[res]
+                        cropped = smart_crop_resize(
+                            rgb_im,
+                            target_h=bh,
+                            target_w=bw,
+                            portrait_y_offset=self._portrait_y_offset,
+                        )
+                        prompt = (
+                            sample.formatted_caption_1024
+                            if (res == 1024 and sample.formatted_caption_1024)
+                            else sample.formatted_caption_512
+                        )
+                        l_max = self._max_l1024 if res == 1024 else self._max_l512
+                        cropped_items.append(
+                            _MicroBucketItem(
+                                sample=sample,
+                                resolution_tier=res,
+                                bucket_hw=(bh, bw),
+                                rgb_u8=cropped,
+                                prompt=prompt,
+                                max_text_len=l_max,
+                            )
+                        )
+
+                self.ingested_count += 1
+                if not self._put_item(cropped_items):
+                    break
+        except BaseException as exc:
+            self._set_error(exc)
+        finally:
+            self._push_sentinel()
+
+    def stop_and_join(self, timeout: float = 10.0) -> None:
+        """Signal the producer to stop, drain its queue to prevent blocking, and join cleanly."""
+        self._local_stop.set()
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=timeout)
+
+
+class _AsyncUploadWorker:
+    """Background uploader backed by `Queue(maxsize=1)` for strict double-buffer RAM bounding."""
+
+    def __init__(
+        self,
+        cfg: PipelineConfig,
+        state_db: PipelineStateDB,
+        uploader: RcloneRcatUploader,
+        on_shard_uploaded: list[UploadedShardReport],
+        sync_state: bool = False,
+    ) -> None:
+        self.cfg = cfg
+        self.state_db = state_db
+        self.uploader = uploader
+        self.reports = on_shard_uploaded
+        self.sync_state = sync_state
+        self._queue: queue.Queue[ShardUploadJob | None] = queue.Queue(maxsize=1)
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self._thread = threading.Thread(
+            target=self._worker_loop, name="rclone-rcat-worker", daemon=False
+        )
+        self._thread.start()
+
+    def _set_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = exc
+
+    def check_error(self) -> None:
+        """Re-raise any background upload failure (e.g. DailyUploadLimitReachedError)."""
+        with self._error_lock:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def submit(self, job: ShardUploadJob) -> None:
+        """Enqueue a packed shard (blocks when 1 shard is already uploading -> RAM backpressure)."""
+        self.check_error()
+        while True:
+            self.check_error()
+            try:
+                self._queue.put(job, timeout=0.25)
+                return
+            except queue.Full:
+                continue
+
+    def _worker_loop(self) -> None:
+        while True:
+            job = self._queue.get()
+            if job is None:
+                self._queue.task_done()
+                return
+            try:
+                remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
+                    shard_name=job.packed.shard_name,
+                    resolution_tier=job.packed.resolution_tier,
+                    tar_buffer=job.packed.tar_buffer,
+                    metadata_part_name=job.metadata_part_name,
+                    metadata_parquet_bytes=job.metadata_parquet_bytes,
+                    state_db=self.state_db,
+                )
+
+                # Optional tiny local copy of partitioned metadata parquet
+                if self.cfg.rclone.save_local_metadata_parts:
+                    self.cfg.local_metadata_dir.mkdir(parents=True, exist_ok=True)
+                    (self.cfg.local_metadata_dir / job.metadata_part_name).write_bytes(
+                        job.metadata_parquet_bytes
+                    )
+
+                # Atomic SQLite commit ONLY AFTER confirmed remote upload
+                self.state_db.commit_uploaded_shard(
+                    shard_name=job.packed.shard_name,
+                    pool=job.packed.pool,
+                    resolution_tier=job.packed.resolution_tier,
+                    remote_path=remote_tar,
+                    metadata_remote_path=remote_meta,
+                    num_samples=job.packed.num_samples,
+                    size_bytes=job.packed.size_bytes,
+                    metadata_size_bytes=len(job.metadata_parquet_bytes),
+                    sha256=job.packed.sha256,
+                    sample_records=job.packed.sample_records,
+                    completed_archives=job.completed_archives,
+                )
+                # Atomic remote state.db backup inside the same background thread (non-blocking GPU)
+                if self.sync_state:
+                    self.uploader.push_remote_state(self.state_db)
+                self.reports.append(
+                    UploadedShardReport(
+                        shard_name=job.packed.shard_name,
+                        pool=job.packed.pool,
+                        resolution_tier=job.packed.resolution_tier,
+                        num_samples=job.packed.num_samples,
+                        size_bytes=job.packed.size_bytes,
+                        remote_path=remote_tar,
+                        metadata_remote_path=remote_meta,
+                    )
+                )
+                logger.info(
+                    "Confirmed upload & committed %s (%d samples, %.2f MB) -> %s",
+                    job.packed.shard_name,
+                    job.packed.num_samples,
+                    job.packed.size_bytes / (1024**2),
+                    remote_tar,
+                )
+            except BaseException as exc:
+                self._set_error(exc)
+            finally:
+                # Immediately free BytesIO buffers
+                job.packed.tar_buffer.close()
+                self._queue.task_done()
+
+    def join_and_close(self) -> None:
+        """Wait for any active `rclone rcat` job to finish cleanly, then shut down worker thread."""
+        self._queue.put(None)
+        self._thread.join()
+        self.check_error()
+
+
+def run_streaming_pipeline(
+    cfg: PipelineConfig,
+    pool: str = "base",
+    max_samples: int | None = None,
+    synthetic_samples: int | None = None,
+    device: str = "cuda",
+    dry_run: bool = False,
+    local_only: bool = False,
+    flush_tail_on_shutdown: bool | None = None,
+    sync_state: bool | None = None,
+    encoder_override: Any | None = None,
+    uploader_override: RcloneRcatUploader | None = None,
+    stream_override: Any | None = None,
+) -> PipelineRunSummary:
+    """Run Zero-Disk streaming FP8 pipeline with prefetch thread, dual RAM-buffer & `rclone rcat`.
+
+    Guarantees:
+      - Zero raw images, remote `.tar` archives, or packed FP8 shards written to local disk.
+      - Optional remote state restore (`pull_remote_state`) before opening `state.db` / `dino_pca`.
+      - Fails fast if frozen `dino_pca.pt` is missing.
+      - All 3 encoders stay resident simultaneously on GPU (`UnifiedFP8Encoder`).
+      - Background HTTP + PIL prefetch producer (`Queue(maxsize=prefetch_queue_size)`) feeds GPU.
+      - Golden pool dual-encodes every image in RAM into BOTH `acc_512` and `acc_1024`.
+      - Strict `Queue(maxsize=1)` backpressure bounds upload RAM to 1 uploading + 1 building shard.
+      - Atomic `state.db` commit + optional `push_remote_state` run ONLY AFTER confirmed upload.
+      - Graceful `SIGINT`/`SIGTERM` waits for active `rclone rcat` and drops un-uploaded tails.
+    """
+    t0 = time.monotonic()
+    cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+    sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
+    force_pull = sync_state is True
+
+    uploader = uploader_override or RcloneRcatUploader(cfg, dry_run=dry_run, local_only=local_only)
+    if sync_enabled:
+        uploader.pull_remote_state(force=force_pull)
+
+    pca = require_dino_pca(cfg.pca_path)
+
+    if encoder_override is None:
+        manifest = ModelsManifest.load(cfg.models_manifest_path)
+        encoder: Any = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
+        owns_encoder = True
+    else:
+        encoder = encoder_override
+        owns_encoder = False
+
+    flush_tail = (
+        cfg.runtime.flush_tail_on_shutdown
+        if flush_tail_on_shutdown is None
+        else flush_tail_on_shutdown
+    )
+
+    stop_event = threading.Event()
+    prev_sigint = None
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.warning("Received signal %d — stopping ingestion gracefully...", signum)
+        stop_event.set()
+
+    if in_main_thread:
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
+    pools_to_run = ["base", "golden"] if pool == "both" else [pool]
+    uploaded_reports: list[UploadedShardReport] = []
+    total_enc_512 = 0
+    total_enc_1024 = 0
+    peak_vram = 0.0
+
+    # Completed remote archives waiting to be committed atomically with the next uploaded shard
+    pending_archives: list[tuple[str, str, str]] = []
+    archive_lock = threading.Lock()
+
+    def _on_archive_finished(c_pool: str, c_source: str, c_archive: str) -> None:
+        with archive_lock:
+            pending_archives.append((c_pool, c_source, c_archive))
+
+    def _pop_completed_archives() -> list[tuple[str, str, str]]:
+        with archive_lock:
+            out = list(pending_archives)
+            pending_archives.clear()
+            return out
+
+    shard_min_bytes = cfg.runtime.shard_min_mb * 1024 * 1024
+    shard_max_bytes = cfg.runtime.shard_max_mb * 1024 * 1024
+    max_l512 = int(cfg.raw["dataset_mix"]["base_pool"]["max_text_len"])
+    max_l1024 = int(cfg.raw["dataset_mix"]["golden_pool"]["max_text_len"])
+
+    try:
+        with PipelineStateDB(cfg.state_db_path) as state_db:
+            worker = _AsyncUploadWorker(
+                cfg, state_db, uploader, uploaded_reports, sync_state=sync_enabled
+            )
+            meta_part_idx = state_db.next_metadata_part_index()
+
+            def _enqueue_shard(acc: _ShardAccumulator) -> None:
+                nonlocal meta_part_idx
+                if not acc.samples:
+                    return
+                packed = acc.pop_packed(shuffle_seed=cfg.runtime.shuffle_seed)
+                part_name = f"part_{meta_part_idx:06d}.parquet"
+                meta_part_idx += 1
+                meta_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
+                job = ShardUploadJob(
+                    packed=packed,
+                    metadata_part_name=part_name,
+                    metadata_parquet_bytes=meta_bytes,
+                    completed_archives=_pop_completed_archives(),
+                )
+                worker.submit(job)
+
+            def _maybe_roll_accumulator(acc: _ShardAccumulator, next_est: int) -> None:
+                if acc.samples and (
+                    acc.est_bytes + next_est > shard_max_bytes or acc.est_bytes >= shard_min_bytes
+                ):
+                    _enqueue_shard(acc)
+
+            try:
+                try:
+                    for cur_pool in pools_to_run:
+                        if stop_event.is_set():
+                            break
+                        dual_res = cur_pool == "golden" and bool(
+                            cfg.raw.get("dataset_mix", {})
+                            .get("golden_pool", {})
+                            .get("dual_encode_512", True)
+                        )
+                        resolutions = (
+                            [512, 1024] if dual_res else ([1024] if cur_pool == "golden" else [512])
+                        )
+                        require_1024 = 1024 in resolutions
+
+                        accs: dict[int, _ShardAccumulator] = {
+                            r: _ShardAccumulator(
+                                pool=cur_pool,
+                                resolution_tier=r,
+                                start_shard_idx=state_db.next_shard_index(cur_pool, r),
+                            )
+                            for r in resolutions
+                        }
+                        # Micro-buffer queues keyed by (resolution_tier, bucket_h, bucket_w)
+                        micro_queues: dict[tuple[int, int, int], list[_MicroBucketItem]] = {}
+                        buffered_rgb_count = 0
+
+                        def _flush_micro_bucket(
+                            key: tuple[int, int, int],
+                            queues_ref: dict[
+                                tuple[int, int, int], list[_MicroBucketItem]
+                            ] = micro_queues,
+                            accs_ref: dict[int, _ShardAccumulator] = accs,
+                        ) -> None:
+                            nonlocal buffered_rgb_count, total_enc_512, total_enc_1024
+                            items = queues_ref.get(key)
+                            if not items:
+                                return
+                            res_tier = key[0]
+                            rgb_arr = np.stack([it.rgb_u8 for it in items], axis=0)
+                            prompts = [it.prompt for it in items]
+                            l_max = items[0].max_text_len
+                            # Free raw RGB refs immediately after stacking
+                            buffered_rgb_count -= len(items)
+                            queues_ref[key] = []
+
+                            encoded_list = encoder.encode_batch(
+                                rgb_batch_u8=rgb_arr,
+                                prompts=prompts,
+                                resolution_tier=res_tier,
+                                max_text_len=l_max,
+                            )
+                            del rgb_arr
+
+                            acc = accs_ref[res_tier]
+                            for it, enc in zip(items, encoded_list, strict=True):
+                                uid_short = _short_uid_hash(it.sample.sample_uid)
+                                enc_sample = EncodedSample(
+                                    sample_uid=it.sample.sample_uid,
+                                    sample_key=f"{uid_short}_{res_tier}",
+                                    orig_id=it.sample.orig_id,
+                                    source=it.sample.source,
+                                    pool=it.sample.pool,
+                                    resolution_tier=res_tier,
+                                    bucket_hw=it.bucket_hw,
+                                    rating=it.sample.rating,
+                                    year=it.sample.year,
+                                    quality_tag=it.sample.quality_tag,
+                                    original_caption=it.sample.original_caption,
+                                    formatted_caption=it.prompt,
+                                    caption_len=enc.caption_len,
+                                    latent=enc.latent,
+                                    dino_pca=enc.dino_pca,
+                                    text_emb=enc.text_emb,
+                                )
+                                _maybe_roll_accumulator(acc, enc_sample.estimated_tar_bytes())
+                                acc.add(enc_sample)
+                                if res_tier == 512:
+                                    total_enc_512 += 1
+                                else:
+                                    total_enc_1024 += 1
+
+                        # Construct zero-disk source stream
+                        if stream_override is not None:
+                            stream: Any = stream_override
+                        elif synthetic_samples is not None:
+                            syn_res = 1024 if cur_pool == "golden" else 512
+                            stream = generate_synthetic_stream(
+                                pool=cur_pool,
+                                count=synthetic_samples,
+                                resolution=syn_res,
+                                seed=cfg.runtime.shuffle_seed,
+                            )
+                        else:
+                            if hasattr(encoder, "clone_tokenizer"):
+                                tok = encoder.clone_tokenizer()
+                            else:
+                                tok = getattr(encoder, "tokenizer", None)
+                            iters, weights = build_pool_stream_iterators(
+                                pool=cur_pool,
+                                cfg=cfg,
+                                state_db=state_db,
+                                on_archive_finished=_on_archive_finished,
+                                tokenizer=tok,
+                                seed=cfg.runtime.shuffle_seed,
+                            )
+                            stream = interleave_weighted_sources(
+                                iters, weights, seed=cfg.runtime.shuffle_seed
+                            )
+
+                        producer = _PrefetchProducer(
+                            stream=stream,
+                            state_db=state_db,
+                            resolutions=resolutions,
+                            require_1024=require_1024,
+                            max_l512=max_l512,
+                            max_l1024=max_l1024,
+                            portrait_y_offset=cfg.filters.portrait_crop_y_offset,
+                            max_samples=max_samples,
+                            stop_event=stop_event,
+                            queue_size=cfg.runtime.prefetch_queue_size,
+                            pool_name=cur_pool,
+                        )
+                        pool_had_error = False
+                        try:
+                            while True:
+                                worker.check_error()
+                                producer.check_error()
+                                if stop_event.is_set():
+                                    break
+                                try:
+                                    cropped_items = producer.queue.get(timeout=0.25)
+                                except queue.Empty:
+                                    continue
+                                if cropped_items is None:
+                                    producer.check_error()
+                                    break
+
+                                for item in cropped_items:
+                                    res = item.resolution_tier
+                                    bh, bw = item.bucket_hw
+                                    bkey = (res, bh, bw)
+                                    micro_queues.setdefault(bkey, []).append(item)
+                                    buffered_rgb_count += 1
+
+                                    target_bs = (
+                                        cfg.runtime.batch_size_1024
+                                        if res == 1024
+                                        else cfg.runtime.batch_size_512
+                                    )
+                                    if len(micro_queues[bkey]) >= max(1, target_bs):
+                                        _flush_micro_bucket(bkey)
+
+                                # Cap total RGB micro-buffer RAM across all buckets
+                                while buffered_rgb_count >= cfg.runtime.max_buffered_rgb_items:
+                                    largest = max(micro_queues, key=lambda k: len(micro_queues[k]))
+                                    if not micro_queues[largest]:
+                                        break
+                                    _flush_micro_bucket(largest)
+                        except BaseException:
+                            pool_had_error = True
+                            raise
+                        finally:
+                            producer.stop_and_join()
+
+                        # End of stream or interrupted: flush remaining micro-buckets and tails
+                        should_flush_tail = (
+                            (not stop_event.is_set()) or flush_tail
+                        ) and not pool_had_error
+                        if should_flush_tail:
+                            for bkey in list(micro_queues.keys()):
+                                _flush_micro_bucket(bkey)
+                            for res in resolutions:
+                                if accs[res].samples:
+                                    _enqueue_shard(accs[res])
+                        else:
+                            logger.info(
+                                "Shutdown requested (flush_tail_on_shutdown=False): "
+                                "discarding un-uploaded tail without committing to state.db."
+                            )
+                            micro_queues.clear()
+                            for acc in accs.values():
+                                acc.samples.clear()
+                finally:
+                    # Wait for any in-flight rclone rcat upload in Queue(maxsize=1) to complete
+                    worker.join_and_close()
+            except DailyUploadLimitReachedError:
+                if sync_enabled:
+                    logger.info(
+                        "Daily upload limit reached — pushing final atomic state.db backup..."
+                    )
+                    uploader.push_remote_state(state_db)
+                raise
+    finally:
+        if in_main_thread:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        if hasattr(encoder, "peak_vram_gb"):
+            peak_vram = float(encoder.peak_vram_gb())
+        if owns_encoder and hasattr(encoder, "close"):
+            peak_vram = max(peak_vram, float(encoder.close()))
+
+    return PipelineRunSummary(
+        pool=pool,
+        samples_encoded_512=total_enc_512,
+        samples_encoded_1024=total_enc_1024,
+        uploaded_shards=uploaded_reports,
+        peak_vram_gb=peak_vram,
+        elapsed_sec=time.monotonic() - t0,
+        interrupted=stop_event.is_set(),
+    )

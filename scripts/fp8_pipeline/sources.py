@@ -1,0 +1,1078 @@
+"""Zero-Disk HTTP Range streaming (`ResumableHTTPStream`) and 2026 HF dataset source adapters."""
+
+from __future__ import annotations
+
+import fnmatch
+import http.client
+import io
+import json
+import logging
+import random
+import tarfile
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow.parquet as pq
+import requests
+from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, hf_hub_url
+from PIL import Image
+
+from .bucketing import decode_and_validate_image
+from .config import HttpStreamConfig, PipelineConfig
+from .filtering import BooruRecord, filter_booru_records, normalize_booru_rating
+from .state import PipelineStateDB
+from .text_format import format_booru_prompt, format_vlm_caption, make_token_counter
+
+logger = logging.getLogger(__name__)
+
+_IMAGE_EXTS = (".webp", ".jpg", ".jpeg", ".png", ".bmp")
+_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+class ResumableHTTPStream(io.RawIOBase):
+    """Forward-only in-memory HTTP Range stream with automatic reconnect and URL re-resolution.
+
+    Reads remote files (such as Hugging Face `.tar` shards) in 64-256 KB chunks strictly in RAM,
+    tracking `self.pos`. On any network interruption, timeout, incomplete read, or HTTP 429/5xx,
+    applies exponential backoff, re-resolves the URL via `url_resolver` (refreshing expired signed
+    CDN/Xet redirect links), and resumes with `Range: bytes={self.pos}-` verifying `206`.
+    """
+
+    def __init__(
+        self,
+        url_or_resolver: str | Callable[[], str],
+        headers: dict[str, str] | None = None,
+        chunk_size: int = 131_072,
+        timeout: float = 30.0,
+        max_retries: int = 8,
+        backoff_base: float = 1.0,
+        backoff_max: float = 60.0,
+        session: requests.Session | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__()
+        self._url_resolver: Callable[[], str] = (
+            url_or_resolver if callable(url_or_resolver) else (lambda: str(url_or_resolver))
+        )
+        self._base_headers = dict(headers or {})
+        self.chunk_size = max(16_384, int(chunk_size))
+        self.timeout = float(timeout)
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base = float(backoff_base)
+        self.backoff_max = float(backoff_max)
+        self._owns_session = session is None
+        self._session = session or requests.Session()
+        self._sleep = sleep_fn
+
+        self.pos: int = 0
+        self.total_size: int | None = None
+        self.retries_performed: int = 0
+        self._resp: requests.Response | None = None
+        self._iter: Iterator[bytes] | None = None
+        self._buf = bytearray()
+        self._eof = False
+
+    def readable(self) -> bool:
+        """Stream is readable."""
+        return True
+
+    def seekable(self) -> bool:
+        """Forward-only stream (compatible with tarfile mode='r|')."""
+        return False
+
+    def _close_response(self) -> None:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+        self._resp = None
+        self._iter = None
+
+    def close(self) -> None:
+        """Close active HTTP response and owned session."""
+        self._close_response()
+        if self._owns_session:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+        super().close()
+
+    def _parse_total_size(self, resp: requests.Response) -> None:
+        if self.total_size is not None:
+            return
+        cr = resp.headers.get("Content-Range", "")
+        if "/" in cr:
+            tail = cr.rsplit("/", 1)[-1].strip()
+            if tail.isdigit():
+                self.total_size = int(tail)
+                return
+        if resp.status_code == 200:
+            cl = resp.headers.get("Content-Length", "")
+            if cl.isdigit():
+                self.total_size = int(cl)
+
+    def _open_stream_at_pos(self) -> None:
+        """Open (or reopen) the HTTP connection starting at exact byte offset `self.pos`."""
+        self._close_response()
+        url = self._url_resolver()
+        req_headers = dict(self._base_headers)
+        if self.pos > 0:
+            req_headers["Range"] = f"bytes={self.pos}-"
+
+        resp = self._session.get(
+            url,
+            headers=req_headers,
+            stream=True,
+            timeout=self.timeout,
+            allow_redirects=True,
+        )
+
+        if resp.status_code == 416 and self.pos > 0:
+            # Range not satisfiable: reached exact EOF
+            resp.close()
+            self._eof = True
+            return
+
+        if resp.status_code in _RETRYABLE_STATUS:
+            code = resp.status_code
+            resp.close()
+            raise requests.HTTPError(f"Retryable HTTP status {code} at pos={self.pos}")
+
+        if self.pos > 0 and resp.status_code != 206:
+            code = resp.status_code
+            resp.close()
+            raise requests.HTTPError(
+                f"Expected HTTP 206 Partial Content for Range bytes={self.pos}-, got {code}"
+            )
+
+        if self.pos == 0 and resp.status_code not in (200, 206):
+            code = resp.status_code
+            resp.close()
+            raise requests.HTTPError(f"Unexpected HTTP status {code} for {url}")
+
+        self._parse_total_size(resp)
+        self._resp = resp
+        self._iter = resp.iter_content(chunk_size=self.chunk_size)
+
+    def _backoff_sleep(self, attempt: int) -> None:
+        delay = min(self.backoff_max, self.backoff_base * (2 ** (attempt - 1)))
+        self._sleep(delay)
+
+    def _fill_buffer(self) -> bool:
+        """Fetch next non-empty chunk into `self._buf` with automatic Range-resume on failures."""
+        if self._eof:
+            return False
+
+        attempt = 0
+        while True:
+            try:
+                if self._iter is None:
+                    self._open_stream_at_pos()
+                    if self._eof:
+                        return False
+                assert self._iter is not None
+                for chunk in self._iter:
+                    if chunk:
+                        self._buf.extend(chunk)
+                        return True
+                # Iterator exhausted: verify whether full Content-Length was received
+                if self.total_size is not None and self.pos < self.total_size:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"Premature EOF at {self.pos}/{self.total_size} bytes"
+                    )
+                self._eof = True
+                self._close_response()
+                return False
+            except (
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.HTTPError,
+                http.client.IncompleteRead,
+                OSError,
+            ) as exc:
+                self._close_response()
+                attempt += 1
+                if attempt > self.max_retries:
+                    raise ConnectionError(
+                        f"ResumableHTTPStream failed at byte {self.pos} after "
+                        f"{self.max_retries} retries: {exc}"
+                    ) from exc
+                self.retries_performed += 1
+                logger.warning(
+                    "HTTP stream interrupted at byte %d (retry %d/%d): %s",
+                    self.pos,
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                self._backoff_sleep(attempt)
+
+    def readinto(self, b: bytearray | memoryview) -> int:  # type: ignore[override]
+        """Read up to `len(b)` bytes into buffer `b`, advancing `self.pos`."""
+        if self.closed:
+            raise ValueError("I/O operation on closed ResumableHTTPStream.")
+        if not self._buf and not self._fill_buffer():
+            return 0
+        n = min(len(b), len(self._buf))
+        b[:n] = self._buf[:n]
+        del self._buf[:n]
+        self.pos += n
+        return n
+
+
+def open_hf_resumable_stream(
+    repo_id: str,
+    filename: str,
+    hf_token: str | None,
+    http_cfg: HttpStreamConfig,
+) -> ResumableHTTPStream:
+    """Create a `ResumableHTTPStream` backed by Hugging Face Hub dataset file URL."""
+    headers: dict[str, str] = {}
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+
+    def _resolve() -> str:
+        return hf_hub_url(repo_id=repo_id, filename=filename, repo_type="dataset")
+
+    return ResumableHTTPStream(
+        url_or_resolver=_resolve,
+        headers=headers,
+        chunk_size=http_cfg.chunk_size_bytes,
+        timeout=http_cfg.timeout_sec,
+        max_retries=http_cfg.max_retries,
+        backoff_base=http_cfg.backoff_base_sec,
+        backoff_max=http_cfg.backoff_max_sec,
+    )
+
+
+@dataclass
+class RawStreamSample:
+    """Single validated raw image + metadata held briefly in RAM before micro-batch encoding."""
+
+    sample_uid: str
+    orig_id: str
+    source: str
+    pool: str
+    raw_bytes: bytes
+    width: int
+    height: int
+    rating: str
+    year: int
+    quality_tag: str
+    original_caption: str
+    formatted_caption_512: str
+    formatted_caption_1024: str = ""
+    archive_name: str = ""
+
+
+def _extract_year(ts: Any) -> int:
+    if ts is None:
+        return 0
+    if isinstance(ts, datetime):
+        return int(ts.year)
+    s = str(ts).strip()
+    if len(s) >= 4 and s[:4].isdigit():
+        return int(s[:4])
+    return 0
+
+
+def _split_tag_field(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        return [str(t).strip() for t in val if str(t).strip()]
+    return [t.strip() for t in str(val).split() if t.strip()]
+
+
+def load_booru_parquet_records(
+    parquet_path: Path,
+    source_name: str,
+    max_rows: int | None = None,
+) -> list[BooruRecord]:
+    """Parse Danbooru2026 (`posts-snapshot.parquet`) or Yandere2026 (`metadata.parquet`)."""
+    pf = pq.ParquetFile(parquet_path)
+    col_names = set(pf.schema_arrow.names)
+    is_yandere = "extra" in col_names and "image_id" in col_names
+
+    records: list[BooruRecord] = []
+    if is_yandere:
+        needed = ["image_id", "image_created_at", "extra"]
+        for batch in pf.iter_batches(batch_size=8192, columns=needed):
+            ids = batch.column("image_id").to_pylist()
+            created = batch.column("image_created_at").to_pylist()
+            extras = batch.column("extra").to_pylist()
+            for img_id, ts, ext in zip(ids, created, extras, strict=True):
+                if ext is None or img_id is None:
+                    continue
+                tags_all = _split_tag_field(ext.get("tags"))
+                tags_char = _split_tag_field(ext.get("tags_character"))
+                tags_copy = _split_tag_field(ext.get("tags_copyright"))
+                tags_art = _split_tag_field(ext.get("tags_artist"))
+                special = set(tags_char) | set(tags_copy) | set(tags_art)
+                tags_gen = [t for t in tags_all if t not in special]
+                records.append(
+                    BooruRecord(
+                        post_id=int(img_id),
+                        source=source_name,
+                        rating=normalize_booru_rating(ext.get("rating"), source=source_name),
+                        year=_extract_year(ts),
+                        score=int(ext.get("score") or 0),
+                        fav_count=int(ext.get("fav_count") or ext.get("score") or 0),
+                        width=int(ext.get("width") or 0),
+                        height=int(ext.get("height") or 0),
+                        file_size=int(ext.get("file_size") or 0),
+                        tags_general=tags_gen,
+                        tags_character=tags_char,
+                        tags_copyright=tags_copy,
+                        tags_artist=tags_art,
+                    )
+                )
+                if max_rows is not None and len(records) >= max_rows:
+                    return records
+    else:
+        wanted = [
+            "id",
+            "created_at",
+            "score",
+            "fav_count",
+            "rating",
+            "image_width",
+            "image_height",
+            "file_size",
+            "is_deleted",
+            "is_banned",
+            "tag_string_general",
+            "tag_string_character",
+            "tag_string_copyright",
+            "tag_string_artist",
+            "tag_string_meta",
+        ]
+        present = [c for c in wanted if c in col_names]
+        for batch in pf.iter_batches(batch_size=8192, columns=present):
+            cols = {c: batch.column(c).to_pylist() for c in present}
+            n = batch.num_rows
+            for i in range(n):
+                if cols.get("is_deleted", [False] * n)[i] or cols.get("is_banned", [False] * n)[i]:
+                    continue
+                pid = cols["id"][i]
+                if pid is None:
+                    continue
+                records.append(
+                    BooruRecord(
+                        post_id=int(pid),
+                        source=source_name,
+                        rating=normalize_booru_rating(
+                            cols.get("rating", ["g"] * n)[i], source=source_name
+                        ),
+                        year=_extract_year(cols.get("created_at", [None] * n)[i]),
+                        score=int(cols.get("score", [0] * n)[i] or 0),
+                        fav_count=int(cols.get("fav_count", [0] * n)[i] or 0),
+                        width=int(cols.get("image_width", [0] * n)[i] or 0),
+                        height=int(cols.get("image_height", [0] * n)[i] or 0),
+                        file_size=int(cols.get("file_size", [0] * n)[i] or 0),
+                        tags_general=_split_tag_field(cols.get("tag_string_general", [""] * n)[i]),
+                        tags_character=_split_tag_field(
+                            cols.get("tag_string_character", [""] * n)[i]
+                        ),
+                        tags_copyright=_split_tag_field(
+                            cols.get("tag_string_copyright", [""] * n)[i]
+                        ),
+                        tags_artist=_split_tag_field(cols.get("tag_string_artist", [""] * n)[i]),
+                        tags_meta=_split_tag_field(cols.get("tag_string_meta", [""] * n)[i]),
+                    )
+                )
+                if max_rows is not None and len(records) >= max_rows:
+                    return records
+    return records
+
+
+def stream_booru_tar_source(
+    repo_id: str,
+    metadata_file: str,
+    tar_pattern: str,
+    source_name: str,
+    pool: str,
+    cfg: PipelineConfig,
+    min_short_side: int,
+    max_text_len_512: int,
+    max_text_len_1024: int,
+    priority_years: tuple[int, int],
+    min_percentile: float,
+    target_count: int,
+    state_db: PipelineStateDB | None = None,
+    on_archive_finished: Callable[[str, str, str], None] | None = None,
+    tokenizer: Any | None = None,
+    seed: int = 42,
+) -> Iterator[RawStreamSample]:
+    """Filter cached Parquet metadata, then zero-disk HTTP-stream `.tar` buckets (`mode='r|'`).
+
+    Skips archives already marked complete in `state.db`, skips unselected post IDs without
+    decoding PIL, and notifies `on_archive_finished(pool, source_name, tar_rel)` when each
+    archive finishes cleanly.
+    """
+    # Small metadata index stays in HF native cache (allowed by zero-disk spec)
+    meta_local = Path(
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=metadata_file,
+            repo_type="dataset",
+            token=cfg.env.hf_token,
+        )
+    )
+    logger.info("Filtering %s metadata from %s...", source_name, meta_local)
+    all_records = load_booru_parquet_records(meta_local, source_name=source_name)
+    selected, stats = filter_booru_records(
+        records=all_records,
+        filter_cfg=cfg.filters,
+        min_short_side=min_short_side,
+        priority_years=priority_years,
+        min_percentile=min_percentile,
+        target_count=target_count,
+        seed=seed,
+    )
+    logger.info("Filtered %s metadata stats: %s", source_name, stats)
+
+    by_bucket: dict[int, dict[int, BooruRecord]] = defaultdict(dict)
+    for rec in selected:
+        by_bucket[rec.post_id % 1000][rec.post_id] = rec
+
+    completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
+    tok_counter = make_token_counter(tokenizer)
+    rng = random.Random(seed)
+    bucket_keys = sorted(by_bucket.keys())
+    rng.shuffle(bucket_keys)
+
+    for bucket in bucket_keys:
+        tar_rel = tar_pattern.format(bucket=bucket)
+        if tar_rel in completed:
+            logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
+            continue
+        wanted_map = by_bucket[bucket]
+        with open_hf_resumable_stream(
+            repo_id=repo_id,
+            filename=tar_rel,
+            hf_token=cfg.env.hf_token,
+            http_cfg=cfg.http_stream,
+        ) as http_stream:
+            with tarfile.open(fileobj=http_stream, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    stem = Path(member.name).stem
+                    if not stem.isdigit():
+                        continue
+                    pid = int(stem)
+                    rec = wanted_map.get(pid)
+                    if rec is None:
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    raw_bytes = fobj.read()
+                    img, check = decode_and_validate_image(
+                        raw_bytes=raw_bytes,
+                        min_short_side=min_short_side,
+                        min_file_bytes=cfg.filters.min_file_bytes,
+                        max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                    )
+                    if img is None:
+                        continue
+                    img.close()
+
+                    sample_rng = random.Random(hash((seed, source_name, pid)))
+                    orig_cap = ", ".join(rec.tags_general + rec.tags_character + rec.tags_artist)
+                    fmt_512 = format_booru_prompt(rec, max_text_len_512, sample_rng, tok_counter)
+                    fmt_1024 = (
+                        format_booru_prompt(
+                            rec,
+                            max_text_len_1024,
+                            random.Random(hash((seed, source_name, pid))),
+                            tok_counter,
+                        )
+                        if pool == "golden"
+                        else ""
+                    )
+                    yield RawStreamSample(
+                        sample_uid=f"{pool}:{source_name}:{pid}",
+                        orig_id=str(pid),
+                        source=source_name,
+                        pool=pool,
+                        raw_bytes=raw_bytes,
+                        width=check.width,
+                        height=check.height,
+                        rating=rec.rating,
+                        year=rec.year,
+                        quality_tag=rec.quality_tag,
+                        original_caption=orig_cap,
+                        formatted_caption_512=fmt_512,
+                        formatted_caption_1024=fmt_1024,
+                        archive_name=tar_rel,
+                    )
+        if on_archive_finished is not None:
+            on_archive_finished(pool, source_name, tar_rel)
+
+
+def _extract_caption_from_parts(parts: dict[str, bytes]) -> str:
+    if ".txt" in parts:
+        return parts[".txt"].decode("utf-8", errors="ignore").strip()
+    if ".json" in parts:
+        try:
+            meta_j = json.loads(parts[".json"].decode("utf-8", errors="ignore"))
+            return str(
+                meta_j.get("prompt") or meta_j.get("caption") or meta_j.get("text") or ""
+            ).strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def stream_hf_webdataset_tar_source(
+    repo_id: str,
+    tar_glob: str,
+    source_name: str,
+    pool: str,
+    cfg: PipelineConfig,
+    min_short_side: int,
+    max_text_len_512: int,
+    max_text_len_1024: int,
+    state_db: PipelineStateDB | None = None,
+    on_archive_finished: Callable[[str, str, str], None] | None = None,
+    tokenizer: Any | None = None,
+    seed: int = 42,
+) -> Iterator[RawStreamSample]:
+    """Zero-disk forward streaming (`tarfile mode='r|'`) of WebDataset `.tar` shards from HF Hub.
+
+    Pairs adjacent WebDataset members sharing the same sample stem in RAM (emitting as soon as
+    the key changes so memory stays O(1) per sample, never buffering an entire archive!).
+    """
+    api = HfApi(token=cfg.env.hf_token)
+    files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+    tar_files = [f for f in files if fnmatch.fnmatch(f, tar_glob) and f.endswith(".tar")]
+    rng = random.Random(seed)
+    rng.shuffle(tar_files)
+
+    completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
+    tok_counter = make_token_counter(tokenizer)
+
+    def _maybe_yield_group(
+        tar_rel: str, key: str, parts: dict[str, bytes]
+    ) -> RawStreamSample | None:
+        raw_bytes = parts.get("image")
+        if not raw_bytes:
+            return None
+        caption = _extract_caption_from_parts(parts)
+        if not caption:
+            return None
+
+        img, check = decode_and_validate_image(
+            raw_bytes=raw_bytes,
+            min_short_side=min_short_side,
+            min_file_bytes=cfg.filters.min_file_bytes,
+            max_aspect_ratio=cfg.filters.max_aspect_ratio,
+        )
+        if img is None:
+            return None
+        img.close()
+
+        sample_rng = random.Random(hash((seed, source_name, tar_rel, key)))
+        fmt_512 = format_vlm_caption(
+            caption,
+            max_tokens=max_text_len_512,
+            rng=sample_rng,
+            cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+            token_counter=tok_counter,
+        )
+        fmt_1024 = (
+            format_vlm_caption(
+                caption,
+                max_tokens=max_text_len_1024,
+                rng=random.Random(hash((seed, source_name, tar_rel, key))),
+                cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                token_counter=tok_counter,
+            )
+            if pool == "golden"
+            else ""
+        )
+        orig_id = f"{Path(tar_rel).stem}_{key.replace('/', '_')}"
+        return RawStreamSample(
+            sample_uid=f"{pool}:{source_name}:{orig_id}",
+            orig_id=orig_id,
+            source=source_name,
+            pool=pool,
+            raw_bytes=raw_bytes,
+            width=check.width,
+            height=check.height,
+            rating="general",
+            year=0,
+            quality_tag="",
+            original_caption=caption,
+            formatted_caption_512=fmt_512,
+            formatted_caption_1024=fmt_1024,
+            archive_name=tar_rel,
+        )
+
+    for tar_rel in tar_files:
+        if tar_rel in completed:
+            continue
+        pending: dict[str, dict[str, bytes]] = {}
+        with open_hf_resumable_stream(
+            repo_id=repo_id,
+            filename=tar_rel,
+            hf_token=cfg.env.hf_token,
+            http_cfg=cfg.http_stream,
+        ) as http_stream:
+            with tarfile.open(fileobj=http_stream, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    p = Path(member.name)
+                    ext = p.suffix.lower()
+                    if ext not in _IMAGE_EXTS and ext not in (".txt", ".json"):
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    key = str(p.with_suffix(""))
+                    entry = pending.setdefault(key, {})
+                    if ext in _IMAGE_EXTS:
+                        entry["image"] = fobj.read()
+                    else:
+                        entry[ext] = fobj.read()
+
+                    # Emit immediately once both image and caption arrive (O(1) RAM!)
+                    if "image" in entry and (".txt" in entry or ".json" in entry):
+                        parts = pending.pop(key)
+                        sample = _maybe_yield_group(tar_rel, key, parts)
+                        if sample is not None:
+                            yield sample
+
+        # Drain any trailing unpaired entries cleanly
+        for key in list(pending.keys()):
+            parts = pending.pop(key)
+            sample = _maybe_yield_group(tar_rel, key, parts)
+            if sample is not None:
+                yield sample
+
+        if on_archive_finished is not None:
+            on_archive_finished(pool, source_name, tar_rel)
+
+
+def stream_hf_parquet_image_source(
+    repo_id: str,
+    parquet_glob: str,
+    source_name: str,
+    pool: str,
+    cfg: PipelineConfig,
+    min_short_side: int,
+    max_text_len_512: int,
+    max_text_len_1024: int,
+    state_db: PipelineStateDB | None = None,
+    on_archive_finished: Callable[[str, str, str], None] | None = None,
+    tokenizer: Any | None = None,
+    seed: int = 42,
+) -> Iterator[RawStreamSample]:
+    """Stream remote HF Parquet image-caption shards row-group by row-group (zero local files)."""
+    api = HfApi(token=cfg.env.hf_token)
+    files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+    pq_files = [f for f in files if fnmatch.fnmatch(f, parquet_glob) and f.endswith(".parquet")]
+    rng = random.Random(seed)
+    rng.shuffle(pq_files)
+
+    completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
+    tok_counter = make_token_counter(tokenizer)
+    fs = HfFileSystem(token=cfg.env.hf_token)
+
+    for pq_rel in pq_files:
+        if pq_rel in completed:
+            continue
+        hf_path = f"datasets/{repo_id}/{pq_rel}"
+        with fs.open(hf_path, "rb") as fobj:
+            pf = pq.ParquetFile(fobj)
+            cols = set(pf.schema_arrow.names)
+            cap_col = next(
+                (c for c in ("prompt", "annotation", "caption", "text") if c in cols), None
+            )
+            id_col = next((c for c in ("booru_id", "id", "image_path") if c in cols), None)
+            if "image" not in cols or cap_col is None:
+                if on_archive_finished is not None:
+                    on_archive_finished(pool, source_name, pq_rel)
+                continue
+
+            read_cols = ["image", cap_col] + ([id_col] if id_col else [])
+            row_idx = 0
+            for rg_idx in range(pf.metadata.num_row_groups):
+                table = pf.read_row_group(rg_idx, columns=read_cols)
+                img_list = table.column("image").to_pylist()
+                cap_list = table.column(cap_col).to_pylist()
+                id_list = table.column(id_col).to_pylist() if id_col else [None] * len(img_list)
+                for img_cell, cap_val, raw_id in zip(img_list, cap_list, id_list, strict=True):
+                    row_idx += 1
+                    if isinstance(img_cell, dict) and img_cell.get("bytes"):
+                        raw_bytes = bytes(img_cell["bytes"])
+                    elif isinstance(img_cell, (bytes, bytearray)):
+                        raw_bytes = bytes(img_cell)
+                    else:
+                        continue
+                    caption = str(cap_val or "").strip()
+                    if not caption:
+                        continue
+
+                    img, check = decode_and_validate_image(
+                        raw_bytes=raw_bytes,
+                        min_short_side=min_short_side,
+                        min_file_bytes=cfg.filters.min_file_bytes,
+                        max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                    )
+                    if img is None:
+                        continue
+                    img.close()
+
+                    orig_id = (
+                        str(raw_id) if raw_id is not None else f"{Path(pq_rel).stem}_{row_idx}"
+                    )
+                    sample_rng = random.Random(hash((seed, source_name, orig_id)))
+                    fmt_512 = format_vlm_caption(
+                        caption,
+                        max_tokens=max_text_len_512,
+                        rng=sample_rng,
+                        cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                        token_counter=tok_counter,
+                    )
+                    fmt_1024 = (
+                        format_vlm_caption(
+                            caption,
+                            max_tokens=max_text_len_1024,
+                            rng=random.Random(hash((seed, source_name, orig_id))),
+                            cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                            token_counter=tok_counter,
+                        )
+                        if pool == "golden"
+                        else ""
+                    )
+                    yield RawStreamSample(
+                        sample_uid=f"{pool}:{source_name}:{orig_id}",
+                        orig_id=orig_id,
+                        source=source_name,
+                        pool=pool,
+                        raw_bytes=raw_bytes,
+                        width=check.width,
+                        height=check.height,
+                        rating="general",
+                        year=0,
+                        quality_tag="",
+                        original_caption=caption,
+                        formatted_caption_512=fmt_512,
+                        formatted_caption_1024=fmt_1024,
+                        archive_name=pq_rel,
+                    )
+        if on_archive_finished is not None:
+            on_archive_finished(pool, source_name, pq_rel)
+
+
+def generate_synthetic_stream(
+    pool: str,
+    count: int,
+    resolution: int = 512,
+    seed: int = 42,
+) -> Iterator[RawStreamSample]:
+    """Generate realistic multi-frequency RGB samples (>25 KB) for offline/GPU smoke tests."""
+    rng = np.random.default_rng(seed)
+    ratings = ("general", "sensitive", "questionable", "explicit")
+    shapes = (
+        (resolution, resolution),
+        (int(resolution * 1.25), resolution),
+        (resolution, int(resolution * 1.25)),
+    )
+    for i in range(count):
+        h, w = shapes[i % len(shapes)]
+        yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+        xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+        phase = float(i) * 0.7
+        # Multi-frequency natural-like structure (edges, shapes, textures) for realistic VAE stats
+        r = 128.0 + 70.0 * np.sin(3.0 * xx + phase) * np.cos(2.0 * yy)
+        g = 128.0 + 70.0 * np.cos(4.0 * yy - phase) * np.sin(2.5 * xx)
+        b = 128.0 + 70.0 * np.sin(3.5 * (xx + yy) + phase)
+        # Add sharp geometric patches and fine grain
+        for _ in range(6):
+            cy = int(rng.integers(0, h))
+            cx = int(rng.integers(0, w))
+            rad = int(rng.integers(max(16, h // 16), max(32, h // 4)))
+            mask = ((np.arange(h)[:, None] - cy) ** 2 + (np.arange(w)[None, :] - cx) ** 2) < rad**2
+            r[mask] = float(rng.uniform(20, 240))
+            g[mask] = float(rng.uniform(20, 240))
+            b[mask] = float(rng.uniform(20, 240))
+        noise = rng.normal(0.0, 14.0, (h, w, 3))
+        rgb = np.clip(np.stack([r, g, b], axis=-1) + noise, 0, 255).astype(np.uint8)
+
+        buf = io.BytesIO()
+        Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+        raw_bytes = buf.getvalue()
+        rating = ratings[i % len(ratings)]
+        cap_512 = f"{rating}, 1girl, solo, anime illustration, vibrant lighting, 2026, masterpiece"
+        cap_1024 = (
+            f"{rating}, 1girl, solo, detailed anime illustration, dynamic pose, "
+            f"soft cinematic rim light, scenic sky background, 2026, masterpiece"
+        )
+        yield RawStreamSample(
+            sample_uid=f"{pool}:synthetic:{i}",
+            orig_id=f"syn_{i:06d}",
+            source="synthetic",
+            pool=pool,
+            raw_bytes=raw_bytes,
+            width=w,
+            height=h,
+            rating=rating,
+            year=2026,
+            quality_tag="masterpiece",
+            original_caption=cap_1024,
+            formatted_caption_512=cap_512,
+            formatted_caption_1024=cap_1024 if pool == "golden" else "",
+            archive_name=f"synthetic_{i // 100:04d}.tar",
+        )
+
+
+def build_pool_stream_iterators(
+    pool: str,
+    cfg: PipelineConfig,
+    state_db: PipelineStateDB | None = None,
+    on_archive_finished: Callable[[str, str, str], None] | None = None,
+    tokenizer: Any | None = None,
+    seed: int = 42,
+) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
+    """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
+    mix = cfg.raw["dataset_mix"]
+    if pool == "base":
+        pool_cfg = mix["base_pool"]
+        weights = cfg.base_pool_weights()
+        res = int(pool_cfg["resolution"])
+        max_l512 = int(pool_cfg["max_text_len"])
+        max_l1024 = max_l512
+        total_target = int(pool_cfg["total_samples"])
+        srcs = pool_cfg["sources"]
+
+        iters: dict[str, Iterator[RawStreamSample]] = {}
+        if "danbooru2026" in weights:
+            dc = srcs["danbooru2026"]
+            iters["danbooru2026"] = stream_booru_tar_source(
+                repo_id=dc["repo_id"],
+                metadata_file=dc["metadata_file"],
+                tar_pattern=dc["tar_pattern"],
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                priority_years=tuple(dc.get("priority_years", [2018, 2026])),
+                min_percentile=0.0,
+                target_count=int(total_target * weights["danbooru2026"]),
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed,
+            )
+        if "anime_vlm" in weights:
+            sub_iters = [
+                stream_hf_webdataset_tar_source(
+                    repo_id=entry["repo_id"],
+                    tar_glob=entry["tar_glob"],
+                    source_name=f"anime_vlm:{entry['repo_id'].split('/')[-1]}",
+                    pool="base",
+                    cfg=cfg,
+                    min_short_side=res,
+                    max_text_len_512=max_l512,
+                    max_text_len_1024=max_l1024,
+                    state_db=state_db,
+                    on_archive_finished=on_archive_finished,
+                    tokenizer=tokenizer,
+                    seed=seed + idx,
+                )
+                for idx, entry in enumerate(srcs["anime_vlm"])
+            ]
+            iters["anime_vlm"] = _round_robin_iters(sub_iters)
+        if "real_photo" in weights:
+            sub_iters = [
+                stream_hf_webdataset_tar_source(
+                    repo_id=entry["repo_id"],
+                    tar_glob=entry["tar_glob"],
+                    source_name=f"real_photo:{entry['repo_id'].split('/')[-1]}",
+                    pool="base",
+                    cfg=cfg,
+                    min_short_side=res,
+                    max_text_len_512=max_l512,
+                    max_text_len_1024=max_l1024,
+                    state_db=state_db,
+                    on_archive_finished=on_archive_finished,
+                    tokenizer=tokenizer,
+                    seed=seed + 10 + idx,
+                )
+                for idx, entry in enumerate(srcs["real_photo"])
+            ]
+            iters["real_photo"] = _round_robin_iters(sub_iters)
+        if "typography" in weights:
+            tc = srcs["typography"]
+            iters["typography"] = stream_hf_parquet_image_source(
+                repo_id=tc["repo_id"],
+                parquet_glob=tc["parquet_glob"],
+                source_name="typography:TextAtlas5M",
+                pool="base",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 20,
+            )
+        return iters, weights
+
+    if pool == "golden":
+        pool_cfg = mix["golden_pool"]
+        raw_w = dict(pool_cfg["weights"])
+        total_w = sum(float(v) for v in raw_w.values())
+        weights = {k: float(v) / total_w for k, v in raw_w.items() if float(v) > 0}
+        res = int(pool_cfg["resolution"])
+        max_l1024 = int(pool_cfg["max_text_len"])
+        max_l512 = int(pool_cfg.get("max_text_len_512", 64))
+        total_target = int(pool_cfg["total_samples"])
+        srcs = pool_cfg["sources"]
+
+        iters = {}
+        if "danbooru2026_top" in weights:
+            dc = srcs["danbooru2026_top"]
+            iters["danbooru2026_top"] = stream_booru_tar_source(
+                repo_id=dc["repo_id"],
+                metadata_file=dc["metadata_file"],
+                tar_pattern=dc["tar_pattern"],
+                source_name="danbooru2026_top",
+                pool="golden",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                priority_years=tuple(dc.get("priority_years", [2020, 2026])),
+                min_percentile=float(dc.get("min_percentile", 0.85)),
+                target_count=int(total_target * weights["danbooru2026_top"]),
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 100,
+            )
+        if "yandere2026" in weights:
+            yc = srcs["yandere2026"]
+            iters["yandere2026"] = stream_booru_tar_source(
+                repo_id=yc["repo_id"],
+                metadata_file=yc["metadata_file"],
+                tar_pattern=yc["tar_pattern"],
+                source_name="yandere2026",
+                pool="golden",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                priority_years=tuple(yc.get("priority_years", [2018, 2026])),
+                min_percentile=float(yc.get("min_percentile", 0.50)),
+                target_count=int(total_target * weights["yandere2026"]),
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 101,
+            )
+        if "curated_danbooru_2026" in weights:
+            cc = srcs["curated_danbooru_2026"]
+            iters["curated_danbooru_2026"] = stream_hf_parquet_image_source(
+                repo_id=cc["repo_id"],
+                parquet_glob=cc["parquet_glob"],
+                source_name="curated_danbooru_2026",
+                pool="golden",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 102,
+            )
+        if "highres_art" in weights:
+            sub_iters = [
+                stream_hf_webdataset_tar_source(
+                    repo_id=entry["repo_id"],
+                    tar_glob=entry["tar_glob"],
+                    source_name=f"highres_art:{entry['repo_id'].split('/')[-1]}",
+                    pool="golden",
+                    cfg=cfg,
+                    min_short_side=res,
+                    max_text_len_512=max_l512,
+                    max_text_len_1024=max_l1024,
+                    state_db=state_db,
+                    on_archive_finished=on_archive_finished,
+                    tokenizer=tokenizer,
+                    seed=seed + 110 + idx,
+                )
+                for idx, entry in enumerate(srcs["highres_art"])
+            ]
+            iters["highres_art"] = _round_robin_iters(sub_iters)
+        if "highres_photo" in weights:
+            sub_iters = [
+                stream_hf_webdataset_tar_source(
+                    repo_id=entry["repo_id"],
+                    tar_glob=entry["tar_glob"],
+                    source_name=f"highres_photo:{entry['repo_id'].split('/')[-1]}",
+                    pool="golden",
+                    cfg=cfg,
+                    min_short_side=res,
+                    max_text_len_512=max_l512,
+                    max_text_len_1024=max_l1024,
+                    state_db=state_db,
+                    on_archive_finished=on_archive_finished,
+                    tokenizer=tokenizer,
+                    seed=seed + 120 + idx,
+                )
+                for idx, entry in enumerate(srcs["highres_photo"])
+            ]
+            iters["highres_photo"] = _round_robin_iters(sub_iters)
+        return iters, weights
+
+    raise ValueError(f"Unknown pool '{pool}'; expected 'base' or 'golden'.")
+
+
+def _round_robin_iters(iters: list[Iterator[RawStreamSample]]) -> Iterator[RawStreamSample]:
+    active = list(iters)
+    while active:
+        next_active: list[Iterator[RawStreamSample]] = []
+        for it in active:
+            try:
+                yield next(it)
+                next_active.append(it)
+            except StopIteration:
+                continue
+        active = next_active
+
+
+def interleave_weighted_sources(
+    iters: dict[str, Iterator[RawStreamSample]],
+    weights: dict[str, float],
+    seed: int = 42,
+) -> Iterator[RawStreamSample]:
+    """Yield samples across active sources proportionally to their configured mix weights."""
+    rng = random.Random(seed)
+    active = dict(iters)
+    while active:
+        names = list(active.keys())
+        probs = [weights.get(n, 1.0) for n in names]
+        chosen = rng.choices(names, weights=probs, k=1)[0]
+        try:
+            yield next(active[chosen])
+        except StopIteration:
+            del active[chosen]

@@ -1,0 +1,17 @@
+build/
+scratch/*
+!scratch/.gitkeep
+datasets/hf_cache/
+datasets/flickr8k/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+pipeline_state/
+*.udit
+*.uditshard
+*.safetensors
+*.npy
+*.png

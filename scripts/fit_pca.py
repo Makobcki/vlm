@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Zero-Disk fit of frozen 64-ch DINOv3-Small PCA (dino_pca.pt) uploaded via `rclone rcat`."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import logging
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from fp8_pipeline.bucketing import assign_bucket_no_upscale, smart_crop_resize  # noqa: E402
+from fp8_pipeline.config import load_config  # noqa: E402
+from fp8_pipeline.encoders import (  # noqa: E402
+    extract_dinov3_spatial_patches,
+    load_dinov3_small,
+    release_cuda_memory,
+)
+from fp8_pipeline.models import ModelsManifest  # noqa: E402
+from fp8_pipeline.pca import StreamingDinoPCABuilder  # noqa: E402
+from fp8_pipeline.sources import (  # noqa: E402
+    build_pool_stream_iterators,
+    generate_synthetic_stream,
+    interleave_weighted_sources,
+)
+from fp8_pipeline.uploader import RcloneRcatUploader  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+def fit_and_save_dino_pca(
+    cfg_path: Path,
+    max_images: int | None = None,
+    synthetic: bool = False,
+    device: str = "cuda",
+    upload: bool = True,
+    dry_run: bool = False,
+    skip_if_remote_exists: bool | None = None,
+    force: bool = False,
+) -> Path:
+    """Zero-disk stream random mix images, fit IncrementalPCA -> 64, save & rclone rcat upload."""
+    cfg = load_config(cfg_path)
+    check_remote = (
+        cfg.state_sync.enabled if skip_if_remote_exists is None else bool(skip_if_remote_exists)
+    )
+    if check_remote and not force and not synthetic and upload and not dry_run:
+        uploader_chk = RcloneRcatUploader(cfg, dry_run=False, local_only=False)
+        remote_pca = uploader_chk.remote_pca_path()
+        if uploader_chk.remote_exists(remote_pca):
+            cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp_pca = cfg.pca_path.with_suffix(".pt.pull.tmp")
+            tmp_pca.unlink(missing_ok=True)
+            try:
+                uploader_chk.copyto(remote_pca, str(tmp_pca), checksum=True)
+                tmp_pca.replace(cfg.pca_path)
+            finally:
+                tmp_pca.unlink(missing_ok=True)
+            logger.info(
+                "Remote dino_pca.pt already exists at %s; downloaded to %s and skipped re-fitting.",
+                remote_pca,
+                cfg.pca_path,
+            )
+            return cfg.pca_path
+
+    manifest = ModelsManifest.load(cfg.models_manifest_path)
+
+    pca_cfg = cfg.raw.get("pca", {})
+    n_components = int(pca_cfg.get("n_components", 64))
+    target_images = int(max_images or pca_cfg.get("sample_images", 30_000))
+    patches_per_img = int(pca_cfg.get("patches_per_image", 64))
+    batch_size = max(1, int(pca_cfg.get("batch_size", 8)))
+    fit_batch_patches = int(pca_cfg.get("fit_batch_patches", 4096))
+    seed = int(pca_cfg.get("seed", 42))
+
+    use_device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    if use_device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    rng = np.random.default_rng(seed)
+    builder = StreamingDinoPCABuilder(
+        n_components=n_components,
+        fit_batch_patches=fit_batch_patches,
+        model_id=manifest.dino.repo_id,
+    )
+
+    if synthetic:
+        stream = generate_synthetic_stream("base", count=target_images, resolution=512, seed=seed)
+    else:
+        iters, weights = build_pool_stream_iterators(
+            pool="base", cfg=cfg, state_db=None, tokenizer=None, seed=seed
+        )
+        stream = interleave_weighted_sources(iters, weights, seed=seed)
+
+    dino_model, backend, num_prefix = load_dinov3_small(manifest, use_device)
+    bucket_buf: dict[tuple[int, int], list[np.ndarray]] = {}
+    processed = 0
+
+    def _flush_bucket(hw: tuple[int, int], model_obj: object) -> None:
+        imgs = bucket_buf.get(hw)
+        if not imgs:
+            return
+        arr = np.stack(imgs, axis=0)
+        with torch.inference_mode():
+            patches = extract_dinov3_spatial_patches(
+                model_obj, backend, num_prefix, arr, use_device
+            )
+            b, h16, w16, d = patches.shape
+            flat = patches.reshape(b, h16 * w16, d).float().cpu().numpy()
+
+        sampled_list: list[np.ndarray] = []
+        n_spatial = flat.shape[1]
+        k = min(patches_per_img, n_spatial)
+        for bi in range(b):
+            idx = rng.choice(n_spatial, size=k, replace=False)
+            sampled_list.append(flat[bi, idx])
+        builder.add_patches(np.concatenate(sampled_list, axis=0), n_images=b)
+        bucket_buf[hw] = []
+
+    try:
+        for sample in stream:
+            with Image.open(io.BytesIO(sample.raw_bytes)) as im:
+                rgb_im = im.convert("RGB")
+                b_hw = assign_bucket_no_upscale(rgb_im.width, rgb_im.height, base_res=512)
+                if b_hw is None:
+                    continue
+                cropped = smart_crop_resize(
+                    rgb_im,
+                    target_h=b_hw[0],
+                    target_w=b_hw[1],
+                    portrait_y_offset=cfg.filters.portrait_crop_y_offset,
+                )
+            bucket_buf.setdefault(b_hw, []).append(cropped)
+            processed += 1
+            if len(bucket_buf[b_hw]) >= batch_size:
+                _flush_bucket(b_hw, dino_model)
+            if processed >= target_images:
+                break
+
+        for hw in list(bucket_buf.keys()):
+            _flush_bucket(hw, dino_model)
+    finally:
+        del dino_model
+        release_cuda_memory("fit_pca (DINOv3-Small)")
+
+    pca = builder.finalize()
+    saved_path = pca.save(cfg.pca_path)
+    explained = float(pca.explained_variance_ratio.sum().item())
+    logger.info(
+        "Saved frozen dino_pca.pt to %s (d_in=%d->%d, images=%d, patches=%d, explained_var=%.4f)",
+        saved_path,
+        pca.d_in,
+        pca.d_out,
+        pca.n_images,
+        pca.n_patches,
+        explained,
+    )
+
+    if upload:
+        uploader = RcloneRcatUploader(cfg, dry_run=dry_run, local_only=False)
+        remote_subpath = str(pca_cfg.get("remote_subpath", "dino_pca.pt"))
+        dst = uploader.upload_local_file_via_rcat(saved_path, remote_subpath)
+        logger.info("Uploaded dino_pca.pt via rclone rcat to %s", dst)
+
+    return saved_path
+
+
+def main() -> int:
+    """CLI entrypoint for zero-disk fitting and uploading frozen DINOv3-Small PCA."""
+    parser = argparse.ArgumentParser(
+        description="Zero-Disk fit of frozen 64-ch DINOv3-Small PCA (dino_pca.pt) over 30k images."
+    )
+    parser.add_argument(
+        "--config", type=Path, default=Path("config.yaml"), help="Path to config.yaml."
+    )
+    parser.add_argument(
+        "--max-images",
+        type=int,
+        default=None,
+        help="Override number of images sampled for PCA (default from config.yaml: 30000).",
+    )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Fit on local synthetic images (for smoke tests without HF downloads).",
+    )
+    parser.add_argument("--device", default="cuda", help="Device (cuda or cpu).")
+    parser.add_argument(
+        "--no-upload", action="store_true", help="Do not upload dino_pca.pt via rclone rcat."
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Pass --dry-run to rclone rcat.")
+    parser.add_argument(
+        "--skip-if-remote-exists",
+        action="store_true",
+        default=None,
+        help="Skip fitting and download locally if <RCLONE_REMOTE>/dino_pca.pt already exists.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-fitting dino_pca.pt even if it already exists on the remote.",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    fit_and_save_dino_pca(
+        cfg_path=args.config,
+        max_images=args.max_images,
+        synthetic=args.synthetic,
+        device=args.device,
+        upload=not args.no_upload,
+        dry_run=args.dry_run,
+        skip_if_remote_exists=args.skip_if_remote_exists,
+        force=args.force,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,41 @@
+[project]
+name = "udit-04b"
+version = "0.1.0"
+description = "U-DiT-0.4B (Single-Stream) T2I architecture and training/distillation pipeline for CUDA 13.4 Blackwell sm_120f"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4.5",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.6",
+    "transformers>=4.51",
+    "diffusers>=0.36",
+    "accelerate>=1.2",
+    "pillow>=11.0",
+    "pyarrow>=18.0",
+    "huggingface-hub>=0.28",
+    "timm>=1.0",
+    "pyyaml>=6.0",
+    "scikit-learn>=1.5",
+    "torchao>=0.9",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,277 @@
+"""Configuration loader for the Zero-Disk FP8 streaming dataset pipeline."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def load_dotenv(env_path: str | Path = ".env") -> dict[str, str]:
+    """Load simple KEY=VALUE pairs from a local .env file without overriding OS env."""
+    path = Path(env_path)
+    loaded: dict[str, str] = {}
+    if not path.is_file():
+        return loaded
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            loaded[key] = val
+            os.environ.setdefault(key, val)
+    return loaded
+
+
+@dataclass
+class EnvironmentConfig:
+    """Persistent state directory, remote target, and HF token."""
+
+    rclone_remote: str = "gdrive:udit_fp8_dataset"
+    state_dir: Path = Path("pipeline_state")
+    env_file: Path = Path(".env")
+    hf_token: str | None = None
+
+
+@dataclass
+class RuntimeConfig:
+    """Simultaneous 3-encoder GPU batching, VRAM cap, and in-memory shard bounds."""
+
+    vram_ceiling_gb: float = 6.5
+    batch_size_512: int = 8
+    batch_size_1024: int = 2
+    vae_channels_last: bool = True
+    compile_vae: bool = True
+    shard_min_mb: int = 256
+    shard_max_mb: int = 512
+    max_buffered_rgb_items: int = 64
+    prefetch_queue_size: int = 64
+    shuffle_seed: int = 42
+    flush_tail_on_shutdown: bool = False
+    save_dino_1024: bool = False
+
+
+@dataclass
+class StateSyncConfig:
+    """Remote rclone sync & atomic backup settings for ephemeral environments (e.g. Colab)."""
+
+    enabled: bool = False
+    remote_state_subdir: str = "state"
+    snapshot_filename: str = "state.snapshot.db"
+
+
+@dataclass
+class HttpStreamConfig:
+    """Resumable HTTP Range streaming parameters for Hugging Face Hub."""
+
+    chunk_size_bytes: int = 131_072
+    timeout_sec: float = 30.0
+    max_retries: int = 8
+    backoff_base_sec: float = 1.0
+    backoff_max_sec: float = 60.0
+
+
+@dataclass
+class RcloneConfig:
+    """Zero-disk `rclone rcat` settings, remote verification, and daily GDrive cap."""
+
+    retries: int = 5
+    low_level_retries: int = 10
+    rcat_backoff_base_sec: float = 2.0
+    verify_remote_size: bool = True
+    verify_remote_hash: bool = True
+    daily_upload_limit_gb: float = 700.0
+    shards_512_subdir: str = "shards_512"
+    shards_1024_subdir: str = "shards_1024"
+    metadata_subdir: str = "metadata"
+    save_local_metadata_parts: bool = False
+
+    @property
+    def daily_upload_limit_bytes(self) -> int:
+        """Return the daily upload budget in bytes."""
+        return int(self.daily_upload_limit_gb * (1024**3))
+
+
+@dataclass
+class FilterConfig:
+    """Technical-only filter settings (zero censorship)."""
+
+    allow_all_ratings: bool = True
+    min_file_bytes: int = 25_600
+    max_aspect_ratio: float = 2.5
+    portrait_crop_y_offset: float = 0.28
+    max_simple_bg_ratio: float = 0.12
+    simple_bg_tags: list[str] = field(
+        default_factory=lambda: ["white_background", "simple_background"]
+    )
+    min_artist_character_freq: int = 25
+    masterpiece_min: float = 0.90
+    best_quality_min: float = 0.65
+    low_quality_max: float = 0.10
+    technical_blacklist: list[str] = field(default_factory=list)
+    vlm_cliche_strip_prob: float = 0.50
+    cfg_dropout_prob: float = 0.0
+
+
+@dataclass
+class PipelineConfig:
+    """Top-level validated pipeline configuration."""
+
+    raw: dict[str, Any]
+    env: EnvironmentConfig
+    runtime: RuntimeConfig
+    http_stream: HttpStreamConfig
+    rclone: RcloneConfig
+    filters: FilterConfig
+    state_sync: StateSyncConfig = field(default_factory=StateSyncConfig)
+
+    @property
+    def models_manifest_path(self) -> Path:
+        """Path to the persistent resolved-models manifest JSON."""
+        fname = str(self.raw.get("models", {}).get("manifest_filename", "models_manifest.json"))
+        return self.env.state_dir / fname
+
+    @property
+    def pca_path(self) -> Path:
+        """Path to the local frozen DINOv3 PCA artifact."""
+        fname = str(self.raw.get("pca", {}).get("artifact_filename", "dino_pca.pt"))
+        return self.env.state_dir / fname
+
+    @property
+    def state_db_path(self) -> Path:
+        """Path to the SQLite resumability database."""
+        return self.env.state_dir / "state.db"
+
+    @property
+    def state_snapshot_path(self) -> Path:
+        """Path to the temporary consistent SQLite snapshot created before remote backup."""
+        return self.env.state_dir / self.state_sync.snapshot_filename
+
+    @property
+    def local_metadata_dir(self) -> Path:
+        """Optional directory for tiny local copies of partitioned metadata parquet files."""
+        return self.env.state_dir / self.rclone.metadata_subdir
+
+    def base_pool_weights(self) -> dict[str, float]:
+        """Return effective base-pool source weights, folding typography into danbooru if off."""
+        mix = self.raw.get("dataset_mix", {})
+        enable_textatlas = bool(mix.get("enable_textatlas", True))
+        weights = dict(mix.get("base_pool", {}).get("weights", {}))
+        if not enable_textatlas:
+            typo_w = float(weights.pop("typography", 0.0))
+            weights["danbooru2026"] = float(weights.get("danbooru2026", 0.55)) + typo_w
+        total = sum(float(v) for v in weights.values())
+        if total <= 0:
+            raise ValueError("Base pool weights must sum to a positive value.")
+        return {k: float(v) / total for k, v in weights.items() if float(v) > 0}
+
+
+def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
+    """Load pipeline configuration from YAML and apply .env / OS environment variables."""
+    cfg_file = Path(config_path)
+    if not cfg_file.is_file():
+        raise FileNotFoundError(f"Config file not found: {cfg_file}")
+
+    raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+    env_sec = raw.get("environment", {})
+    env_file = Path(env_sec.get("env_file", ".env"))
+    if not env_file.is_absolute():
+        candidate = cfg_file.parent / env_file
+        if candidate.is_file():
+            env_file = candidate
+    load_dotenv(env_file)
+
+    rclone_remote = os.environ.get(
+        "RCLONE_REMOTE", str(env_sec.get("rclone_remote", "gdrive:udit_fp8_dataset"))
+    )
+    state_dir = Path(os.environ.get("STATE_DIR", str(env_sec.get("state_dir", "pipeline_state"))))
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+    env_cfg = EnvironmentConfig(
+        rclone_remote=rclone_remote,
+        state_dir=state_dir,
+        env_file=env_file,
+        hf_token=hf_token,
+    )
+
+    rt = raw.get("runtime", {})
+    tc = raw.get("tensor_contract", {})
+    runtime_cfg = RuntimeConfig(
+        vram_ceiling_gb=float(rt.get("vram_ceiling_gb", 6.5)),
+        batch_size_512=int(rt.get("batch_size_512", 8)),
+        batch_size_1024=int(rt.get("batch_size_1024", 2)),
+        vae_channels_last=bool(rt.get("vae_channels_last", True)),
+        compile_vae=bool(rt.get("compile_vae", True)),
+        shard_min_mb=int(rt.get("shard_min_mb", 256)),
+        shard_max_mb=int(rt.get("shard_max_mb", 512)),
+        max_buffered_rgb_items=int(rt.get("max_buffered_rgb_items", 64)),
+        prefetch_queue_size=int(rt.get("prefetch_queue_size", 64)),
+        shuffle_seed=int(rt.get("shuffle_seed", 42)),
+        flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
+        save_dino_1024=bool(tc.get("save_dino_1024", False)),
+    )
+
+    hs = raw.get("http_stream", {})
+    http_cfg = HttpStreamConfig(
+        chunk_size_bytes=int(hs.get("chunk_size_bytes", 131_072)),
+        timeout_sec=float(hs.get("timeout_sec", 30.0)),
+        max_retries=int(hs.get("max_retries", 8)),
+        backoff_base_sec=float(hs.get("backoff_base_sec", 1.0)),
+        backoff_max_sec=float(hs.get("backoff_max_sec", 60.0)),
+    )
+
+    rc = raw.get("rclone", {})
+    rclone_cfg = RcloneConfig(
+        retries=int(rc.get("retries", 5)),
+        low_level_retries=int(rc.get("low_level_retries", 10)),
+        rcat_backoff_base_sec=float(rc.get("rcat_backoff_base_sec", 2.0)),
+        verify_remote_size=bool(rc.get("verify_remote_size", True)),
+        verify_remote_hash=bool(rc.get("verify_remote_hash", True)),
+        daily_upload_limit_gb=float(rc.get("daily_upload_limit_gb", 700.0)),
+        shards_512_subdir=str(rc.get("shards_512_subdir", "shards_512")),
+        shards_1024_subdir=str(rc.get("shards_1024_subdir", "shards_1024")),
+        metadata_subdir=str(rc.get("metadata_subdir", "metadata")),
+        save_local_metadata_parts=bool(rc.get("save_local_metadata_parts", False)),
+    )
+
+    fl = raw.get("filters", {})
+    qp = fl.get("quality_percentiles", {})
+    filter_cfg = FilterConfig(
+        allow_all_ratings=bool(fl.get("allow_all_ratings", True)),
+        min_file_bytes=int(fl.get("min_file_bytes", 25_600)),
+        max_aspect_ratio=float(fl.get("max_aspect_ratio", 2.5)),
+        portrait_crop_y_offset=float(fl.get("portrait_crop_y_offset", 0.28)),
+        max_simple_bg_ratio=float(fl.get("max_simple_bg_ratio", 0.12)),
+        simple_bg_tags=list(fl.get("simple_bg_tags", ["white_background", "simple_background"])),
+        min_artist_character_freq=int(fl.get("min_artist_character_freq", 25)),
+        masterpiece_min=float(qp.get("masterpiece_min", 0.90)),
+        best_quality_min=float(qp.get("best_quality_min", 0.65)),
+        low_quality_max=float(qp.get("low_quality_max", 0.10)),
+        technical_blacklist=list(fl.get("technical_blacklist", [])),
+        vlm_cliche_strip_prob=float(fl.get("vlm_cliche_strip_prob", 0.50)),
+        cfg_dropout_prob=float(fl.get("cfg_dropout_prob", 0.0)),
+    )
+
+    ss = raw.get("state_sync", {})
+    state_sync_cfg = StateSyncConfig(
+        enabled=bool(ss.get("enabled", False)),
+        remote_state_subdir=str(ss.get("remote_state_subdir", "state")),
+        snapshot_filename=str(ss.get("snapshot_filename", "state.snapshot.db")),
+    )
+
+    return PipelineConfig(
+        raw=raw,
+        env=env_cfg,
+        runtime=runtime_cfg,
+        http_stream=http_cfg,
+        rclone=rclone_cfg,
+        filters=filter_cfg,
+        state_sync=state_sync_cfg,
+    )

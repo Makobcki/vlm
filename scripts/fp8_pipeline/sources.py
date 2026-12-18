@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
+import urllib3
 from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, hf_hub_url
 from PIL import Image
 
@@ -87,6 +88,8 @@ class ResumableHTTPStream(io.RawIOBase):
             url_or_resolver if callable(url_or_resolver) else (lambda: str(url_or_resolver))
         )
         self._base_headers = dict(headers or {})
+        if not any(k.lower() == "accept-encoding" for k in self._base_headers):
+            self._base_headers["Accept-Encoding"] = "identity"
         self.chunk_size = max(16_384, int(chunk_size))
         self.timeout = float(timeout)
         self.max_retries = max(0, int(max_retries))
@@ -222,6 +225,7 @@ class ResumableHTTPStream(io.RawIOBase):
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
                 requests.exceptions.HTTPError,
+                urllib3.exceptions.HTTPError,
                 http.client.IncompleteRead,
                 OSError,
             ) as exc:
@@ -253,6 +257,61 @@ class ResumableHTTPStream(io.RawIOBase):
         del self._buf[:n]
         self.pos += n
         return n
+
+
+def _build_transient_stream_errors() -> tuple[type[BaseException], ...]:
+    """Collect transient network/transport error types across requests, urllib3, and httpx."""
+    errs: list[type[BaseException]] = [
+        requests.exceptions.RequestException,
+        urllib3.exceptions.HTTPError,
+        http.client.IncompleteRead,
+        OSError,
+        EOFError,
+    ]
+    for mod_name in ("httpx", "httpx2"):
+        try:
+            mod = __import__(mod_name)
+            http_err = getattr(mod, "HTTPError", None)
+            if isinstance(http_err, type) and issubclass(http_err, BaseException):
+                errs.append(http_err)
+        except Exception:
+            continue
+    return tuple(errs)
+
+
+_TRANSIENT_STREAM_ERRORS = _build_transient_stream_errors()
+
+
+def _retry_http_op(
+    fn: Callable[[], Any],
+    http_cfg: HttpStreamConfig,
+    op_label: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Execute a transient-prone HF Hub / HTTP call with exponential backoff retries."""
+    max_retries = max(0, int(http_cfg.max_retries))
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except _TRANSIENT_STREAM_ERRORS as exc:
+            attempt += 1
+            if attempt > max_retries:
+                raise
+            delay = min(
+                float(http_cfg.backoff_max_sec),
+                float(http_cfg.backoff_base_sec) * (2 ** (attempt - 1)),
+            )
+            logger.warning(
+                "%s failed (retry %d/%d): %s; retrying in %.1fs...",
+                op_label,
+                attempt,
+                max_retries,
+                exc,
+                delay,
+            )
+            sleep_fn(delay)
 
 
 def open_hf_resumable_stream(
@@ -1125,22 +1184,32 @@ def stream_booru_tar_source(
                 if tar_rel in completed:
                     logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
                     continue
-                yield from _stream_booru_bucket_archive(
-                    repo_id=repo_id,
-                    tar_rel=tar_rel,
-                    bucket=bucket,
-                    wanted_map=wanted_map,
-                    source_name=source_name,
-                    pool=pool,
-                    cfg=cfg,
-                    min_short_side=min_short_side,
-                    max_text_len_512=max_text_len_512,
-                    max_text_len_1024=max_text_len_1024,
-                    tok_counter=tok_counter,
-                    seed=seed,
-                    stats_out=stats_out,
-                    defer_formatting=defer_formatting,
-                )
+                try:
+                    yield from _stream_booru_bucket_archive(
+                        repo_id=repo_id,
+                        tar_rel=tar_rel,
+                        bucket=bucket,
+                        wanted_map=wanted_map,
+                        source_name=source_name,
+                        pool=pool,
+                        cfg=cfg,
+                        min_short_side=min_short_side,
+                        max_text_len_512=max_text_len_512,
+                        max_text_len_1024=max_text_len_1024,
+                        tok_counter=tok_counter,
+                        seed=seed,
+                        stats_out=stats_out,
+                        defer_formatting=defer_formatting,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
+                        source_name,
+                        tar_rel,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
                 if on_archive_finished is not None:
                     on_archive_finished(pool, source_name, tar_rel)
             del by_bucket
@@ -1186,22 +1255,32 @@ def stream_booru_tar_source(
             logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
             continue
         wanted_map = by_bucket_other[bucket]
-        yield from _stream_booru_bucket_archive(
-            repo_id=repo_id,
-            tar_rel=tar_rel,
-            bucket=bucket,
-            wanted_map=wanted_map,
-            source_name=source_name,
-            pool=pool,
-            cfg=cfg,
-            min_short_side=min_short_side,
-            max_text_len_512=max_text_len_512,
-            max_text_len_1024=max_text_len_1024,
-            tok_counter=tok_counter,
-            seed=seed,
-            stats_out=stats_out,
-            defer_formatting=defer_formatting,
-        )
+        try:
+            yield from _stream_booru_bucket_archive(
+                repo_id=repo_id,
+                tar_rel=tar_rel,
+                bucket=bucket,
+                wanted_map=wanted_map,
+                source_name=source_name,
+                pool=pool,
+                cfg=cfg,
+                min_short_side=min_short_side,
+                max_text_len_512=max_text_len_512,
+                max_text_len_1024=max_text_len_1024,
+                tok_counter=tok_counter,
+                seed=seed,
+                stats_out=stats_out,
+                defer_formatting=defer_formatting,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
+                source_name,
+                tar_rel,
+                type(exc).__name__,
+                exc,
+            )
+            continue
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
 
@@ -1241,7 +1320,21 @@ def stream_hf_webdataset_tar_source(
     the key changes so memory stays O(1) per sample, never buffering an entire archive!).
     """
     api = HfApi(token=cfg.env.hf_token)
-    files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+    try:
+        files = _retry_http_op(
+            lambda: api.list_repo_files(repo_id=repo_id, repo_type="dataset"),
+            cfg.http_stream,
+            f"list_repo_files({repo_id})",
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to list files for %s (%s: %s); skipping source %s.",
+            repo_id,
+            type(exc).__name__,
+            exc,
+            source_name,
+        )
+        return
     tar_files = [f for f in files if fnmatch.fnmatch(f, tar_glob) and f.endswith(".tar")]
     rng = random.Random(seed)
     rng.shuffle(tar_files)
@@ -1329,43 +1422,53 @@ def stream_hf_webdataset_tar_source(
         if tar_rel in completed:
             continue
         pending: dict[str, dict[str, bytes]] = {}
-        with open_hf_resumable_stream(
-            repo_id=repo_id,
-            filename=tar_rel,
-            hf_token=cfg.env.hf_token,
-            http_cfg=cfg.http_stream,
-        ) as http_stream:
-            with tarfile.open(fileobj=http_stream, mode="r|") as tf:
-                for member in tf:
-                    if not member.isfile():
-                        continue
-                    p = Path(member.name)
-                    ext = p.suffix.lower()
-                    if ext not in _IMAGE_EXTS and ext not in (".txt", ".json"):
-                        continue
-                    fobj = tf.extractfile(member)
-                    if fobj is None:
-                        continue
-                    key = str(p.with_suffix(""))
-                    entry = pending.setdefault(key, {})
-                    if ext in _IMAGE_EXTS:
-                        entry["image"] = fobj.read()
-                    else:
-                        entry[ext] = fobj.read()
+        try:
+            with open_hf_resumable_stream(
+                repo_id=repo_id,
+                filename=tar_rel,
+                hf_token=cfg.env.hf_token,
+                http_cfg=cfg.http_stream,
+            ) as http_stream:
+                with tarfile.open(fileobj=http_stream, mode="r|") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        p = Path(member.name)
+                        ext = p.suffix.lower()
+                        if ext not in _IMAGE_EXTS and ext not in (".txt", ".json"):
+                            continue
+                        fobj = tf.extractfile(member)
+                        if fobj is None:
+                            continue
+                        key = str(p.with_suffix(""))
+                        entry = pending.setdefault(key, {})
+                        if ext in _IMAGE_EXTS:
+                            entry["image"] = fobj.read()
+                        else:
+                            entry[ext] = fobj.read()
 
-                    # Emit immediately once both image and caption arrive (O(1) RAM!)
-                    if "image" in entry and (".txt" in entry or ".json" in entry):
-                        parts = pending.pop(key)
-                        sample = _maybe_yield_group(tar_rel, key, parts)
-                        if sample is not None:
-                            yield sample
+                        # Emit immediately once both image and caption arrive (O(1) RAM!)
+                        if "image" in entry and (".txt" in entry or ".json" in entry):
+                            parts = pending.pop(key)
+                            sample = _maybe_yield_group(tar_rel, key, parts)
+                            if sample is not None:
+                                yield sample
 
-        # Drain any trailing unpaired entries cleanly
-        for key in list(pending.keys()):
-            parts = pending.pop(key)
-            sample = _maybe_yield_group(tar_rel, key, parts)
-            if sample is not None:
-                yield sample
+            # Drain any trailing unpaired entries cleanly
+            for key in list(pending.keys()):
+                parts = pending.pop(key)
+                sample = _maybe_yield_group(tar_rel, key, parts)
+                if sample is not None:
+                    yield sample
+        except Exception as exc:
+            logger.warning(
+                "Skipping failed WebDataset archive %s/%s (%s: %s); archive left uncommitted.",
+                repo_id,
+                tar_rel,
+                type(exc).__name__,
+                exc,
+            )
+            continue
 
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
@@ -1385,121 +1488,220 @@ def stream_hf_parquet_image_source(
     tokenizer: Any | None = None,
     seed: int = 42,
     defer_formatting: bool = False,
+    *,
+    batch_size: int = 256,
+    fs_override: Any | None = None,
+    pq_files_override: list[str] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Iterator[RawStreamSample]:
-    """Stream remote HF Parquet image-caption shards row-group by row-group (zero local files)."""
-    api = HfApi(token=cfg.env.hf_token)
-    files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
-    pq_files = [f for f in files if fnmatch.fnmatch(f, parquet_glob) and f.endswith(".parquet")]
+    """Stream remote HF Parquet image-caption shards in bounded batches with retries (zero disk)."""
+    if pq_files_override is not None:
+        pq_files = list(pq_files_override)
+    else:
+        api = HfApi(token=cfg.env.hf_token)
+        try:
+            files = _retry_http_op(
+                lambda: api.list_repo_files(repo_id=repo_id, repo_type="dataset"),
+                cfg.http_stream,
+                f"list_repo_files({repo_id})",
+                sleep_fn=sleep_fn,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to list parquet files for %s (%s: %s); skipping source %s.",
+                repo_id,
+                type(exc).__name__,
+                exc,
+                source_name,
+            )
+            return
+        pq_files = [f for f in files if fnmatch.fnmatch(f, parquet_glob) and f.endswith(".parquet")]
     rng = random.Random(seed)
     rng.shuffle(pq_files)
 
     completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
     tok_counter = make_token_counter(tokenizer)
-    fs = HfFileSystem(token=cfg.env.hf_token)
+    fs = fs_override if fs_override is not None else HfFileSystem(token=cfg.env.hf_token)
+    max_retries = max(0, int(cfg.http_stream.max_retries))
+    iter_bs = max(1, int(batch_size))
 
     for pq_rel in pq_files:
         if pq_rel in completed:
             continue
         hf_path = f"datasets/{repo_id}/{pq_rel}"
-        with fs.open(hf_path, "rb") as fobj:
-            pf = pq.ParquetFile(fobj)
-            cols = set(pf.schema_arrow.names)
-            cap_col = next(
-                (c for c in ("prompt", "annotation", "caption", "text") if c in cols), None
-            )
-            id_col = next((c for c in ("booru_id", "id", "image_path") if c in cols), None)
-            if "image" not in cols or cap_col is None:
-                if on_archive_finished is not None:
-                    on_archive_finished(pool, source_name, pq_rel)
-                continue
+        resume_row_idx = 0
+        attempt = 0
+        shard_completed = False
 
-            read_cols = ["image", cap_col] + ([id_col] if id_col else [])
-            row_idx = 0
-            for rg_idx in range(pf.metadata.num_row_groups):
-                table = pf.read_row_group(rg_idx, columns=read_cols)
-                img_list = table.column("image").to_pylist()
-                cap_list = table.column(cap_col).to_pylist()
-                id_list = table.column(id_col).to_pylist() if id_col else [None] * len(img_list)
-                for img_cell, cap_val, raw_id in zip(img_list, cap_list, id_list, strict=True):
-                    row_idx += 1
-                    if isinstance(img_cell, dict) and img_cell.get("bytes"):
-                        raw_bytes = bytes(img_cell["bytes"])
-                    elif isinstance(img_cell, (bytes, bytearray)):
-                        raw_bytes = bytes(img_cell)
-                    else:
-                        continue
-                    caption = str(cap_val or "").strip()
-                    if not caption:
-                        continue
-
-                    img, check = decode_and_validate_image(
-                        raw_bytes=raw_bytes,
-                        min_short_side=min_short_side,
-                        min_file_bytes=cfg.filters.min_file_bytes,
-                        max_aspect_ratio=cfg.filters.max_aspect_ratio,
+        while True:
+            try:
+                with fs.open(hf_path, "rb") as fobj:
+                    pf = pq.ParquetFile(fobj)
+                    cols = set(pf.schema_arrow.names)
+                    cap_col = next(
+                        (c for c in ("prompt", "annotation", "caption", "text") if c in cols), None
                     )
-                    if img is None:
-                        continue
-                    img.close()
+                    id_col = next((c for c in ("booru_id", "id", "image_path") if c in cols), None)
+                    if "image" not in cols or cap_col is None:
+                        shard_completed = True
+                        break
 
-                    orig_id = (
-                        str(raw_id) if raw_id is not None else f"{Path(pq_rel).stem}_{row_idx}"
-                    )
-                    if defer_formatting:
-                        fmt_512 = ""
-                        fmt_1024 = ""
-                        prob = cfg.filters.vlm_cliche_strip_prob
-                        fn_512: Callable[[Callable[[str], int]], str] | None = _make_vlm_formatter(
-                            caption, max_text_len_512, prob, seed, source_name, (orig_id,)
+                    read_cols = ["image", cap_col] + ([id_col] if id_col else [])
+                    row_idx = 0
+                    for batch in pf.iter_batches(batch_size=iter_bs, columns=read_cols):
+                        batch_rows = batch.num_rows
+                        if row_idx + batch_rows <= resume_row_idx:
+                            row_idx += batch_rows
+                            continue
+
+                        img_list = batch.column("image").to_pylist()
+                        cap_list = batch.column(cap_col).to_pylist()
+                        id_list = (
+                            batch.column(id_col).to_pylist() if id_col else [None] * len(img_list)
                         )
-                        fn_1024: Callable[[Callable[[str], int]], str] | None = (
-                            _make_vlm_formatter(
-                                caption, max_text_len_1024, prob, seed, source_name, (orig_id,)
+                        for img_cell, cap_val, raw_id in zip(
+                            img_list, cap_list, id_list, strict=True
+                        ):
+                            row_idx += 1
+                            if row_idx <= resume_row_idx:
+                                continue
+                            resume_row_idx = row_idx
+
+                            if isinstance(img_cell, dict) and img_cell.get("bytes"):
+                                raw_bytes = bytes(img_cell["bytes"])
+                            elif isinstance(img_cell, (bytes, bytearray)):
+                                raw_bytes = bytes(img_cell)
+                            else:
+                                continue
+                            caption = str(cap_val or "").strip()
+                            if not caption:
+                                continue
+
+                            img, check = decode_and_validate_image(
+                                raw_bytes=raw_bytes,
+                                min_short_side=min_short_side,
+                                min_file_bytes=cfg.filters.min_file_bytes,
+                                max_aspect_ratio=cfg.filters.max_aspect_ratio,
                             )
-                            if pool == "golden"
-                            else None
-                        )
-                    else:
-                        sample_rng = random.Random(hash((seed, source_name, orig_id)))
-                        fmt_512 = format_vlm_caption(
-                            caption,
-                            max_tokens=max_text_len_512,
-                            rng=sample_rng,
-                            cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
-                            token_counter=tok_counter,
-                        )
-                        fmt_1024 = (
-                            format_vlm_caption(
-                                caption,
-                                max_tokens=max_text_len_1024,
-                                rng=random.Random(hash((seed, source_name, orig_id))),
-                                cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
-                                token_counter=tok_counter,
+                            if img is None:
+                                continue
+                            img.close()
+
+                            orig_id = (
+                                str(raw_id)
+                                if raw_id is not None
+                                else f"{Path(pq_rel).stem}_{row_idx}"
                             )
-                            if pool == "golden"
-                            else ""
-                        )
-                        fn_512 = None
-                        fn_1024 = None
-                    yield RawStreamSample(
-                        sample_uid=f"{pool}:{source_name}:{orig_id}",
-                        orig_id=orig_id,
-                        source=source_name,
-                        pool=pool,
-                        raw_bytes=raw_bytes,
-                        width=check.width,
-                        height=check.height,
-                        rating="general",
-                        year=0,
-                        quality_tag="",
-                        original_caption=caption,
-                        formatted_caption_512=fmt_512,
-                        formatted_caption_1024=fmt_1024,
-                        archive_name=pq_rel,
-                        format_fn_512=fn_512,
-                        format_fn_1024=fn_1024,
+                            if defer_formatting:
+                                fmt_512 = ""
+                                fmt_1024 = ""
+                                prob = cfg.filters.vlm_cliche_strip_prob
+                                fn_512: Callable[[Callable[[str], int]], str] | None = (
+                                    _make_vlm_formatter(
+                                        caption,
+                                        max_text_len_512,
+                                        prob,
+                                        seed,
+                                        source_name,
+                                        (orig_id,),
+                                    )
+                                )
+                                fn_1024: Callable[[Callable[[str], int]], str] | None = (
+                                    _make_vlm_formatter(
+                                        caption,
+                                        max_text_len_1024,
+                                        prob,
+                                        seed,
+                                        source_name,
+                                        (orig_id,),
+                                    )
+                                    if pool == "golden"
+                                    else None
+                                )
+                            else:
+                                sample_rng = random.Random(hash((seed, source_name, orig_id)))
+                                fmt_512 = format_vlm_caption(
+                                    caption,
+                                    max_tokens=max_text_len_512,
+                                    rng=sample_rng,
+                                    cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                                    token_counter=tok_counter,
+                                )
+                                fmt_1024 = (
+                                    format_vlm_caption(
+                                        caption,
+                                        max_tokens=max_text_len_1024,
+                                        rng=random.Random(hash((seed, source_name, orig_id))),
+                                        cliche_strip_prob=cfg.filters.vlm_cliche_strip_prob,
+                                        token_counter=tok_counter,
+                                    )
+                                    if pool == "golden"
+                                    else ""
+                                )
+                                fn_512 = None
+                                fn_1024 = None
+                            yield RawStreamSample(
+                                sample_uid=f"{pool}:{source_name}:{orig_id}",
+                                orig_id=orig_id,
+                                source=source_name,
+                                pool=pool,
+                                raw_bytes=raw_bytes,
+                                width=check.width,
+                                height=check.height,
+                                rating="general",
+                                year=0,
+                                quality_tag="",
+                                original_caption=caption,
+                                formatted_caption_512=fmt_512,
+                                formatted_caption_1024=fmt_1024,
+                                archive_name=pq_rel,
+                                format_fn_512=fn_512,
+                                format_fn_1024=fn_1024,
+                            )
+                shard_completed = True
+                break
+            except _TRANSIENT_STREAM_ERRORS as exc:
+                attempt += 1
+                if attempt > max_retries:
+                    logger.warning(
+                        "Skipping remote Parquet %s/%s after %d retries (%s: %s); "
+                        "archive left uncommitted.",
+                        repo_id,
+                        pq_rel,
+                        max_retries,
+                        type(exc).__name__,
+                        exc,
                     )
-        if on_archive_finished is not None:
+                    break
+                delay = min(
+                    float(cfg.http_stream.backoff_max_sec),
+                    float(cfg.http_stream.backoff_base_sec) * (2 ** (attempt - 1)),
+                )
+                logger.warning(
+                    "Parquet stream %s/%s interrupted at row %d (retry %d/%d): %s; "
+                    "retrying in %.1fs...",
+                    repo_id,
+                    pq_rel,
+                    resume_row_idx,
+                    attempt,
+                    max_retries,
+                    exc,
+                    delay,
+                )
+                if fs_override is None:
+                    fs = HfFileSystem(token=cfg.env.hf_token)
+                sleep_fn(delay)
+            except Exception as exc:
+                logger.warning(
+                    "Skipping corrupt/unreadable Parquet %s/%s (%s: %s); archive left uncommitted.",
+                    repo_id,
+                    pq_rel,
+                    type(exc).__name__,
+                    exc,
+                )
+                break
+
+        if shard_completed and on_archive_finished is not None:
             on_archive_finished(pool, source_name, pq_rel)
 
 
@@ -1810,7 +2012,7 @@ class _SourceError:
 def _put_source_control(
     src_q: queue.Queue[Any],
     sentinel: Any,
-    stop_event: threading.Event,
+    is_stopped: Callable[[], bool],
 ) -> None:
     """Enqueue EOF/error sentinel without deadlocking if the source queue is full."""
     while True:
@@ -1818,7 +2020,7 @@ def _put_source_control(
             src_q.put(sentinel, timeout=0.05)
             return
         except queue.Full:
-            if stop_event.is_set():
+            if is_stopped():
                 try:
                     src_q.get_nowait()
                 except queue.Empty:
@@ -1835,6 +2037,7 @@ def interleave_weighted_sources(
     weights: dict[str, float],
     seed: int = 42,
     prefetch_per_source: int = 0,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[RawStreamSample]:
     """Yield samples across active sources proportionally to their configured mix weights.
 
@@ -1846,23 +2049,37 @@ def interleave_weighted_sources(
     rng = random.Random(seed)
     if prefetch_per_source <= 0:
         active = dict(iters)
-        while active:
-            names = list(active.keys())
-            probs = [weights.get(n, 1.0) for n in names]
-            chosen = rng.choices(names, weights=probs, k=1)[0]
-            try:
-                yield next(active[chosen])
-            except StopIteration:
-                del active[chosen]
+        try:
+            while active:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                names = list(active.keys())
+                probs = [weights.get(n, 1.0) for n in names]
+                chosen = rng.choices(names, weights=probs, k=1)[0]
+                try:
+                    yield next(active[chosen])
+                except StopIteration:
+                    del active[chosen]
+        finally:
+            for src_it in active.values():
+                close_fn = getattr(src_it, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
         return
 
     if not iters:
         return
 
     q_cap = max(1, int(prefetch_per_source))
-    stop_event = threading.Event()
+    local_stop = threading.Event()
     queues: dict[str, queue.Queue[Any]] = {}
     threads: list[threading.Thread] = []
+
+    def _is_stopped() -> bool:
+        return local_stop.is_set() or (stop_event is not None and stop_event.is_set())
 
     def _reader_worker(
         src_name: str,
@@ -1871,16 +2088,16 @@ def interleave_weighted_sources(
     ) -> None:
         try:
             for item in src_it:
-                while not stop_event.is_set():
+                while not _is_stopped():
                     try:
                         src_q.put(item, timeout=0.1)
                         break
                     except queue.Full:
                         continue
-                if stop_event.is_set():
+                if _is_stopped():
                     break
         except BaseException as exc:
-            _put_source_control(src_q, _SourceError(exc), stop_event)
+            _put_source_control(src_q, _SourceError(exc), _is_stopped)
         finally:
             close_fn = getattr(src_it, "close", None)
             if callable(close_fn):
@@ -1888,7 +2105,7 @@ def interleave_weighted_sources(
                     close_fn()
                 except Exception:
                     pass
-            _put_source_control(src_q, _SOURCE_EOF, stop_event)
+            _put_source_control(src_q, _SOURCE_EOF, _is_stopped)
 
     for src_name, src_it in iters.items():
         src_q: queue.Queue[Any] = queue.Queue(maxsize=q_cap)
@@ -1904,7 +2121,7 @@ def interleave_weighted_sources(
 
     active_qs = dict(queues)
     try:
-        while active_qs:
+        while active_qs and not _is_stopped():
             names = list(active_qs.keys())
             probs = [weights.get(n, 1.0) for n in names]
             chosen = rng.choices(names, weights=probs, k=1)[0]
@@ -1935,6 +2152,8 @@ def interleave_weighted_sources(
                 except queue.Empty:
                     continue
 
+            if _is_stopped():
+                break
             if got_item is _SOURCE_EOF:
                 del active_qs[got_name]
                 continue
@@ -1942,12 +2161,14 @@ def interleave_weighted_sources(
                 raise got_item.exc
             yield got_item
     finally:
-        stop_event.set()
+        local_stop.set()
         for src_q in queues.values():
             while True:
                 try:
                     src_q.get_nowait()
                 except queue.Empty:
                     break
+        deadline = time.monotonic() + 2.0
         for t in threads:
-            t.join(timeout=2.0)
+            remaining = max(0.0, deadline - time.monotonic())
+            t.join(timeout=remaining)

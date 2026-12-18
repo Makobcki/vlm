@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .bucketing import assign_bucket_no_upscale, smart_crop_resize
 from .config import PipelineConfig
@@ -143,6 +143,7 @@ class _PrefetchProducer:
         pool_name: str = "base",
         decode_workers: int = 2,
         tokenizer_factory: Callable[[], Any] | None = None,
+        stream_stop_event: threading.Event | None = None,
     ) -> None:
         self._stream = stream
         self._state_db = state_db
@@ -153,7 +154,7 @@ class _PrefetchProducer:
         self._portrait_y_offset = portrait_y_offset
         self._max_samples = max_samples
         self._stop_event = stop_event
-        self._local_stop = threading.Event()
+        self._local_stop = stream_stop_event if stream_stop_event is not None else threading.Event()
         self._decode_workers = max(1, int(decode_workers))
         self._max_in_flight = self._decode_workers * 4
         self._tokenizer_factory = tokenizer_factory
@@ -197,59 +198,83 @@ class _PrefetchProducer:
         return tc
 
     def _decode_and_format_sample(self, sample: RawStreamSample) -> list[_MicroBucketItem] | None:
-        """Decode bytes with PIL, smart-crop for each resolution, and format captions on worker."""
-        with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
-            rgb_im = opened.convert("RGB")
-            w, h = rgb_im.size
-            assigned: dict[int, tuple[int, int]] = {}
-            for res in self._resolutions:
-                b_hw = assign_bucket_no_upscale(w, h, base_res=res)
-                if b_hw is None:
-                    sample.raw_bytes = b""
-                    sample.format_fn_512 = None
-                    sample.format_fn_1024 = None
-                    return None
-                assigned[res] = b_hw
+        """Decode bytes with PIL (EXIF + alpha composite), smart-crop, and format captions."""
+        fn_512 = sample.format_fn_512
+        fn_1024 = sample.format_fn_1024
+        tok_counter = (
+            self._get_worker_token_counter()
+            if (fn_512 is not None or fn_1024 is not None)
+            else None
+        )
+        try:
+            with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
+                opened.load()
+                img = ImageOps.exif_transpose(opened)
+                if img.mode == "P" and "transparency" in img.info:
+                    img = img.convert("RGBA")
+                elif img.mode in ("LA", "PA"):
+                    img = img.convert("RGBA")
+                if img.mode == "RGBA":
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    bg.paste(img, mask=img.split()[-1])
+                    rgb_im = bg
+                elif img.mode != "RGB":
+                    rgb_im = img.convert("RGB")
+                else:
+                    rgb_im = img
 
+                w, h = rgb_im.size
+                assigned: dict[int, tuple[int, int]] = {}
+                for res in self._resolutions:
+                    b_hw = assign_bucket_no_upscale(w, h, base_res=res)
+                    if b_hw is None:
+                        return None
+                    assigned[res] = b_hw
+
+                cap_512 = sample.formatted_caption_512
+                cap_1024 = sample.formatted_caption_1024
+                if tok_counter is not None:
+                    if fn_512 is not None:
+                        cap_512 = fn_512(tok_counter)
+                        sample.formatted_caption_512 = cap_512
+                    if fn_1024 is not None:
+                        cap_1024 = fn_1024(tok_counter)
+                        sample.formatted_caption_1024 = cap_1024
+
+                cropped_items: list[_MicroBucketItem] = []
+                for res in self._resolutions:
+                    bh, bw = assigned[res]
+                    cropped = smart_crop_resize(
+                        rgb_im,
+                        target_h=bh,
+                        target_w=bw,
+                        portrait_y_offset=self._portrait_y_offset,
+                    )
+                    prompt = cap_1024 if (res == 1024 and cap_1024) else cap_512
+                    l_max = self._max_l1024 if res == 1024 else self._max_l512
+                    cropped_items.append(
+                        _MicroBucketItem(
+                            sample=sample,
+                            resolution_tier=res,
+                            bucket_hw=(bh, bw),
+                            rgb_u8=cropped,
+                            prompt=prompt,
+                            max_text_len=l_max,
+                        )
+                    )
+                return cropped_items
+        except Exception as exc:
+            logger.warning(
+                "Skipping corrupt/undecodable sample %s (%s: %s).",
+                sample.sample_uid,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+        finally:
             sample.raw_bytes = b""
-            fn_512 = sample.format_fn_512
-            fn_1024 = sample.format_fn_1024
             sample.format_fn_512 = None
             sample.format_fn_1024 = None
-
-            cap_512 = sample.formatted_caption_512
-            cap_1024 = sample.formatted_caption_1024
-            if fn_512 is not None or fn_1024 is not None:
-                tok_counter = self._get_worker_token_counter()
-                if fn_512 is not None:
-                    cap_512 = fn_512(tok_counter)
-                    sample.formatted_caption_512 = cap_512
-                if fn_1024 is not None:
-                    cap_1024 = fn_1024(tok_counter)
-                    sample.formatted_caption_1024 = cap_1024
-
-            cropped_items: list[_MicroBucketItem] = []
-            for res in self._resolutions:
-                bh, bw = assigned[res]
-                cropped = smart_crop_resize(
-                    rgb_im,
-                    target_h=bh,
-                    target_w=bw,
-                    portrait_y_offset=self._portrait_y_offset,
-                )
-                prompt = cap_1024 if (res == 1024 and cap_1024) else cap_512
-                l_max = self._max_l1024 if res == 1024 else self._max_l512
-                cropped_items.append(
-                    _MicroBucketItem(
-                        sample=sample,
-                        resolution_tier=res,
-                        bucket_hw=(bh, bw),
-                        rgb_u8=cropped,
-                        prompt=prompt,
-                        max_text_len=l_max,
-                    )
-                )
-            return cropped_items
 
     def _put_item(self, item: list[_MicroBucketItem]) -> bool:
         """Enqueue a cropped item list while remaining responsive to shutdown signals."""
@@ -348,6 +373,13 @@ class _PrefetchProducer:
         except BaseException as exc:
             self._set_error(exc)
         finally:
+            self._local_stop.set()
+            close_fn = getattr(self._stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
             for fut in in_flight:
                 fut.cancel()
             in_flight.clear()
@@ -538,6 +570,7 @@ def run_streaming_pipeline(
     )
 
     stop_event = threading.Event()
+    active_pool_stop: list[threading.Event] = []
     prev_sigint = None
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
@@ -545,6 +578,8 @@ def run_streaming_pipeline(
     def _handle_signal(signum: int, _frame: Any) -> None:
         logger.warning("Received signal %d — stopping ingestion gracefully...", signum)
         stop_event.set()
+        for ev in list(active_pool_stop):
+            ev.set()
 
     if in_main_thread:
         prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
@@ -687,6 +722,8 @@ def run_streaming_pipeline(
                                     total_enc_1024 += 1
 
                         # Construct zero-disk source stream
+                        pool_stop_event = threading.Event()
+                        active_pool_stop[:] = [pool_stop_event]
                         tok_factory: Callable[[], Any] | None = (
                             encoder.clone_tokenizer if hasattr(encoder, "clone_tokenizer") else None
                         )
@@ -721,6 +758,7 @@ def run_streaming_pipeline(
                                 weights,
                                 seed=cfg.runtime.shuffle_seed,
                                 prefetch_per_source=cfg.runtime.prefetch_per_source,
+                                stop_event=pool_stop_event,
                             )
 
                         producer = _PrefetchProducer(
@@ -737,6 +775,7 @@ def run_streaming_pipeline(
                             pool_name=cur_pool,
                             decode_workers=cfg.runtime.decode_workers,
                             tokenizer_factory=tok_factory,
+                            stream_stop_event=pool_stop_event,
                         )
                         pool_had_error = False
                         last_prog_t = time.monotonic()
@@ -803,6 +842,7 @@ def run_streaming_pipeline(
                             raise
                         finally:
                             producer.stop_and_join()
+                            active_pool_stop.clear()
 
                         # End of stream or interrupted: flush remaining micro-buckets and tails
                         should_flush_tail = (

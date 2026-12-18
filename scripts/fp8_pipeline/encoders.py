@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -282,6 +283,7 @@ class UnifiedFP8Encoder:
 
         # 3. Qwen3.5-0.8B (language_model only, torchao INT8/FP8, padding_side=right)
         self._tokenizer_dir = manifest.text_encoder.local_dir
+        self._tokenizer_lock = threading.Lock()
         self.tokenizer = AutoTokenizer.from_pretrained(self._tokenizer_dir)
         self.tokenizer.padding_side = "right"
         if self.tokenizer.pad_token is None and self.tokenizer.eos_token is not None:
@@ -321,10 +323,11 @@ class UnifiedFP8Encoder:
         """
         from transformers import AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(self._tokenizer_dir)
-        tok.padding_side = "right"
-        if tok.pad_token is None and tok.eos_token is not None:
-            tok.pad_token = tok.eos_token
+        with self._tokenizer_lock:
+            tok = AutoTokenizer.from_pretrained(self._tokenizer_dir)
+            tok.padding_side = "right"
+            if tok.pad_token is None and tok.eos_token is not None:
+                tok.pad_token = tok.eos_token
         return tok
 
     def peak_vram_gb(self) -> float:
@@ -386,7 +389,8 @@ class UnifiedFP8Encoder:
                 if max(h, w) > 768
                 else self.cfg.runtime.batch_size_512
             )
-            if self._vae_encoder_compiled is not None and b == target_bs:
+            using_compiled = self._vae_encoder_compiled is not None and b == target_bs
+            if using_compiled:
                 self.vae.encoder = self._vae_encoder_compiled
             else:
                 self.vae.encoder = self._vae_encoder_eager
@@ -394,7 +398,23 @@ class UnifiedFP8Encoder:
             x_vae = x_f32.mul(1.0 / 127.5).sub_(1.0).to(torch.bfloat16)
             if self.vae_channels_last:
                 x_vae = x_vae.to(memory_format=torch.channels_last)
-            raw_lat = self.vae.encode(x_vae).latent_dist.mean
+            try:
+                raw_lat = self.vae.encode(x_vae).latent_dist.mean
+            except Exception as exc:
+                if not using_compiled or _is_cuda_oom(exc):
+                    raise
+                logger.warning(
+                    "Compiled VAE encoder failed at runtime (%s: %s); "
+                    "permanently falling back to eager mode.",
+                    type(exc).__name__,
+                    exc,
+                )
+                self._vae_encoder_compiled = None
+                self.vae_compiled = False
+                self.vae.encoder = self._vae_encoder_eager
+                if self.device == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                raw_lat = self.vae.encode(x_vae).latent_dist.mean
             patched = F.pixel_unshuffle(raw_lat.float().contiguous(), 2)
             normed_128 = (patched - self._bn_mean) / self._bn_std
             norm_lat = F.pixel_shuffle(normed_128, 2)  # [B, 32, H/8, W/8] float32

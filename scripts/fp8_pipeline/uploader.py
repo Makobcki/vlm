@@ -213,18 +213,57 @@ class RcloneRcatUploader:
         ) from last_err
 
     def remote_exists(self, remote_path: str) -> bool:
-        """Return True if a single remote file exists according to `rclone lsjson --files-only`."""
+        """Return True if a single remote file exists according to `rclone lsjson --files-only`.
+
+        Distinguishes explicit "not found" (`rc in (3, 4)` or empty JSON list on `rc == 0`)
+        from transient rclone/network/auth errors: retries errors with exponential backoff
+        and raises `RuntimeError` instead of silently returning `False`.
+        """
         if self.local_only:
             return False
         cmd = build_rclone_lsjson_cmd(remote_path, with_hash=False)
-        proc = self._run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            return False
-        try:
-            entries = json.loads(proc.stdout or "[]")
-        except json.JSONDecodeError:
-            return False
-        return isinstance(entries, list) and len(entries) > 0
+        max_attempts = max(1, int(self.cfg.rclone.retries))
+        last_err: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                proc = self._run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode in (3, 4):
+                    return False
+                if proc.returncode != 0:
+                    stderr_raw = proc.stderr
+                    stderr_txt = (
+                        stderr_raw.decode("utf-8", errors="replace")
+                        if isinstance(stderr_raw, (bytes, bytearray))
+                        else str(stderr_raw)
+                    )
+                    raise RuntimeError(
+                        f"rclone lsjson failed (rc={proc.returncode}) for {remote_path}: "
+                        f"{stderr_txt}"
+                    )
+                entries = json.loads(proc.stdout or "[]")
+                if not isinstance(entries, list):
+                    raise RuntimeError(
+                        f"Unexpected rclone lsjson payload for {remote_path}: "
+                        f"{type(entries).__name__}"
+                    )
+                return len(entries) > 0
+            except Exception as exc:
+                last_err = exc
+                if attempt >= max_attempts:
+                    break
+                delay = self.cfg.rclone.rcat_backoff_base_sec * (2 ** (attempt - 1))
+                logger.warning(
+                    "rclone lsjson attempt %d/%d failed for %s (%s); retrying in %.1fs...",
+                    attempt,
+                    max_attempts,
+                    remote_path,
+                    exc,
+                    delay,
+                )
+                self._sleep(delay)
+        raise RuntimeError(
+            f"rclone lsjson exhausted {max_attempts} attempts for {remote_path}: {last_err}"
+        ) from last_err
 
     def copyto(self, src: str, dst: str, checksum: bool = True) -> None:
         """Copy a single file via `rclone copyto [--checksum]` with retries."""

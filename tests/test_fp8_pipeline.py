@@ -16,11 +16,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import requests
 import torch
 import torch.nn.functional as F
+import urllib3
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +39,7 @@ from fp8_pipeline.bucketing import (  # noqa: E402
 from fp8_pipeline.config import FilterConfig, load_config  # noqa: E402
 from fp8_pipeline.encoders import (  # noqa: E402
     EncodedBatchItem,
+    UnifiedFP8Encoder,
     extract_masked_hidden_states,
     flux2_bn_denormalize,
     flux2_bn_normalize,
@@ -55,6 +58,7 @@ from fp8_pipeline.sources import (  # noqa: E402
     RawStreamSample,
     ResumableHTTPStream,
     interleave_weighted_sources,
+    stream_hf_parquet_image_source,
 )
 from fp8_pipeline.state import PipelineStateDB, build_metadata_parquet_bytes  # noqa: E402
 from fp8_pipeline.text_format import (  # noqa: E402
@@ -715,6 +719,7 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert len(nb["cells"]) == 6
     sources = ["".join(c["source"]) for c in nb["cells"]]
     assert "nvidia-smi" in sources[0] and "rclone" in sources[0]
+    assert "transformers>=5.2.0" in sources[0] and "timm>=1.0.20" in sources[0]
     assert "MyDrive/udit_secrets" in sources[1] and "rclone.conf" in sources[1]
     assert "test_rclone_live.py" in sources[2] and "setup_models.py" in sources[2]
     assert "fit_pca.py --config config_colab_l4.yaml" in sources[3]
@@ -1270,3 +1275,495 @@ def test_multithreaded_prefetch_producer_pool_and_thread_local_tokenizer(tmp_pat
     assert all(it.prompt.startswith("fmt ") and "len=1" in it.prompt for it in collected)
     assert all(it.sample.raw_bytes == b"" for it in collected)
     assert all(it.sample.format_fn_512 is None for it in collected)
+
+
+def test_remote_exists_not_found_vs_transient_error_and_retry() -> None:
+    """Verify remote_exists returns False only on not-found, retries errors, and raises on fail."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.rclone.retries = 3
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    # 1. Explicit rclone exit codes 3 (dir not found) and 4 (file not found) -> False, no retries
+    for rc in (3, 4):
+        calls = 0
+        sleeps: list[float] = []
+
+        def _missing_runner(
+            cmd_arg: list[str], _rc: int = rc, **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            nonlocal calls
+            calls += 1
+            return subprocess.CompletedProcess(cmd_arg, _rc, "", "not found")
+
+        up = RcloneRcatUploader(cfg, runner=_missing_runner, sleep_fn=sleeps.append)
+        assert up.remote_exists("gdrive:udit_fp8_dataset/state/state.db") is False
+        assert calls == 1
+        assert sleeps == []
+
+    # 2. Transient rc=1 error followed by rc=0 hit -> retries with backoff and returns True
+    attempt = 0
+    sleeps = []
+
+    def _flaky_runner(cmd_arg: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            return subprocess.CompletedProcess(cmd_arg, 1, "", "429 rate limit exceeded")
+        return subprocess.CompletedProcess(
+            cmd_arg, 0, json.dumps([{"Name": "state.db", "Size": 1234}]), ""
+        )
+
+    up_flaky = RcloneRcatUploader(cfg, runner=_flaky_runner, sleep_fn=sleeps.append)
+    assert up_flaky.remote_exists("gdrive:udit_fp8_dataset/state/state.db") is True
+    assert attempt == 2
+    assert sleeps == [0.01]
+
+    # 3. Persistent rc=1 network/auth error -> exhausts retries and raises RuntimeError (NOT False!)
+    fail_calls = 0
+    fail_sleeps: list[float] = []
+
+    def _always_err_runner(cmd_arg: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_calls
+        fail_calls += 1
+        return subprocess.CompletedProcess(cmd_arg, 1, "", "network timeout")
+
+    up_err = RcloneRcatUploader(cfg, runner=_always_err_runner, sleep_fn=fail_sleeps.append)
+    with pytest.raises(RuntimeError, match="exhausted 3 attempts"):
+        up_err.remote_exists("gdrive:udit_fp8_dataset/state/state.db")
+    assert fail_calls == 3
+    assert fail_sleeps == [0.01, 0.02]
+
+
+def test_decode_and_format_sample_corrupt_skip_exif_and_alpha_compositing() -> None:
+    """Verify _PrefetchProducer skips corrupt samples and applies EXIF + white alpha composite."""
+
+    def _make_raw_sample(
+        uid: str,
+        raw_bytes: bytes,
+        format_fn: Any = None,
+    ) -> RawStreamSample:
+        return RawStreamSample(
+            sample_uid=uid,
+            orig_id=uid,
+            source="test_src",
+            pool="base",
+            raw_bytes=raw_bytes,
+            width=512,
+            height=512,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="cap",
+            formatted_caption_512="cap",
+            format_fn_512=format_fn,
+        )
+
+    # 1. EXIF Orientation=6 (stored as 640x512 landscape, visually 512x640 portrait)
+    exif_img = Image.new("RGB", (640, 512), (20, 40, 200))
+    exif = exif_img.getexif()
+    exif[274] = 6  # Rotate 90 CW -> width/height swap to 512x640
+    buf_exif = io.BytesIO()
+    exif_img.save(buf_exif, format="JPEG", exif=exif.tobytes())
+
+    # 2. Fully transparent RGBA image -> must composite onto white (255, 255, 255)
+    rgba_img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    buf_rgba = io.BytesIO()
+    rgba_img.save(buf_rgba, format="PNG")
+
+    # 3. Fully transparent LA image -> must composite onto white (255, 255, 255)
+    la_img = Image.new("LA", (512, 512), (0, 0))
+    buf_la = io.BytesIO()
+    la_img.save(buf_la, format="PNG")
+
+    # 4. Palette P image with transparency index 0 -> must composite onto white (255, 255, 255)
+    p_img = Image.new("P", (512, 512), 0)
+    p_img.putpalette([0, 0, 0] + [128] * (255 * 3))
+    buf_p = io.BytesIO()
+    p_img.save(buf_p, format="PNG", transparency=0)
+
+    def _boom_fmt(_tc: Any) -> str:
+        raise ValueError("broken formatter")
+
+    samples = [
+        _make_raw_sample("base:bad:corrupt", b"not_a_valid_image_bytes"),
+        _make_raw_sample("base:bad:fmt", buf_rgba.getvalue(), format_fn=_boom_fmt),
+        _make_raw_sample("base:ok:exif", buf_exif.getvalue()),
+        _make_raw_sample("base:ok:rgba", buf_rgba.getvalue()),
+        _make_raw_sample("base:ok:la", buf_la.getvalue()),
+        _make_raw_sample("base:ok:p_trans", buf_p.getvalue()),
+    ]
+
+    class _EmptyStateDB:
+        def is_sample_complete(self, _uid: str, require_1024: bool = False) -> bool:
+            return False
+
+    stop_event = threading.Event()
+    producer = _PrefetchProducer(
+        stream=iter(samples),
+        state_db=_EmptyStateDB(),  # type: ignore[arg-type]
+        resolutions=[512],
+        require_1024=False,
+        max_l512=64,
+        max_l1024=64,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=stop_event,
+        queue_size=8,
+        pool_name="base",
+        decode_workers=2,
+    )
+    by_uid: dict[str, Any] = {}
+    try:
+        while True:
+            producer.check_error()
+            batch = producer.queue.get(timeout=5.0)
+            if batch is None:
+                producer.check_error()
+                break
+            for item in batch:
+                by_uid[item.sample.sample_uid] = item
+    finally:
+        producer.stop_and_join()
+
+    assert set(by_uid.keys()) == {"base:ok:exif", "base:ok:rgba", "base:ok:la", "base:ok:p_trans"}
+    # EXIF 640x512 rotated 90 CW -> 512x640 -> portrait bucket (640, 416) or (608, 448) -> bh > bw
+    exif_bh, exif_bw = by_uid["base:ok:exif"].bucket_hw
+    assert exif_bh > exif_bw
+    for uid in ("base:ok:rgba", "base:ok:la", "base:ok:p_trans"):
+        arr = by_uid[uid].rgb_u8
+        assert arr.shape == (512, 512, 3)
+        assert int(arr.min()) == 255
+
+
+def test_compiled_vae_runtime_fallback_to_eager_and_tokenizer_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify runtime torch.compile VAE failure falls back to eager and clone_tokenizer locks."""
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.runtime.batch_size_512 = 2
+    enc = object.__new__(UnifiedFP8Encoder)
+    enc.cfg = cfg
+    enc.device = "cpu"
+    enc.vram_ceiling_gb = 6.5
+    enc.save_dino_1024 = False
+    enc.vae_channels_last = False
+    enc.vae_compiled = True
+    enc.hidden_idx = -2
+    enc.d_txt_expected = 1024
+    enc._tokenizer_dir = "dummy_dir"
+    enc._tokenizer_lock = threading.Lock()
+    enc._bn_mean = torch.zeros(1, 128, 1, 1)
+    enc._bn_std = torch.ones(1, 128, 1, 1)
+
+    compiled_calls = 0
+    eager_calls = 0
+
+    def _failing_compiled(_x: torch.Tensor) -> torch.Tensor:
+        nonlocal compiled_calls
+        compiled_calls += 1
+        raise RuntimeError("simulated Inductor/Triton compile error")
+
+    def _working_eager(x: torch.Tensor) -> torch.Tensor:
+        nonlocal eager_calls
+        eager_calls += 1
+        b, _, h, w = x.shape
+        return torch.zeros((b, 32, h // 8, w // 8), dtype=torch.float32)
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.encoder: Any = _working_eager
+
+        def encode(self, x: torch.Tensor) -> Any:
+            out = self.encoder(x)
+            dist = type("Dist", (), {"mean": out})()
+            return type("Out", (), {"latent_dist": dist})()
+
+    enc.vae = _DummyVAE()
+    enc._vae_encoder_eager = _working_eager
+    enc._vae_encoder_compiled = _failing_compiled
+
+    rgb = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    items = enc.encode_batch(
+        rgb_batch_u8=rgb,
+        prompts=["", ""],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(items) == 2
+    assert compiled_calls == 1
+    assert eager_calls == 1
+    assert enc.vae_compiled is False
+    assert enc._vae_encoder_compiled is None
+    assert enc.vae.encoder is _working_eager
+
+    # Verify CUDA OOM still propagates to encode_batch split instead of disabling compile silently
+    oom_calls = 0
+
+    def _oom_compiled(x: torch.Tensor) -> torch.Tensor:
+        nonlocal oom_calls
+        oom_calls += 1
+        raise RuntimeError("CUDA out of memory")
+
+    enc._vae_encoder_compiled = _oom_compiled
+    enc.vae_compiled = True
+    items_oom = enc.encode_batch(
+        rgb_batch_u8=rgb,
+        prompts=["", ""],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(items_oom) == 2
+    assert oom_calls == 1
+    assert eager_calls == 3  # Split 2 -> 1 + 1 ran eager
+
+    # Verify clone_tokenizer serializes concurrent AutoTokenizer.from_pretrained calls
+    in_call = 0
+    max_concurrent = 0
+    check_lock = threading.Lock()
+
+    class _FakeTok:
+        padding_side = "left"
+        pad_token = None
+        eos_token = "<eos>"
+
+    def _fake_from_pretrained(_path: str) -> _FakeTok:
+        nonlocal in_call, max_concurrent
+        with check_lock:
+            in_call += 1
+            max_concurrent = max(max_concurrent, in_call)
+        time.sleep(0.02)
+        with check_lock:
+            in_call -= 1
+        return _FakeTok()
+
+    import transformers
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", _fake_from_pretrained)
+    threads = [threading.Thread(target=enc.clone_tokenizer) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert max_concurrent == 1
+
+
+def test_resumable_http_urllib3_identity_and_parquet_iter_batches_retry(tmp_path: Path) -> None:
+    """Verify urllib3 retry + Accept-Encoding: identity and resilient Parquet batch streaming."""
+    # 1. ResumableHTTPStream: Accept-Encoding: identity & urllib3.exceptions.HTTPError recovery
+    payload = b"0123456789abcdef" * 2048  # 32 KB
+    seen_headers: list[dict[str, str]] = []
+
+    class _Urllib3FlakyResp:
+        def __init__(self, status: int, data: bytes, headers: dict[str, str], fail_at: int | None):
+            self.status_code = status
+            self._data = data
+            self.headers = headers
+            self._fail_at = fail_at
+
+        def iter_content(self, chunk_size: int = 16384):
+            sent = 0
+            while sent < len(self._data):
+                if self._fail_at is not None and sent >= self._fail_at:
+                    raise urllib3.exceptions.ReadTimeoutError(None, "http://example", "timed out")
+                end = min(sent + chunk_size, len(self._data))
+                if self._fail_at is not None:
+                    end = min(end, self._fail_at)
+                yield self._data[sent:end]
+                sent = end
+
+        def close(self) -> None:
+            return None
+
+    class _Urllib3Session:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def get(self, _url: str, headers: dict[str, str], **_kwargs: Any) -> _Urllib3FlakyResp:
+            seen_headers.append(dict(headers))
+            self.n += 1
+            if self.n == 1:
+                return _Urllib3FlakyResp(
+                    200, payload, {"Content-Length": str(len(payload))}, fail_at=16_384
+                )
+            start = int(headers["Range"][len("bytes=") : -1])
+            return _Urllib3FlakyResp(
+                206,
+                payload[start:],
+                {"Content-Range": f"bytes {start}-{len(payload) - 1}/{len(payload)}"},
+                fail_at=None,
+            )
+
+    sleeps: list[float] = []
+    with ResumableHTTPStream(
+        "https://example.invalid/file.tar",
+        chunk_size=16_384,
+        max_retries=3,
+        backoff_base=0.01,
+        session=_Urllib3Session(),  # type: ignore[arg-type]
+        sleep_fn=sleeps.append,
+    ) as stream:
+        got = stream.read()
+    assert got == payload
+    assert seen_headers[0]["Accept-Encoding"] == "identity"
+    assert sleeps == [0.01]
+
+    # 2. stream_hf_parquet_image_source: iter_batches + transient retry resume + corrupt isolation
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.http_stream.max_retries = 2
+    cfg.http_stream.backoff_base_sec = 0.01
+    cfg.filters.min_file_bytes = 100
+
+    png_bytes_list: list[bytes] = []
+    for i in range(5):
+        arr = np.full((512, 512, 3), (i * 40 + 10) % 255, dtype=np.uint8)
+        b = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(b, format="PNG")
+        png_bytes_list.append(b.getvalue())
+
+    good_tbl = pa.table(
+        {
+            "id": [f"id_{i}" for i in range(5)],
+            "image": png_bytes_list,
+            "prompt": [f"caption {i}" for i in range(5)],
+        }
+    )
+    good_buf = io.BytesIO()
+    pq.write_table(good_tbl, good_buf, row_group_size=2)
+    good_parquet_bytes = good_buf.getvalue()
+
+    class _MidStreamFailFile(io.BytesIO):
+        """Fail with a transient transport error on the second row-group read."""
+
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self._rg_reads = 0
+
+        def read(self, size: int | None = -1) -> bytes:
+            # Allow header/footer + first row-group, then trigger mid-shard transient error
+            if size is not None and size > 10_000:
+                self._rg_reads += 1
+                if self._rg_reads >= 2:
+                    raise requests.exceptions.ConnectionError("mid-shard transient reset")
+            return super().read(size)
+
+    open_counts: dict[str, int] = {}
+
+    class _FlakyParquetFS:
+        def open(self, path: str, _mode: str = "rb") -> io.BytesIO:
+            open_counts[path] = open_counts.get(path, 0) + 1
+            if path.endswith("bad.parquet"):
+                return io.BytesIO(b"corrupt_not_parquet")
+            if open_counts[path] == 1:
+                return _MidStreamFailFile(good_parquet_bytes)
+            return io.BytesIO(good_parquet_bytes)
+
+    finished_archives: list[tuple[str, str, str]] = []
+    pq_sleeps: list[float] = []
+    out_samples = list(
+        stream_hf_parquet_image_source(
+            repo_id="org/ds",
+            parquet_glob="*.parquet",
+            source_name="test_pq",
+            pool="base",
+            cfg=cfg,
+            min_short_side=512,
+            max_text_len_512=64,
+            max_text_len_1024=64,
+            on_archive_finished=lambda p, s, a: finished_archives.append((p, s, a)),
+            seed=1,
+            batch_size=2,
+            fs_override=_FlakyParquetFS(),
+            pq_files_override=["bad.parquet", "good.parquet"],
+            sleep_fn=pq_sleeps.append,
+        )
+    )
+    # No duplicates after mid-shard retry resume; corrupt archive skipped cleanly
+    assert [s.orig_id for s in out_samples] == [f"id_{i}" for i in range(5)]
+    assert open_counts["datasets/org/ds/good.parquet"] == 2
+    assert finished_archives == [("base", "test_pq", "good.parquet")]
+    assert pq_sleeps == [0.01]
+
+
+def test_prefetch_producer_closes_stream_and_stops_blocked_interleaver() -> None:
+    """Verify stop_and_join wakes blocked interleave_weighted_sources and leaves no threads."""
+    closed_sources: set[str] = set()
+    blocker = threading.Event()
+
+    def _blocked_infinite_gen(name: str):
+        try:
+            blocker.wait(timeout=5.0)
+            i = 0
+            while True:
+                yield RawStreamSample(
+                    sample_uid=f"base:{name}:{i}",
+                    orig_id=str(i),
+                    source=name,
+                    pool="base",
+                    raw_bytes=b"",
+                    width=512,
+                    height=512,
+                    rating="general",
+                    year=2026,
+                    quality_tag="",
+                    original_caption="",
+                    formatted_caption_512="",
+                )
+                i += 1
+        finally:
+            closed_sources.add(name)
+
+    class _EmptyStateDB:
+        def is_sample_complete(self, _uid: str, require_1024: bool = False) -> bool:
+            return False
+
+    pool_stop = threading.Event()
+    outer_stop = threading.Event()
+    base_threads = {
+        t.name
+        for t in threading.enumerate()
+        if t.name.startswith(("src-prefetch-", "http-pil-prefetch-"))
+    }
+    stream = interleave_weighted_sources(
+        {"s1": _blocked_infinite_gen("s1"), "s2": _blocked_infinite_gen("s2")},
+        {"s1": 0.5, "s2": 0.5},
+        seed=42,
+        prefetch_per_source=4,
+        stop_event=pool_stop,
+    )
+    producer = _PrefetchProducer(
+        stream=stream,
+        state_db=_EmptyStateDB(),  # type: ignore[arg-type]
+        resolutions=[512],
+        require_1024=False,
+        max_l512=64,
+        max_l1024=64,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=outer_stop,
+        queue_size=4,
+        pool_name="blocked",
+        decode_workers=2,
+        stream_stop_event=pool_stop,
+    )
+    time.sleep(0.1)
+    # Stop producer BEFORE unblocking sources so stop_event must wake the blocked interleaver
+    t0 = time.monotonic()
+    unblock_timer = threading.Timer(0.15, blocker.set)
+    unblock_timer.start()
+    try:
+        producer.stop_and_join(timeout=3.0)
+    finally:
+        unblock_timer.cancel()
+        blocker.set()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert outer_stop.is_set() is False
+    assert closed_sources == {"s1", "s2"}
+    alive = {
+        t.name
+        for t in threading.enumerate()
+        if t.name.startswith(("src-prefetch-", "http-pil-prefetch-"))
+    }
+    assert alive == base_threads

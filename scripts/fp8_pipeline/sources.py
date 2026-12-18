@@ -372,7 +372,10 @@ def _filter_danbooru_table_vectorized(
                 return table.slice(0, 0)
             id_i64 = pc.cast(id_col, pa.int64())
             non_neg = pc.fill_null(pc.greater_equal(id_i64, 0), False)
-            bucket_arr = pc.remainder(pc.fill_null(id_i64, 0), 1000)
+            id_filled = pc.fill_null(id_i64, 0)
+            # Compute `id % 1000` using divide/multiply/subtract for older PyArrow compatibility
+            # (Colab versions lack `pc.remainder` / `pc.modulo`).
+            bucket_arr = pc.subtract(id_filled, pc.multiply(pc.divide(id_filled, 1000), 1000))
             bucket_ok = pc.is_in(bucket_arr, value_set=pa.array(norm_buckets, type=pa.int64()))
             mask = _and_mask(mask, pc.and_(non_neg, pc.fill_null(bucket_ok, False)))
 

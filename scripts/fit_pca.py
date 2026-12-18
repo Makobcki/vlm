@@ -94,8 +94,14 @@ def fit_and_save_dino_pca(
     if synthetic:
         stream = generate_synthetic_stream("base", count=target_images, resolution=512, seed=seed)
     else:
+        max_booru_candidates = max(50_000, int(target_images * 1.5))
         iters, weights = build_pool_stream_iterators(
-            pool="base", cfg=cfg, state_db=None, tokenizer=None, seed=seed
+            pool="base",
+            cfg=cfg,
+            state_db=None,
+            tokenizer=None,
+            seed=seed,
+            max_booru_candidates=max_booru_candidates,
         )
         stream = interleave_weighted_sources(iters, weights, seed=seed)
 

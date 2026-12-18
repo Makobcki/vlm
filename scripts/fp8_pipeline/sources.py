@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import requests
 from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, hf_hub_url
@@ -32,6 +34,26 @@ from .text_format import format_booru_prompt, format_vlm_caption, make_token_cou
 logger = logging.getLogger(__name__)
 
 _IMAGE_EXTS = (".webp", ".jpg", ".jpeg", ".png", ".bmp")
+_BOORU_ALLOWED_EXTS = tuple(ext.lstrip(".") for ext in _IMAGE_EXTS)
+_VALID_BOORU_RATINGS = ("g", "s", "q", "e", "general", "sensitive", "questionable", "explicit")
+_DANBOORU_WANTED_COLS = (
+    "id",
+    "created_at",
+    "score",
+    "fav_count",
+    "rating",
+    "image_width",
+    "image_height",
+    "file_size",
+    "file_ext",
+    "is_deleted",
+    "is_banned",
+    "tag_string_general",
+    "tag_string_character",
+    "tag_string_copyright",
+    "tag_string_artist",
+    "tag_string_meta",
+)
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
@@ -293,12 +315,196 @@ def _split_tag_field(val: Any) -> list[str]:
     return [t.strip() for t in str(val).split() if t.strip()]
 
 
+def _and_mask(current: pa.Array | None, cond: pa.Array) -> pa.Array:
+    """Combine boolean Arrow filter masks safely."""
+    return cond if current is None else pc.and_(current, cond)
+
+
+def _filter_danbooru_table_vectorized(
+    table: pa.Table,
+    *,
+    min_short_side: int | None = None,
+    min_file_bytes: int | None = None,
+    max_aspect_ratio: float | None = None,
+    min_score: int | None = None,
+) -> pa.Table:
+    """Filter a Danbooru row-group Table vectorized in PyArrow before Python conversion.
+
+    Preserves ALL booru ratings (g, s, q, e) — zero censorship policy.
+    """
+    if table.num_rows == 0:
+        return table
+
+    col_names = set(table.column_names)
+    mask: pa.Array | None = None
+
+    if "id" in col_names:
+        mask = _and_mask(mask, pc.is_valid(table.column("id")))
+
+    for flag_col in ("is_deleted", "is_banned"):
+        if flag_col in col_names:
+            flags = pc.fill_null(pc.cast(table.column(flag_col), pa.bool_()), False)
+            mask = _and_mask(mask, pc.invert(flags))
+
+    if "file_ext" in col_names:
+        ext_lower = pc.utf8_ltrim(
+            pc.utf8_lower(pc.cast(table.column("file_ext"), pa.string())),
+            characters=".",
+        )
+        ext_ok = pc.is_in(ext_lower, value_set=pa.array(_BOORU_ALLOWED_EXTS, type=pa.string()))
+        mask = _and_mask(mask, pc.fill_null(ext_ok, False))
+
+    if "rating" in col_names:
+        rating_lower = pc.fill_null(
+            pc.utf8_lower(pc.cast(table.column("rating"), pa.string())),
+            "g",
+        )
+        rating_ok = pc.is_in(
+            rating_lower,
+            value_set=pa.array(_VALID_BOORU_RATINGS, type=pa.string()),
+        )
+        mask = _and_mask(mask, pc.fill_null(rating_ok, False))
+
+    if "image_width" in col_names and "image_height" in col_names:
+        w = pc.fill_null(pc.cast(table.column("image_width"), pa.int64()), 0)
+        h = pc.fill_null(pc.cast(table.column("image_height"), pa.int64()), 0)
+        geo_ok = pc.and_(pc.greater(w, 0), pc.greater(h, 0))
+        if min_short_side is not None and min_short_side > 0:
+            geo_ok = pc.and_(
+                geo_ok,
+                pc.and_(
+                    pc.greater_equal(w, int(min_short_side)),
+                    pc.greater_equal(h, int(min_short_side)),
+                ),
+            )
+        if max_aspect_ratio is not None and max_aspect_ratio > 0:
+            wf = pc.cast(w, pa.float64())
+            hf = pc.cast(h, pa.float64())
+            ar = float(max_aspect_ratio)
+            ar_ok = pc.and_(
+                pc.less_equal(wf, pc.multiply(hf, ar)),
+                pc.less_equal(hf, pc.multiply(wf, ar)),
+            )
+            geo_ok = pc.and_(geo_ok, ar_ok)
+        mask = _and_mask(mask, pc.fill_null(geo_ok, False))
+
+    if "file_size" in col_names and min_file_bytes is not None and min_file_bytes > 0:
+        fs = pc.fill_null(pc.cast(table.column("file_size"), pa.int64()), 0)
+        mask = _and_mask(mask, pc.greater_equal(fs, int(min_file_bytes)))
+
+    if "score" in col_names and min_score is not None:
+        sc = pc.fill_null(pc.cast(table.column("score"), pa.int64()), 0)
+        mask = _and_mask(mask, pc.greater_equal(sc, int(min_score)))
+
+    if mask is None:
+        return table
+    return table.filter(mask)
+
+
+def build_danbooru_index_parquet(
+    parquet_path: Path,
+    index_output_path: Path,
+    *,
+    min_short_side: int | None = None,
+    min_file_bytes: int | None = None,
+    max_aspect_ratio: float | None = None,
+    min_score: int | None = None,
+    max_candidates: int | None = None,
+) -> Path:
+    """Stream `posts-snapshot.parquet` row-group by row-group and save a lightweight index.
+
+    Applies vectorized `pyarrow.compute` filtering on each row-group before writing directly
+    via `ParquetWriter`, keeping peak RAM bounded to a single row-group.
+    """
+    pf = pq.ParquetFile(parquet_path)
+    col_names = set(pf.schema_arrow.names)
+    present = [c for c in _DANBOORU_WANTED_COLS if c in col_names]
+
+    index_output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = index_output_path.with_suffix(".parquet.tmp")
+    tmp_path.unlink(missing_ok=True)
+
+    writer: pq.ParquetWriter | None = None
+    total_rows_read = 0
+    written_rows = 0
+    num_rgs = pf.metadata.num_row_groups
+    schema_out: pa.Schema | None = None
+
+    try:
+        for rg_idx in range(num_rgs):
+            table = pf.read_row_group(rg_idx, columns=present)
+            total_rows_read += table.num_rows
+            if schema_out is None:
+                schema_out = table.schema
+
+            filtered = _filter_danbooru_table_vectorized(
+                table,
+                min_short_side=min_short_side,
+                min_file_bytes=min_file_bytes,
+                max_aspect_ratio=max_aspect_ratio,
+                min_score=min_score,
+            )
+            del table
+
+            if max_candidates is not None and written_rows + filtered.num_rows > max_candidates:
+                filtered = filtered.slice(0, max(0, max_candidates - written_rows))
+
+            if filtered.num_rows > 0:
+                if writer is None:
+                    writer = pq.ParquetWriter(tmp_path, filtered.schema, compression="zstd")
+                writer.write_table(filtered)
+                written_rows += filtered.num_rows
+
+            del filtered
+            if max_candidates is not None and written_rows >= max_candidates:
+                logger.info(
+                    "Reached max_candidates=%d after row-group %d/%d (scanned %d rows); "
+                    "stopping early.",
+                    max_candidates,
+                    rg_idx + 1,
+                    num_rgs,
+                    total_rows_read,
+                )
+                break
+
+        if writer is None:
+            empty_schema = schema_out or pa.schema(
+                [pf.schema_arrow.field(c) for c in present]
+            )
+            empty_tbl = empty_schema.empty_table()
+            writer = pq.ParquetWriter(tmp_path, empty_schema, compression="zstd")
+            writer.write_table(empty_tbl)
+    finally:
+        if writer is not None:
+            writer.close()
+
+    tmp_path.replace(index_output_path)
+    logger.info(
+        "Saved Danbooru filtered index to %s (%d kept / %d scanned rows, %d row-groups).",
+        index_output_path,
+        written_rows,
+        total_rows_read,
+        num_rgs,
+    )
+    return index_output_path
+
+
 def load_booru_parquet_records(
     parquet_path: Path,
     source_name: str,
     max_rows: int | None = None,
+    *,
+    min_short_side: int | None = None,
+    min_file_bytes: int | None = None,
+    max_aspect_ratio: float | None = None,
+    min_score: int | None = None,
+    index_output_path: Path | None = None,
 ) -> list[BooruRecord]:
-    """Parse Danbooru2026 (`posts-snapshot.parquet`) or Yandere2026 (`metadata.parquet`)."""
+    """Parse Danbooru2026 (`posts-snapshot.parquet`) or Yandere2026 (`metadata.parquet`).
+
+    For Danbooru, reads strictly row-group by row-group and applies vectorized `pyarrow.compute`
+    filtering BEFORE converting surviving rows into `BooruRecord` Python objects.
+    """
     pf = pq.ParquetFile(parquet_path)
     col_names = set(pf.schema_arrow.names)
     is_yandere = "extra" in col_names and "image_id" in col_names
@@ -338,32 +544,63 @@ def load_booru_parquet_records(
                 )
                 if max_rows is not None and len(records) >= max_rows:
                     return records
-    else:
-        wanted = [
-            "id",
-            "created_at",
-            "score",
-            "fav_count",
-            "rating",
-            "image_width",
-            "image_height",
-            "file_size",
-            "is_deleted",
-            "is_banned",
-            "tag_string_general",
-            "tag_string_character",
-            "tag_string_copyright",
-            "tag_string_artist",
-            "tag_string_meta",
-        ]
-        present = [c for c in wanted if c in col_names]
-        for batch in pf.iter_batches(batch_size=8192, columns=present):
-            cols = {c: batch.column(c).to_pylist() for c in present}
-            n = batch.num_rows
+        return records
+
+    present = [c for c in _DANBOORU_WANTED_COLS if c in col_names]
+    writer: pq.ParquetWriter | None = None
+    tmp_index_path: Path | None = None
+    if index_output_path is not None:
+        index_output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_index_path = index_output_path.with_suffix(".parquet.tmp")
+        tmp_index_path.unlink(missing_ok=True)
+
+    schema_out: pa.Schema | None = None
+    try:
+        for rg_idx in range(pf.metadata.num_row_groups):
+            table = pf.read_row_group(rg_idx, columns=present)
+            if schema_out is None:
+                schema_out = table.schema
+
+            filtered = _filter_danbooru_table_vectorized(
+                table,
+                min_short_side=min_short_side,
+                min_file_bytes=min_file_bytes,
+                max_aspect_ratio=max_aspect_ratio,
+                min_score=min_score,
+            )
+            del table
+
+            if max_rows is not None and len(records) + filtered.num_rows > max_rows:
+                filtered = filtered.slice(0, max(0, max_rows - len(records)))
+
+            if filtered.num_rows == 0:
+                continue
+
+            if tmp_index_path is not None:
+                if writer is None:
+                    writer = pq.ParquetWriter(tmp_index_path, filtered.schema, compression="zstd")
+                writer.write_table(filtered)
+
+            cols = {c: filtered.column(c).to_pylist() for c in present}
+            n = filtered.num_rows
+            del filtered
+
+            ids = cols["id"]
+            ratings = cols.get("rating")
+            created = cols.get("created_at")
+            scores = cols.get("score")
+            favs = cols.get("fav_count")
+            widths = cols.get("image_width")
+            heights = cols.get("image_height")
+            sizes = cols.get("file_size")
+            t_gen = cols.get("tag_string_general")
+            t_char = cols.get("tag_string_character")
+            t_copy = cols.get("tag_string_copyright")
+            t_art = cols.get("tag_string_artist")
+            t_meta = cols.get("tag_string_meta")
+
             for i in range(n):
-                if cols.get("is_deleted", [False] * n)[i] or cols.get("is_banned", [False] * n)[i]:
-                    continue
-                pid = cols["id"][i]
+                pid = ids[i]
                 if pid is None:
                     continue
                 records.append(
@@ -371,27 +608,37 @@ def load_booru_parquet_records(
                         post_id=int(pid),
                         source=source_name,
                         rating=normalize_booru_rating(
-                            cols.get("rating", ["g"] * n)[i], source=source_name
+                            ratings[i] if ratings is not None else "g",
+                            source=source_name,
                         ),
-                        year=_extract_year(cols.get("created_at", [None] * n)[i]),
-                        score=int(cols.get("score", [0] * n)[i] or 0),
-                        fav_count=int(cols.get("fav_count", [0] * n)[i] or 0),
-                        width=int(cols.get("image_width", [0] * n)[i] or 0),
-                        height=int(cols.get("image_height", [0] * n)[i] or 0),
-                        file_size=int(cols.get("file_size", [0] * n)[i] or 0),
-                        tags_general=_split_tag_field(cols.get("tag_string_general", [""] * n)[i]),
-                        tags_character=_split_tag_field(
-                            cols.get("tag_string_character", [""] * n)[i]
-                        ),
-                        tags_copyright=_split_tag_field(
-                            cols.get("tag_string_copyright", [""] * n)[i]
-                        ),
-                        tags_artist=_split_tag_field(cols.get("tag_string_artist", [""] * n)[i]),
-                        tags_meta=_split_tag_field(cols.get("tag_string_meta", [""] * n)[i]),
+                        year=_extract_year(created[i] if created is not None else None),
+                        score=int((scores[i] if scores is not None else 0) or 0),
+                        fav_count=int((favs[i] if favs is not None else 0) or 0),
+                        width=int((widths[i] if widths is not None else 0) or 0),
+                        height=int((heights[i] if heights is not None else 0) or 0),
+                        file_size=int((sizes[i] if sizes is not None else 0) or 0),
+                        tags_general=_split_tag_field(t_gen[i] if t_gen is not None else ""),
+                        tags_character=_split_tag_field(t_char[i] if t_char is not None else ""),
+                        tags_copyright=_split_tag_field(t_copy[i] if t_copy is not None else ""),
+                        tags_artist=_split_tag_field(t_art[i] if t_art is not None else ""),
+                        tags_meta=_split_tag_field(t_meta[i] if t_meta is not None else ""),
                     )
                 )
-                if max_rows is not None and len(records) >= max_rows:
-                    return records
+
+            if max_rows is not None and len(records) >= max_rows:
+                break
+
+        if tmp_index_path is not None and writer is None:
+            empty_schema = schema_out or pa.schema([pf.schema_arrow.field(c) for c in present])
+            writer = pq.ParquetWriter(tmp_index_path, empty_schema, compression="zstd")
+            writer.write_table(empty_schema.empty_table())
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if tmp_index_path is not None and index_output_path is not None:
+        tmp_index_path.replace(index_output_path)
+
     return records
 
 
@@ -412,24 +659,84 @@ def stream_booru_tar_source(
     on_archive_finished: Callable[[str, str, str], None] | None = None,
     tokenizer: Any | None = None,
     seed: int = 42,
+    max_candidates: int | None = None,
 ) -> Iterator[RawStreamSample]:
     """Filter cached Parquet metadata, then zero-disk HTTP-stream `.tar` buckets (`mode='r|'`).
+
+    For Danbooru snapshots, builds and reuses a lightweight filtered Parquet index under
+    `cfg.env.state_dir / f"danbooru_index_{pool}.parquet"`. When `max_candidates` is set
+    (e.g. `fit_pca.py`), stops reading row-groups early and caches under a `_cap<N>` suffix
+    so the full pool index is never overwritten with a truncated sample.
 
     Skips archives already marked complete in `state.db`, skips unselected post IDs without
     decoding PIL, and notifies `on_archive_finished(pool, source_name, tar_rel)` when each
     archive finishes cleanly.
     """
-    # Small metadata index stays in HF native cache (allowed by zero-disk spec)
-    meta_local = Path(
-        hf_hub_download(
-            repo_id=repo_id,
-            filename=metadata_file,
-            repo_type="dataset",
-            token=cfg.env.hf_token,
+    is_danbooru = "danbooru" in source_name.lower() or "posts-snapshot" in metadata_file.lower()
+    if is_danbooru:
+        full_index_path = cfg.env.state_dir / f"danbooru_index_{pool}.parquet"
+        capped_index_path = (
+            cfg.env.state_dir / f"danbooru_index_{pool}_cap{max_candidates}.parquet"
+            if max_candidates is not None
+            else full_index_path
         )
-    )
-    logger.info("Filtering %s metadata from %s...", source_name, meta_local)
-    all_records = load_booru_parquet_records(meta_local, source_name=source_name)
+        if full_index_path.is_file() and full_index_path.stat().st_size > 0:
+            index_to_load = full_index_path
+            logger.info("Reusing cached %s full index %s", source_name, index_to_load)
+        elif (
+            max_candidates is not None
+            and capped_index_path.is_file()
+            and capped_index_path.stat().st_size > 0
+        ):
+            index_to_load = capped_index_path
+            logger.info("Reusing cached %s capped index %s", source_name, index_to_load)
+        else:
+            # Small metadata index stays in HF native cache (allowed by zero-disk spec)
+            meta_local = Path(
+                hf_hub_download(
+                    repo_id=repo_id,
+                    filename=metadata_file,
+                    repo_type="dataset",
+                    token=cfg.env.hf_token,
+                )
+            )
+            logger.info(
+                "Building lightweight %s index from %s (max_candidates=%s)...",
+                source_name,
+                meta_local,
+                max_candidates,
+            )
+            index_to_load = build_danbooru_index_parquet(
+                parquet_path=meta_local,
+                index_output_path=capped_index_path,
+                min_short_side=min_short_side,
+                min_file_bytes=cfg.filters.min_file_bytes,
+                max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                max_candidates=max_candidates,
+            )
+        all_records = load_booru_parquet_records(
+            index_to_load,
+            source_name=source_name,
+            max_rows=max_candidates,
+            min_short_side=min_short_side,
+            min_file_bytes=cfg.filters.min_file_bytes,
+            max_aspect_ratio=cfg.filters.max_aspect_ratio,
+        )
+    else:
+        # Small metadata index stays in HF native cache (allowed by zero-disk spec)
+        meta_local = Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=metadata_file,
+                repo_type="dataset",
+                token=cfg.env.hf_token,
+            )
+        )
+        logger.info("Filtering %s metadata from %s...", source_name, meta_local)
+        all_records = load_booru_parquet_records(
+            meta_local, source_name=source_name, max_rows=max_candidates
+        )
+
     selected, stats = filter_booru_records(
         records=all_records,
         filter_cfg=cfg.filters,
@@ -439,6 +746,7 @@ def stream_booru_tar_source(
         target_count=target_count,
         seed=seed,
     )
+    del all_records
     logger.info("Filtered %s metadata stats: %s", source_name, stats)
 
     by_bucket: dict[int, dict[int, BooruRecord]] = defaultdict(dict)
@@ -847,6 +1155,7 @@ def build_pool_stream_iterators(
     on_archive_finished: Callable[[str, str, str], None] | None = None,
     tokenizer: Any | None = None,
     seed: int = 42,
+    max_booru_candidates: int | None = None,
 ) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
@@ -879,6 +1188,7 @@ def build_pool_stream_iterators(
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed,
+                max_candidates=max_booru_candidates,
             )
         if "anime_vlm" in weights:
             sub_iters = [
@@ -967,6 +1277,7 @@ def build_pool_stream_iterators(
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 100,
+                max_candidates=max_booru_candidates,
             )
         if "yandere2026" in weights:
             yc = srcs["yandere2026"]
@@ -987,6 +1298,7 @@ def build_pool_stream_iterators(
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 101,
+                max_candidates=max_booru_candidates,
             )
         if "curated_danbooru_2026" in weights:
             cc = srcs["curated_danbooru_2026"]

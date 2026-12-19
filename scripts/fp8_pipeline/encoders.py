@@ -16,7 +16,11 @@ import torch
 import torch.nn.functional as F
 
 from .config import PipelineConfig
-from .fp8 import FP8TensorPayload, quantize_fp8_e4m3fn
+from .fp8 import (
+    FP8TensorPayload,
+    quantize_fp8_e4m3fn_batch,
+    quantize_fp8_e4m3fn_masked_batch,
+)
 from .models import ModelsManifest
 from .pca import FrozenDinoPCA
 
@@ -224,6 +228,10 @@ class UnifiedFP8Encoder:
         self.vae_channels_last = bool(cfg.runtime.vae_channels_last and self.device == "cuda")
         self.vae_compiled = False
         self.dino_compiled = False
+        self.qwen_compiled = False
+        self._pinned_rgb_buf: torch.Tensor | None = None
+        self._effective_bs_512 = max(1, int(cfg.runtime.batch_size_512))
+        self._effective_bs_1024 = max(1, int(cfg.runtime.batch_size_1024))
         self._timing_batches_logged = 0
         self.last_batch_timing_ms: dict[str, Any] | None = None
 
@@ -339,18 +347,34 @@ class UnifiedFP8Encoder:
             gc.collect()
         self.lm = lm.to(self.device)
         self.text_quant_mode = _apply_weight_only_quant(self.lm, quant_mode, self.device)
+        self._lm_eager = self.lm
+        self._lm_compiled: Any | None = None
+        if cfg.runtime.compile_qwen and self.device == "cuda":
+            try:
+                torch._dynamo.config.cache_size_limit = max(
+                    32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+                )
+                self._lm_compiled = torch.compile(
+                    self._lm_eager,
+                    mode="default",
+                    dynamic=False,
+                )
+                self.qwen_compiled = True
+            except Exception as exc:
+                logger.warning("torch.compile(lm) failed (%s); using eager mode.", exc)
 
         if self.device == "cuda":
             torch.cuda.empty_cache()
         loaded_gb = self.peak_vram_gb()
         logger.info(
             "UnifiedFP8Encoder ready on %s (vae_channels_last=%s, vae_compiled=%s, "
-            "dino_compiled=%s, cudnn_benchmark=%s, Qwen quant=%s, save_dino_1024=%s, "
-            "resident/peak VRAM=%.2f GB, limit=%.2f GB)",
+            "dino_compiled=%s, qwen_compiled=%s, cudnn_benchmark=%s, Qwen quant=%s, "
+            "save_dino_1024=%s, resident/peak VRAM=%.2f GB, limit=%.2f GB)",
             self.device,
             self.vae_channels_last,
             self.vae_compiled,
             self.dino_compiled,
+            self.qwen_compiled,
             bool(cfg.runtime.cudnn_benchmark and self.device == "cuda"),
             self.text_quant_mode,
             self.save_dino_1024,
@@ -379,6 +403,12 @@ class UnifiedFP8Encoder:
             return 0.0
         return float(torch.cuda.max_memory_allocated() / (1024**3))
 
+    def effective_batch_size(self, resolution_tier: int) -> int:
+        """Return active compiled micro-batch size for a resolution tier after any OOM backoff."""
+        if resolution_tier >= 1024:
+            return int(getattr(self, "_effective_bs_1024", self.cfg.runtime.batch_size_1024))
+        return int(getattr(self, "_effective_bs_512", self.cfg.runtime.batch_size_512))
+
     def close(self) -> float:
         """Release all three encoders from GPU cleanly."""
         for attr in (
@@ -389,7 +419,10 @@ class UnifiedFP8Encoder:
             "_dino_fn_eager",
             "_dino_fn_compiled",
             "lm",
+            "_lm_eager",
+            "_lm_compiled",
             "tokenizer",
+            "_pinned_rgb_buf",
             "_bn_mean",
             "_bn_std",
             "_pca_mean_bf16",
@@ -421,34 +454,45 @@ class UnifiedFP8Encoder:
         n_patches = h16 * w16
 
         logged_cnt = int(getattr(self, "_timing_batches_logged", 0))
+        batch_counter = int(getattr(self, "_batches_encoded", 0)) + 1
+        self._batches_encoded = batch_counter
         any_compiled = bool(
             getattr(self, "_vae_encoder_compiled", None) is not None
             or getattr(self, "_dino_fn_compiled", None) is not None
+            or getattr(self, "_lm_compiled", None) is not None
         )
         max_timing_logs = 2 if any_compiled else 1
-        do_timing = logged_cnt < max_timing_logs
+        do_timing = logged_cnt < max_timing_logs or (any_compiled and batch_counter == 10)
         cuda_sync = do_timing and self.device == "cuda" and torch.cuda.is_available()
         vae_ms = 0.0
         dino_ms = 0.0
         qwen_ms = 0.0
+        quant_ms = 0.0
         using_dino_compiled = False
+        using_qwen_compiled = False
 
         with torch.inference_mode():
-            # Upload uint8 RGB once and reuse for VAE + DINOv3
-            x_u8 = torch.from_numpy(np.ascontiguousarray(rgb_batch_u8)).to(
-                device=self.device, non_blocking=True
-            )
-            x_f32 = x_u8.permute(0, 3, 1, 2).contiguous().float()  # [B, 3, H, W] in [0, 255]
+            # Upload uint8 RGB once via reusable pinned staging buffer on CUDA (async DMA H2D)
+            # and keep NHWC channels_last layout without redundant NCHW .contiguous() copies.
+            rgb_contig = np.ascontiguousarray(rgb_batch_u8)
+            if self.device == "cuda":
+                need_bytes = int(rgb_contig.nbytes)
+                pinned = getattr(self, "_pinned_rgb_buf", None)
+                if pinned is None or int(pinned.numel()) < need_bytes:
+                    pinned = torch.empty(need_bytes, dtype=torch.uint8, pin_memory=True)
+                    self._pinned_rgb_buf = pinned
+                staged = pinned[:need_bytes].view(b, h, w, 3)
+                staged.copy_(torch.from_numpy(rgb_contig))
+                x_u8 = staged.to(device=self.device, non_blocking=True)
+            else:
+                x_u8 = torch.from_numpy(rgb_contig)
+            x_f32 = x_u8.permute(0, 3, 1, 2).float()  # [B, 3, H, W] channels_last view in [0, 255]
             del x_u8
 
             # 1) FLUX.2 VAE encoder + F.pixel_unshuffle(2) -> vae.bn -> F.pixel_shuffle(2)
             # Use compiled graph for full target micro-batches; eager for rare tail batches
             # so torch.compile never wastes time compiling 1-off tail batch sizes.
-            target_bs = (
-                self.cfg.runtime.batch_size_1024
-                if max(h, w) > 768
-                else self.cfg.runtime.batch_size_512
-            )
+            target_bs = self.effective_batch_size(1024 if max(h, w) > 768 else 512)
             using_compiled = self._vae_encoder_compiled is not None and b == target_bs
             if using_compiled:
                 self.vae.encoder = self._vae_encoder_compiled
@@ -461,7 +505,10 @@ class UnifiedFP8Encoder:
 
             x_vae = x_f32.mul(1.0 / 127.5).sub_(1.0).to(torch.bfloat16)
             if self.vae_channels_last:
-                x_vae = x_vae.to(memory_format=torch.channels_last)
+                if not x_vae.is_contiguous(memory_format=torch.channels_last):
+                    x_vae = x_vae.to(memory_format=torch.channels_last)
+            elif not x_vae.is_contiguous():
+                x_vae = x_vae.contiguous()
             try:
                 raw_lat = self.vae.encode(x_vae).latent_dist.mean
             except Exception as exc:
@@ -544,102 +591,158 @@ class UnifiedFP8Encoder:
 
             # 3) Qwen3.5-0.8B (padding_side="right", boolean mask extraction, no lm_head)
             non_empty_idxs = [i for i, p in enumerate(prompts) if p]
-            masked_texts: dict[int, torch.Tensor] = {}
+            hidden_qwen: torch.Tensor | None = None
+            attn_mask_gpu: torch.Tensor | None = None
+            attn_mask_cpu: np.ndarray | None = None
             t_qwen_0 = time.perf_counter() if do_timing else 0.0
             if non_empty_idxs:
                 sub_prompts = [prompts[i] for i in non_empty_idxs]
+                lm_compiled = getattr(self, "_lm_compiled", None)
+                lm_eager = getattr(self, "_lm_eager", None)
+                if lm_eager is None:
+                    lm_eager = self.lm
+                using_qwen_compiled = (
+                    lm_compiled is not None and b == target_bs and len(non_empty_idxs) == b
+                )
                 toks = self.tokenizer(
                     sub_prompts,
                     max_length=max_text_len,
-                    padding=True,
+                    padding="max_length" if using_qwen_compiled else True,
                     truncation=True,
                     add_special_tokens=True,
                     return_tensors="pt",
                 )
-                input_ids = toks["input_ids"].to(self.device)
-                attn_mask = toks["attention_mask"].to(self.device)
-                out = self.lm(
-                    input_ids=input_ids,
-                    attention_mask=attn_mask,
-                    output_hidden_states=True,
-                    use_cache=False,
-                )
-                hidden = out.hidden_states[self.hidden_idx]
-                extracted = extract_masked_hidden_states(hidden, attn_mask)
-                for idx_pos, orig_i in enumerate(non_empty_idxs):
-                    masked_texts[orig_i] = extracted[idx_pos]
-                del input_ids, attn_mask, out, hidden
+                attn_mask_cpu = toks["attention_mask"].numpy()
+                input_ids = toks["input_ids"].to(self.device, non_blocking=True)
+                attn_mask_gpu = toks["attention_mask"].to(self.device, non_blocking=True)
+                active_lm = lm_compiled if using_qwen_compiled else lm_eager
+                try:
+                    out = active_lm(
+                        input_ids=input_ids,
+                        attention_mask=attn_mask_gpu,
+                        output_hidden_states=True,
+                        use_cache=False,
+                    )
+                except Exception as exc:
+                    if not using_qwen_compiled or _is_cuda_oom(exc):
+                        raise
+                    logger.warning(
+                        "Compiled Qwen3.5 encoder failed at runtime (%s: %s); "
+                        "permanently falling back to eager mode.",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._lm_compiled = None
+                    self.qwen_compiled = False
+                    using_qwen_compiled = False
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    out = lm_eager(
+                        input_ids=input_ids,
+                        attention_mask=attn_mask_gpu,
+                        output_hidden_states=True,
+                        use_cache=False,
+                    )
+                hidden_qwen = out.hidden_states[self.hidden_idx]
+                del input_ids, out
 
             if do_timing:
                 if cuda_sync:
                     torch.cuda.synchronize()
                 qwen_ms = (time.perf_counter() - t_qwen_0) * 1000.0
-                total_ms = vae_ms + dino_ms + qwen_ms
+
+            # 4) Vectorized batched FP8 quantization (1 bulk D2H transfer per tensor type)
+            t_quant_0 = time.perf_counter() if do_timing else 0.0
+            lat_payloads = quantize_fp8_e4m3fn_batch(norm_lat)
+            dino_payloads: list[FP8TensorPayload] | None = (
+                quantize_fp8_e4m3fn_batch(dino_proj) if dino_proj is not None else None
+            )
+            txt_payload_by_idx: dict[int, tuple[FP8TensorPayload, int]] = {}
+            if hidden_qwen is not None and attn_mask_gpu is not None:
+                sub_payloads, sub_lens = quantize_fp8_e4m3fn_masked_batch(
+                    hidden_qwen,
+                    attn_mask_gpu,
+                    attention_mask_cpu=attn_mask_cpu,
+                )
+                for idx_pos, orig_i in enumerate(non_empty_idxs):
+                    txt_payload_by_idx[orig_i] = (sub_payloads[idx_pos], sub_lens[idx_pos])
+
+            dbg_lat_cpu = norm_lat.detach().float().cpu() if return_debug else None
+            dbg_dino_cpu = (
+                dino_proj.detach().float().cpu()
+                if (return_debug and dino_proj is not None)
+                else None
+            )
+            dbg_txt_by_idx: dict[int, torch.Tensor] = {}
+            if return_debug and hidden_qwen is not None and attn_mask_gpu is not None:
+                extracted_dbg = extract_masked_hidden_states(hidden_qwen, attn_mask_gpu)
+                for idx_pos, orig_i in enumerate(non_empty_idxs):
+                    dbg_txt_by_idx[orig_i] = extracted_dbg[idx_pos].detach().float().cpu()
+
+            del norm_lat, dino_proj, hidden_qwen, attn_mask_gpu
+
+            empty_txt_payload = FP8TensorPayload(
+                raw_bytes=b"", shape=(0, self.d_txt_expected), scale=1.0
+            )
+            empty_dbg_t = (
+                torch.zeros((0, self.d_txt_expected), dtype=torch.float32) if return_debug else None
+            )
+            items: list[EncodedBatchItem] = []
+            for i in range(b):
+                txt_entry = txt_payload_by_idx.get(i)
+                if txt_entry is not None:
+                    txt_fp8, l_real = txt_entry
+                    dbg_txt = dbg_txt_by_idx.get(i) if return_debug else None
+                else:
+                    txt_fp8 = empty_txt_payload
+                    l_real = 0
+                    dbg_txt = empty_dbg_t
+
+                items.append(
+                    EncodedBatchItem(
+                        latent=lat_payloads[i],
+                        dino_pca=dino_payloads[i] if dino_payloads is not None else None,
+                        text_emb=txt_fp8,
+                        caption_len=l_real,
+                        debug_latent_f32=dbg_lat_cpu[i] if dbg_lat_cpu is not None else None,
+                        debug_dino_f32=dbg_dino_cpu[i] if dbg_dino_cpu is not None else None,
+                        debug_text_f32=dbg_txt,
+                    )
+                )
+
+            if do_timing:
+                quant_ms = (time.perf_counter() - t_quant_0) * 1000.0
+                total_ms = vae_ms + dino_ms + qwen_ms + quant_ms
                 self._timing_batches_logged = logged_cnt + 1
                 self.last_batch_timing_ms = {
-                    "batch_num": self._timing_batches_logged,
+                    "batch_num": batch_counter,
                     "batch_size": b,
                     "height": h,
                     "width": w,
                     "vae_ms": vae_ms,
                     "dino_ms": dino_ms,
                     "qwen_ms": qwen_ms,
+                    "quant_ms": quant_ms,
                     "total_ms": total_ms,
                 }
                 logger.info(
-                    "Encoder startup batch #%d timing (bs=%d, %dx%d, vae_compiled=%s, "
-                    "dino_compiled=%s): vae_ms=%.1f dino_ms=%.1f qwen_ms=%.1f "
-                    "total_ms=%.1f (%.1f img/s)",
-                    self._timing_batches_logged,
+                    "Encoder batch #%d timing (bs=%d, %dx%d, vae_compiled=%s, "
+                    "dino_compiled=%s, qwen_compiled=%s): vae_ms=%.1f dino_ms=%.1f "
+                    "qwen_ms=%.1f quant_ms=%.1f total_ms=%.1f (%.1f img/s)",
+                    batch_counter,
                     b,
                     h,
                     w,
                     using_compiled,
                     using_dino_compiled,
+                    using_qwen_compiled,
                     vae_ms,
                     dino_ms,
                     qwen_ms,
+                    quant_ms,
                     total_ms,
                     b / max(1e-6, total_ms / 1000.0),
                 )
-
-            # Quantize outputs per sample to FP8
-            items: list[EncodedBatchItem] = []
-            for i in range(b):
-                lat_i = norm_lat[i]
-                lat_fp8 = quantize_fp8_e4m3fn(lat_i)
-
-                dino_fp8: FP8TensorPayload | None = None
-                dbg_dino: torch.Tensor | None = None
-                if dino_proj is not None:
-                    d_i = dino_proj[i]
-                    dino_fp8 = quantize_fp8_e4m3fn(d_i)
-                    if return_debug:
-                        dbg_dino = d_i.detach().float().cpu()
-
-                if i in masked_texts:
-                    t_i = masked_texts[i]
-                    l_real = int(t_i.shape[0])
-                    txt_fp8 = quantize_fp8_e4m3fn(t_i)
-                    dbg_txt = t_i.detach().float().cpu() if return_debug else None
-                else:
-                    empty_t = torch.zeros((0, self.d_txt_expected), dtype=torch.float32)
-                    l_real = 0
-                    txt_fp8 = quantize_fp8_e4m3fn(empty_t)
-                    dbg_txt = empty_t if return_debug else None
-
-                items.append(
-                    EncodedBatchItem(
-                        latent=lat_fp8,
-                        dino_pca=dino_fp8,
-                        text_emb=txt_fp8,
-                        caption_len=l_real,
-                        debug_latent_f32=lat_i.detach().float().cpu() if return_debug else None,
-                        debug_dino_f32=dbg_dino,
-                        debug_text_f32=dbg_txt,
-                    )
-                )
-            del norm_lat, dino_proj, masked_texts
 
         peak = self.peak_vram_gb()
         if peak > self.vram_ceiling_gb:
@@ -680,7 +783,7 @@ class UnifiedFP8Encoder:
         except Exception as exc:
             if not _is_cuda_oom(exc) or b <= 1:
                 raise
-            # Step down to largest power-of-2 < b (e.g. 24->16+8, 8->4+4, 6->4+2, 4->2+2, 2->1+1)
+            # Step down to largest power-of-2 < b (e.g. 64->32+32, 24->16+8, 8->4+4, 2->1+1)
             mid = 1 << ((b - 1).bit_length() - 1)
             logger.warning(
                 "CUDA OOM at micro-batch=%d (%dx%d); splitting -> %d + %d",
@@ -690,6 +793,21 @@ class UnifiedFP8Encoder:
                 mid,
                 b - mid,
             )
+            # Sticky per-tier OOM backoff (>= 4) so torch.compile stays active at the stepped-down
+            # batch size instead of repeatedly OOMing and falling back to eager forever.
+            if mid >= 4:
+                tier_attr = "_effective_bs_1024" if resolution_tier >= 1024 else "_effective_bs_512"
+                cur_eff = getattr(self, tier_attr, None)
+                if cur_eff is not None and mid < int(cur_eff):
+                    setattr(self, tier_attr, mid)
+                    logger.warning(
+                        "Lowering sticky %dpx micro-batch size %d -> %d after CUDA OOM "
+                        "(compiled graphs will re-engage at bs=%d).",
+                        resolution_tier,
+                        int(cur_eff),
+                        mid,
+                        mid,
+                    )
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             left = self.encode_batch(

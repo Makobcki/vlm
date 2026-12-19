@@ -53,13 +53,18 @@ class _MicroBucketItem:
 
 @dataclass
 class ShardUploadJob:
-    """In-memory shard + partitioned metadata payload queued for background upload."""
+    """In-memory shard + partitioned metadata payload queued for background pack & upload."""
 
-    packed: PackedShardBuffer
-    metadata_part_name: str
-    metadata_parquet_bytes: bytes
+    packed: PackedShardBuffer | None = None
+    metadata_part_name: str = ""
+    metadata_parquet_bytes: bytes = b""
     completed_archives: list[tuple[str, str, str]] = field(default_factory=list)
     seq: int = -1
+    raw_samples: list[EncodedSample] | None = None
+    shard_name: str = ""
+    pool: str = ""
+    resolution_tier: int = 512
+    shuffle_seed: int = 42
 
 
 @dataclass
@@ -110,18 +115,24 @@ class _ShardAccumulator:
 
     def pop_packed(self, shuffle_seed: int) -> PackedShardBuffer:
         """Pack accumulated samples into `io.BytesIO`, advance shard index, and clear RAM list."""
-        shard_name = f"{self.pool}_{self.resolution_tier}px_{self.shard_idx:06d}.tar"
-        packed = pack_samples_to_bytesio(
-            samples=self.samples,
+        shard_name, samples, eff_seed = self.pop_raw_samples(shuffle_seed=shuffle_seed)
+        return pack_samples_to_bytesio(
+            samples=samples,
             shard_name=shard_name,
             pool=self.pool,
             resolution_tier=self.resolution_tier,
-            shuffle_seed=shuffle_seed + self.shard_idx * 17 + self.resolution_tier,
+            shuffle_seed=eff_seed,
         )
+
+    def pop_raw_samples(self, shuffle_seed: int) -> tuple[str, list[EncodedSample], int]:
+        """Detach accumulated samples in O(1) for asynchronous background packing."""
+        shard_name = f"{self.pool}_{self.resolution_tier}px_{self.shard_idx:06d}.tar"
+        eff_seed = shuffle_seed + self.shard_idx * 17 + self.resolution_tier
+        samples = self.samples
+        self.samples = []
         self.shard_idx += 1
-        self.samples.clear()
         self.est_bytes = 1024
-        return packed
+        return shard_name, samples, eff_seed
 
 
 class _PrefetchProducer:
@@ -150,10 +161,13 @@ class _PrefetchProducer:
         decode_workers: int = 2,
         tokenizer_factory: Callable[[], Any] | None = None,
         stream_stop_event: threading.Event | None = None,
+        max_aspect_ratio: float = 2.5,
     ) -> None:
         self._stream = stream
         self._state_db = state_db
         self._resolutions = list(resolutions)
+        self._min_short_side = max(self._resolutions) if self._resolutions else 0
+        self._max_aspect_ratio = float(max_aspect_ratio)
         self._require_1024 = require_1024
         self._max_l512 = max_l512
         self._max_l1024 = max_l1024
@@ -214,8 +228,39 @@ class _PrefetchProducer:
         )
         try:
             with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
-                opened.load()
-                img = ImageOps.exif_transpose(opened)
+                if getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1:
+                    return None
+                raw_w, raw_h = opened.size
+                if raw_w <= 0 or raw_h <= 0:
+                    return None
+                # Rotation-invariant early header filter avoids decoding pixels of rejected images.
+                if min(raw_w, raw_h) < self._min_short_side:
+                    return None
+                if max(raw_w / raw_h, raw_h / raw_w) > self._max_aspect_ratio:
+                    return None
+
+                assigned: dict[int, tuple[int, int]] | None = None
+                orig_w, orig_h = raw_w, raw_h
+                if opened.format == "JPEG":
+                    try:
+                        orientation = int(opened.getexif().get(274, 1))
+                    except Exception:
+                        orientation = 1
+                    if orientation == 1:
+                        pre_assigned: dict[int, tuple[int, int]] = {}
+                        for res in self._resolutions:
+                            b_hw = assign_bucket_no_upscale(raw_w, raw_h, base_res=res)
+                            if b_hw is None:
+                                return None
+                            pre_assigned[res] = b_hw
+                        assigned = pre_assigned
+                        max_bw = max(bw for _, bw in assigned.values())
+                        max_bh = max(bh for bh, _ in assigned.values())
+                        if raw_w >= max_bw * 2 and raw_h >= max_bh * 2:
+                            opened.draft("RGB", (max_bw, max_bh))
+
+                ImageOps.exif_transpose(opened, in_place=True)
+                img: Image.Image = opened
                 if img.mode == "P" and "transparency" in img.info:
                     img = img.convert("RGBA")
                 elif img.mode in ("LA", "PA"):
@@ -229,13 +274,19 @@ class _PrefetchProducer:
                 else:
                     rgb_im = img
 
-                w, h = rgb_im.size
-                assigned: dict[int, tuple[int, int]] = {}
-                for res in self._resolutions:
-                    b_hw = assign_bucket_no_upscale(w, h, base_res=res)
-                    if b_hw is None:
-                        return None
-                    assigned[res] = b_hw
+                if assigned is None:
+                    w, h = rgb_im.size
+                    orig_w, orig_h = w, h
+                    assigned = {}
+                    for res in self._resolutions:
+                        b_hw = assign_bucket_no_upscale(w, h, base_res=res)
+                        if b_hw is None:
+                            return None
+                        assigned[res] = b_hw
+
+                if sample.width <= 0 or sample.height <= 0:
+                    sample.width = orig_w
+                    sample.height = orig_h
 
                 cap_512 = sample.formatted_caption_512
                 cap_1024 = sample.formatted_caption_1024
@@ -519,6 +570,20 @@ class _AsyncUploadWorker:
             try:
                 if self._has_error():
                     continue
+                if job.packed is None:
+                    if not job.raw_samples:
+                        continue
+                    packed = pack_samples_to_bytesio(
+                        samples=job.raw_samples,
+                        shard_name=job.shard_name,
+                        pool=job.pool,
+                        resolution_tier=job.resolution_tier,
+                        shuffle_seed=job.shuffle_seed,
+                    )
+                    job.raw_samples = None
+                    job.packed = packed
+                    job.metadata_parquet_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
+
                 remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
                     shard_name=job.packed.shard_name,
                     resolution_tier=job.packed.resolution_tier,
@@ -617,8 +682,10 @@ class _AsyncUploadWorker:
             except BaseException as exc:
                 self._set_error(exc)
             finally:
-                # Immediately free BytesIO buffers
-                job.packed.tar_buffer.close()
+                # Immediately free BytesIO and raw sample buffers
+                job.raw_samples = None
+                if job.packed is not None:
+                    job.packed.tar_buffer.close()
                 self._queue.task_done()
 
     def join_and_close(self) -> None:
@@ -742,15 +809,21 @@ def run_streaming_pipeline(
                 nonlocal meta_part_idx
                 if not acc.samples:
                     return
-                packed = acc.pop_packed(shuffle_seed=cfg.runtime.shuffle_seed)
+                shard_name, raw_samples, eff_seed = acc.pop_raw_samples(
+                    shuffle_seed=cfg.runtime.shuffle_seed
+                )
                 part_name = f"part_{meta_part_idx:06d}.parquet"
                 meta_part_idx += 1
-                meta_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
                 job = ShardUploadJob(
-                    packed=packed,
+                    packed=None,
                     metadata_part_name=part_name,
-                    metadata_parquet_bytes=meta_bytes,
+                    metadata_parquet_bytes=b"",
                     completed_archives=_pop_completed_archives(),
+                    raw_samples=raw_samples,
+                    shard_name=shard_name,
+                    pool=acc.pool,
+                    resolution_tier=acc.resolution_tier,
+                    shuffle_seed=eff_seed,
                 )
                 worker.submit(job)
 
@@ -875,6 +948,8 @@ def run_streaming_pipeline(
                                 ),
                                 seed=cfg.runtime.shuffle_seed,
                                 defer_formatting=(tok_factory is not None),
+                                defer_decode=True,
+                                stop_event=pool_stop_event,
                             )
                             stream = interleave_weighted_sources(
                                 iters,
@@ -899,6 +974,7 @@ def run_streaming_pipeline(
                             decode_workers=cfg.runtime.decode_workers,
                             tokenizer_factory=tok_factory,
                             stream_stop_event=pool_stop_event,
+                            max_aspect_ratio=cfg.filters.max_aspect_ratio,
                         )
                         pool_had_error = False
                         last_prog_t = time.monotonic()
@@ -924,11 +1000,14 @@ def run_streaming_pipeline(
                                     micro_queues.setdefault(bkey, []).append(item)
                                     buffered_rgb_count += 1
 
-                                    target_bs = (
-                                        cfg.runtime.batch_size_1024
-                                        if res == 1024
-                                        else cfg.runtime.batch_size_512
-                                    )
+                                    if hasattr(encoder, "effective_batch_size"):
+                                        target_bs = int(encoder.effective_batch_size(res))
+                                    else:
+                                        target_bs = (
+                                            cfg.runtime.batch_size_1024
+                                            if res == 1024
+                                            else cfg.runtime.batch_size_512
+                                        )
                                     if len(micro_queues[bkey]) >= max(1, target_bs):
                                         _flush_micro_bucket(bkey)
 

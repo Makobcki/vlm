@@ -48,7 +48,12 @@ from fp8_pipeline.encoders import (  # noqa: E402
     flux2_bn_normalize,
 )
 from fp8_pipeline.filtering import BooruRecord, filter_booru_records  # noqa: E402
-from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn, quantize_fp8_e4m3fn  # noqa: E402
+from fp8_pipeline.fp8 import (  # noqa: E402
+    dequantize_fp8_e4m3fn,
+    quantize_fp8_e4m3fn,
+    quantize_fp8_e4m3fn_batch,
+    quantize_fp8_e4m3fn_masked_batch,
+)
 from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stats  # noqa: E402
 from fp8_pipeline.orchestrator import (  # noqa: E402
     ShardUploadJob,
@@ -744,13 +749,11 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert "drive.flush_and_unmount()" in sources[1]
     assert "test_rclone_live.py" in sources[2] and "setup_models.py" in sources[2]
     assert "rclone" not in sources[2].replace("test_rclone_live.py", "")
-    assert "fit_pca.py --config config_colab_l4.yaml" in sources[3]
-    assert (
-        "run_fp8_pipeline.py --config config_colab_l4.yaml --sync-state --pool base" in sources[4]
-    )
-    assert (
-        "run_fp8_pipeline.py --config config_colab_l4.yaml --sync-state --pool golden" in sources[5]
-    )
+    assert "PIPELINE_CONFIG" in sources[0] and "config_colab_a100.yaml" in sources[0]
+    assert "${PIPELINE_CONFIG" not in "".join(sources)
+    assert "fit_pca.py --config {CFG}" in sources[3]
+    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool base" in sources[4]
+    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool golden" in sources[5]
 
 
 def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> None:
@@ -2385,19 +2388,24 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
 
     cfg_a100 = load_config(ROOT / "config_colab_a100.yaml")
     assert cfg_a100.runtime.vram_ceiling_gb == 36.0
-    assert cfg_a100.runtime.batch_size_512 == 32
-    assert cfg_a100.runtime.batch_size_1024 == 8
-    assert cfg_a100.runtime.prefetch_queue_size == 256
-    assert cfg_a100.runtime.prefetch_per_source == 48
-    assert cfg_a100.runtime.decode_workers == 10
-    assert cfg_a100.runtime.max_buffered_rgb_items == 384
+    assert cfg_a100.runtime.batch_size_512 == 64
+    assert cfg_a100.runtime.batch_size_1024 == 16
+    assert cfg_a100.runtime.prefetch_queue_size == 512
+    assert cfg_a100.runtime.prefetch_per_source == 64
+    assert cfg_a100.runtime.decode_workers == 12
+    assert cfg_a100.runtime.danbooru_stream_workers == 4
+    assert cfg_a100.runtime.max_buffered_rgb_items == 768
+    assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480
     assert cfg_a100.runtime.shard_max_mb == 512
     assert cfg_a100.runtime.qwen_quantization == "none"
     assert cfg_a100.runtime.compile_vae is True
     assert cfg_a100.runtime.compile_dino is True
+    assert cfg_a100.runtime.compile_qwen is True
     assert cfg_a100.runtime.cudnn_benchmark is True
-    assert cfg_a100.runtime.upload_workers == 2
+    assert cfg_a100.runtime.upload_workers == 4
+    assert cfg_a100.http_stream.chunk_size_bytes == 1_048_576
+    assert cfg_a100.rclone.gdrive_chunk_mb == 64
     assert cfg_a100.state_sync.enabled is True
     assert cfg_a100.state_sync.push_every_n_shards == 15
     assert cfg_a100.state_sync.push_every_sec == 600.0
@@ -3155,3 +3163,522 @@ def test_danbooru_high_hit_rate_and_global_stats_no_skip_spam(
     committed_uids = {s.sample_uid for s in first_20}
     assert len(resumed) == 5
     assert all(s.sample_uid not in committed_uids for s in resumed)
+
+
+def test_vectorized_fp8_quantization_batch_and_masked_equivalence() -> None:
+    """Verify batched & masked FP8 quantization match per-sample quantize_fp8_e4m3fn bit-for-bit."""
+    torch.manual_seed(123)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        lat = torch.randn(4, 32, 8, 8, device=dev, dtype=torch.float32) * 3.5
+        lat[2].zero_()
+        batched = quantize_fp8_e4m3fn_batch(lat)
+        assert len(batched) == 4
+        for i in range(4):
+            ref = quantize_fp8_e4m3fn(lat[i])
+            assert batched[i].shape == ref.shape
+            assert batched[i].scale == pytest.approx(ref.scale, rel=1e-6, abs=1e-12)
+            assert batched[i].raw_bytes == ref.raw_bytes
+
+        # Masked sequences: right-padded, left-padded, full, and all-zero mask
+        hs = torch.randn(4, 12, 32, device=dev, dtype=torch.bfloat16) * 2.0
+        mask = torch.tensor(
+            [
+                [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0],  # right-padded (len 5)
+                [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],  # left-padded (len 9)
+                [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],  # full (len 12)
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # empty (len 0)
+            ],
+            device=dev,
+            dtype=torch.long,
+        )
+        payloads, lens = quantize_fp8_e4m3fn_masked_batch(
+            hs, mask, attention_mask_cpu=mask.cpu().numpy()
+        )
+        assert lens == [5, 9, 12, 0]
+        extracted = extract_masked_hidden_states(hs, mask)
+        for i in range(4):
+            ref = quantize_fp8_e4m3fn(extracted[i])
+            assert payloads[i].shape == ref.shape
+            assert payloads[i].scale == pytest.approx(ref.scale, rel=1e-6, abs=1e-12)
+            assert payloads[i].raw_bytes == ref.raw_bytes
+
+        # Zero-length sequence dim (L == 0) must not crash amax()
+        empty_seq = torch.empty((2, 0, 16), device=dev, dtype=torch.bfloat16)
+        empty_mask = torch.empty((2, 0), device=dev, dtype=torch.long)
+        ep, el = quantize_fp8_e4m3fn_masked_batch(empty_seq, empty_mask)
+        assert el == [0, 0]
+        assert all(p.raw_bytes == b"" and p.shape == (0, 16) for p in ep)
+
+
+def test_compiled_qwen_runtime_fallback_and_oom_split() -> None:
+    """Verify compile_qwen pads to max_length, falls back on runtime error, and splits on OOM."""
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.runtime.batch_size_512 = 2
+    enc = object.__new__(UnifiedFP8Encoder)
+    enc.cfg = cfg
+    enc.device = "cpu"
+    enc.vram_ceiling_gb = 36.0
+    enc.save_dino_1024 = False
+    enc.vae_channels_last = False
+    enc.vae_compiled = False
+    enc.dino_compiled = False
+    enc.qwen_compiled = True
+    enc._timing_batches_logged = 10
+    enc._batches_encoded = 10
+    enc.last_batch_timing_ms = None
+    enc.hidden_idx = -2
+    enc.d_txt_expected = 16
+    enc._bn_mean = torch.zeros(1, 128, 1, 1)
+    enc._bn_std = torch.ones(1, 128, 1, 1)
+
+    def _vae_eager(x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        return torch.zeros((b, 32, h // 8, w // 8), dtype=torch.float32)
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.encoder: Any = _vae_eager
+
+        def encode(self, x: torch.Tensor) -> Any:
+            out = self.encoder(x)
+            dist = type("Dist", (), {"mean": out})()
+            return type("Out", (), {"latent_dist": dist})()
+
+    seen_paddings: list[Any] = []
+
+    class _DummyTok:
+        def __call__(
+            self,
+            prompts: list[str],
+            *,
+            max_length: int,
+            padding: Any,
+            truncation: bool,
+            add_special_tokens: bool,
+            return_tensors: str,
+        ) -> dict[str, torch.Tensor]:
+            seen_paddings.append(padding)
+            seq_len = max_length if padding == "max_length" else 4
+            ids = torch.ones((len(prompts), seq_len), dtype=torch.long)
+            mask = torch.zeros((len(prompts), seq_len), dtype=torch.long)
+            mask[:, :3] = 1
+            return {"input_ids": ids, "attention_mask": mask}
+
+    qwen_compiled_calls = 0
+    qwen_eager_calls = 0
+
+    def _lm_compiled_fail(**_kwargs: Any) -> Any:
+        nonlocal qwen_compiled_calls
+        qwen_compiled_calls += 1
+        raise RuntimeError("simulated Inductor error for Qwen")
+
+    def _lm_eager_ok(*, input_ids: torch.Tensor, **_kwargs: Any) -> Any:
+        nonlocal qwen_eager_calls
+        qwen_eager_calls += 1
+        b, seq_len = input_ids.shape
+        h = torch.ones((b, seq_len, 16), dtype=torch.bfloat16)
+        return type("Out", (), {"hidden_states": (h, h)})()
+
+    enc.vae = _DummyVAE()
+    enc._vae_encoder_eager = _vae_eager
+    enc._vae_encoder_compiled = None
+    enc._dino_fn_eager = None
+    enc._dino_fn_compiled = None
+    enc.tokenizer = _DummyTok()
+    enc.lm = _lm_eager_ok
+    enc._lm_eager = _lm_eager_ok
+    enc._lm_compiled = _lm_compiled_fail
+
+    rgb = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    items = enc.encode_batch(
+        rgb_batch_u8=rgb,
+        prompts=["hello world", "anime girl"],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(items) == 2
+    assert seen_paddings == ["max_length"]
+    assert qwen_compiled_calls == 1
+    assert qwen_eager_calls == 1
+    assert enc.qwen_compiled is False
+    assert enc._lm_compiled is None
+    assert all(it.caption_len == 3 for it in items)
+
+    # CUDA OOM inside compiled Qwen propagates to encode_batch split & preserves compiled handle
+    qwen_oom_calls = 0
+
+    def _lm_compiled_oom(**_kwargs: Any) -> Any:
+        nonlocal qwen_oom_calls
+        qwen_oom_calls += 1
+        raise RuntimeError("CUDA out of memory")
+
+    enc._lm_compiled = _lm_compiled_oom
+    enc.qwen_compiled = True
+    items_oom = enc.encode_batch(
+        rgb_batch_u8=rgb,
+        prompts=["hello", "world"],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(items_oom) == 2
+    assert qwen_oom_calls == 1
+    assert enc.qwen_compiled is True
+    assert qwen_eager_calls == 3
+
+    # Sticky OOM backoff: OOM at bs=8 steps effective_batch_size down 8 -> 4 and re-engages compile
+    cfg_sticky = load_config(ROOT / "config_colab_a100.yaml")
+    cfg_sticky.runtime.batch_size_512 = 8
+    enc._effective_bs_512 = 8
+    enc._effective_bs_1024 = 4
+    enc.cfg = cfg_sticky
+    compiled_bs_seen: list[int] = []
+
+    def _lm_oom_at_8(*, input_ids: torch.Tensor, **_kwargs: Any) -> Any:
+        b, seq_len = input_ids.shape
+        compiled_bs_seen.append(b)
+        if b > 4:
+            raise RuntimeError("CUDA out of memory")
+        h = torch.ones((b, seq_len, 16), dtype=torch.bfloat16)
+        return type("Out", (), {"hidden_states": (h, h)})()
+
+    enc._lm_compiled = _lm_oom_at_8
+    enc.qwen_compiled = True
+    rgb8 = np.zeros((8, 64, 64, 3), dtype=np.uint8)
+    out8 = enc.encode_batch(
+        rgb_batch_u8=rgb8,
+        prompts=["p"] * 8,
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(out8) == 8
+    assert enc.effective_batch_size(512) == 4
+    assert compiled_bs_seen == [8, 4, 4]
+
+
+def test_defer_decode_jpeg_draft_header_rejects_and_lazy_background_pack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify JPEG draft/header rejects in _PrefetchProducer, parallel Danbooru & lazy packing."""
+    import fp8_pipeline.orchestrator as orchestrator_mod
+    import fp8_pipeline.sources as sources_mod
+
+    # 1. Large 2048x1536 JPEG (exercises draft + single-pass box resize), tiny image, extreme AR,
+    #    and animated GIF (rejected before pixel decode).
+    big_jpg = io.BytesIO()
+    Image.new("RGB", (2048, 1536), (120, 80, 40)).save(big_jpg, format="JPEG", quality=85)
+    tiny_png = io.BytesIO()
+    Image.new("RGB", (256, 256), (10, 20, 30)).save(tiny_png, format="PNG")
+    wide_png = io.BytesIO()
+    Image.new("RGB", (2000, 512), (10, 20, 30)).save(wide_png, format="PNG")
+    anim_gif = io.BytesIO()
+    Image.new("RGB", (512, 512), (1, 2, 3)).save(
+        anim_gif,
+        format="GIF",
+        save_all=True,
+        append_images=[Image.new("RGB", (512, 512), (4, 5, 6))],
+    )
+
+    def _raw(uid: str, raw_b: bytes) -> RawStreamSample:
+        return RawStreamSample(
+            sample_uid=uid,
+            orig_id=uid,
+            source="test_src",
+            pool="base",
+            raw_bytes=raw_b,
+            width=0,
+            height=0,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="cap",
+            formatted_caption_512="cap",
+        )
+
+    class _EmptyStateDB:
+        def is_sample_complete(self, _uid: str, require_1024: bool = False) -> bool:
+            return False
+
+    producer = _PrefetchProducer(
+        stream=iter(
+            [
+                _raw("base:ok:big_jpg", big_jpg.getvalue()),
+                _raw("base:bad:tiny", tiny_png.getvalue()),
+                _raw("base:bad:wide", wide_png.getvalue()),
+                _raw("base:bad:anim", anim_gif.getvalue()),
+            ]
+        ),
+        state_db=_EmptyStateDB(),  # type: ignore[arg-type]
+        resolutions=[512],
+        require_1024=False,
+        max_l512=64,
+        max_l1024=64,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=threading.Event(),
+        queue_size=8,
+        pool_name="base",
+        decode_workers=2,
+        max_aspect_ratio=2.5,
+    )
+    decoded: list[Any] = []
+    try:
+        while True:
+            producer.check_error()
+            got = producer.queue.get(timeout=5.0)
+            if got is None:
+                producer.check_error()
+                break
+            decoded.extend(got)
+    finally:
+        producer.stop_and_join()
+
+    assert [it.sample.sample_uid for it in decoded] == ["base:ok:big_jpg"]
+    assert decoded[0].bucket_hw == (448, 608)
+    assert decoded[0].rgb_u8.shape == (448, 608, 3)
+    assert (decoded[0].sample.width, decoded[0].sample.height) == (2048, 1536)
+
+    # 1b. Golden dual-res [512, 1024] must enforce min_short_side=1024 (reject 832x1248).
+    sub_1024_png = io.BytesIO()
+    Image.new("RGB", (832, 1248), (50, 60, 70)).save(sub_1024_png, format="PNG")
+    ok_1024_png = io.BytesIO()
+    Image.new("RGB", (1024, 1248), (50, 60, 70)).save(ok_1024_png, format="PNG")
+    prod_g = _PrefetchProducer(
+        stream=iter(
+            [
+                _raw("golden:bad:832x1248", sub_1024_png.getvalue()),
+                _raw("golden:ok:1024x1248", ok_1024_png.getvalue()),
+            ]
+        ),
+        state_db=_EmptyStateDB(),  # type: ignore[arg-type]
+        resolutions=[512, 1024],
+        require_1024=True,
+        max_l512=64,
+        max_l1024=128,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=threading.Event(),
+        queue_size=8,
+        pool_name="golden",
+        decode_workers=2,
+        max_aspect_ratio=2.5,
+    )
+    decoded_g: list[Any] = []
+    try:
+        while True:
+            prod_g.check_error()
+            got = prod_g.queue.get(timeout=5.0)
+            if got is None:
+                prod_g.check_error()
+                break
+            decoded_g.extend(got)
+    finally:
+        prod_g.stop_and_join()
+    assert {it.sample.sample_uid for it in decoded_g} == {"golden:ok:1024x1248"}
+    assert {it.resolution_tier for it in decoded_g} == {512, 1024}
+
+    # 2. Verify lazy background packing inside _AsyncUploadWorker runs off the main thread
+    #    and GDriveAPIUploader honors gdrive_chunk_mb + zero-copy BytesIO uploads.
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.env.state_dir = tmp_path / "lazy_pack_state"
+    cfg.runtime.upload_workers = 2
+    uploader = GDriveAPIUploader(cfg, local_only=True)
+    assert uploader.chunk_size == 64 * 1024 * 1024
+
+    pack_threads: list[int] = []
+    orig_pack = orchestrator_mod.pack_samples_to_bytesio
+
+    def _spy_pack(*args: Any, **kwargs: Any) -> Any:
+        pack_threads.append(threading.get_ident())
+        return orig_pack(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator_mod, "pack_samples_to_bytesio", _spy_pack)
+    main_tid = threading.get_ident()
+    reports: list[Any] = []
+    with PipelineStateDB(cfg.state_db_path) as db:
+        worker = _AsyncUploadWorker(cfg, db, uploader, reports, sync_state=False, upload_workers=2)
+        sample = EncodedSample(
+            sample_uid="base:lazy:0",
+            sample_key="lz0000_512",
+            orig_id="0",
+            source="synthetic",
+            pool="base",
+            resolution_tier=512,
+            bucket_hw=(512, 512),
+            rating="general",
+            year=2026,
+            quality_tag="masterpiece",
+            original_caption="cap",
+            formatted_caption="cap",
+            caption_len=1,
+            latent=quantize_fp8_e4m3fn(torch.zeros(32, 4, 4)),
+            dino_pca=quantize_fp8_e4m3fn(torch.zeros(2, 2, 64)),
+            text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 1024)),
+        )
+        worker.submit(
+            ShardUploadJob(
+                packed=None,
+                metadata_part_name="part_000000.parquet",
+                metadata_parquet_bytes=b"",
+                raw_samples=[sample],
+                shard_name="base_512px_000000.tar",
+                pool="base",
+                resolution_tier=512,
+                shuffle_seed=42,
+            )
+        )
+        worker.join_and_close()
+
+    assert len(reports) == 1
+    assert len(pack_threads) == 1
+    assert pack_threads[0] != main_tid
+
+    # 3. Verify parallel Danbooru archive_workers=2 with defer_decode=True + on_archive_finished
+    state_dir = tmp_path / "par_booru"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cfg_b = load_config(ROOT / "config_colab_a100.yaml")
+    cfg_b.env.state_dir = state_dir
+    cfg_b.filters.min_file_bytes = 128
+
+    raw_png_buf = io.BytesIO()
+    Image.fromarray(np.random.randint(0, 255, (512, 512, 3), dtype=np.uint8)).save(
+        raw_png_buf, format="PNG"
+    )
+    raw_png_b = raw_png_buf.getvalue()
+
+    rows_id, rows_date, rows_score, rows_fav, rows_rat = [], [], [], [], []
+    rows_w, rows_h, rows_sz, rows_ext = [], [], [], []
+    rows_tg, rows_tc, rows_tr, rows_ta, rows_tm = [], [], [], [], []
+    bucket_tars: dict[int, bytes] = {}
+    for b_id in (0, 1):
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            for k in range(5):
+                pid = (k + 1) * 1000 + b_id
+                rows_id.append(pid)
+                rows_date.append("2024-05-01T00:00:00Z")
+                rows_score.append(100)
+                rows_fav.append(50)
+                rows_rat.append("g")
+                rows_w.append(512)
+                rows_h.append(512)
+                rows_sz.append(len(raw_png_b))
+                rows_ext.append("png")
+                rows_tg.append("1girl solo")
+                rows_tc.append("")
+                rows_tr.append("")
+                rows_ta.append("")
+                rows_tm.append("")
+                ti = tarfile.TarInfo(name=f"{pid}.png")
+                ti.size = len(raw_png_b)
+                tf.addfile(ti, io.BytesIO(raw_png_b))
+        bucket_tars[b_id] = tar_buf.getvalue()
+
+    pq_table = pa.table(
+        {
+            "id": pa.array(rows_id, type=pa.int64()),
+            "created_at": pa.array(rows_date, type=pa.string()),
+            "score": pa.array(rows_score, type=pa.int64()),
+            "fav_count": pa.array(rows_fav, type=pa.int64()),
+            "rating": pa.array(rows_rat, type=pa.string()),
+            "image_width": pa.array(rows_w, type=pa.int64()),
+            "image_height": pa.array(rows_h, type=pa.int64()),
+            "file_size": pa.array(rows_sz, type=pa.int64()),
+            "file_ext": pa.array(rows_ext, type=pa.string()),
+            "tag_string_general": pa.array(rows_tg, type=pa.string()),
+            "tag_string_character": pa.array(rows_tc, type=pa.string()),
+            "tag_string_copyright": pa.array(rows_tr, type=pa.string()),
+            "tag_string_artist": pa.array(rows_ta, type=pa.string()),
+            "tag_string_meta": pa.array(rows_tm, type=pa.string()),
+        }
+    )
+    pq.write_table(pq_table, state_dir / "danbooru_index_base.parquet")
+
+    active_streams = 0
+    max_active_streams = 0
+    stream_lock = threading.Lock()
+
+    class _SlowTarStream(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            time.sleep(0.005)
+            return super().read(size)
+
+        def close(self) -> None:
+            nonlocal active_streams
+            if not self.closed:
+                with stream_lock:
+                    active_streams -= 1
+            super().close()
+
+    def _fake_par_open(
+        repo_id: str, filename: str, hf_token: str | None, http_cfg: Any
+    ) -> _SlowTarStream:
+        nonlocal active_streams, max_active_streams
+        b_id = int(Path(filename).stem.split("-")[-1])
+        with stream_lock:
+            active_streams += 1
+            max_active_streams = max(max_active_streams, active_streams)
+        return _SlowTarStream(bucket_tars[b_id])
+
+    monkeypatch.setattr(sources_mod, "open_hf_resumable_stream", _fake_par_open)
+    finished_archives: list[tuple[str, str, str]] = []
+    par_stats: dict[str, Any] = {}
+    par_samples = list(
+        stream_booru_tar_source(
+            repo_id="nyanko-devs/danbooru2026",
+            metadata_file="metadata/posts-snapshot.parquet",
+            tar_pattern="original/data-{bucket:04d}.tar",
+            source_name="danbooru2026",
+            pool="base",
+            cfg=cfg_b,
+            min_short_side=512,
+            max_text_len_512=64,
+            max_text_len_1024=128,
+            priority_years=(2018, 2026),
+            min_percentile=0.0,
+            target_count=100,
+            seed=42,
+            target_buckets=[0, 1],
+            bucket_batch_size=2,
+            stats_out=par_stats,
+            defer_decode=True,
+            archive_workers=2,
+            on_archive_finished=lambda p, s, a: finished_archives.append((p, s, a)),
+        )
+    )
+    assert len(par_samples) == 10
+    assert max_active_streams == 2
+    assert len(finished_archives) == 2
+    assert par_stats["archives_opened"] == 2
+    assert par_stats["yielded_members"] == 10
+
+    # Early quota stop under archive_workers=2 must NOT prematurely mark archives finished
+    finished_early: list[tuple[str, str, str]] = []
+    early_samples = list(
+        stream_booru_tar_source(
+            repo_id="nyanko-devs/danbooru2026",
+            metadata_file="metadata/posts-snapshot.parquet",
+            tar_pattern="original/data-{bucket:04d}.tar",
+            source_name="danbooru2026",
+            pool="base",
+            cfg=cfg_b,
+            min_short_side=512,
+            max_text_len_512=64,
+            max_text_len_1024=128,
+            priority_years=(2018, 2026),
+            min_percentile=0.0,
+            target_count=2,
+            seed=42,
+            target_buckets=[0, 1],
+            bucket_batch_size=2,
+            defer_decode=True,
+            archive_workers=2,
+            on_archive_finished=lambda p, s, a: finished_early.append((p, s, a)),
+        )
+    )
+    assert len(early_samples) == 2
+    assert finished_early == []

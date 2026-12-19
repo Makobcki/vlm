@@ -112,6 +112,7 @@ class ResumableHTTPStream(io.RawIOBase):
         self._resp: requests.Response | None = None
         self._iter: Iterator[bytes] | None = None
         self._buf = bytearray()
+        self._buf_pos: int = 0
         self._eof = False
 
     def readable(self) -> bool:
@@ -217,6 +218,9 @@ class ResumableHTTPStream(io.RawIOBase):
                 assert self._iter is not None
                 for chunk in self._iter:
                     if chunk:
+                        if self._buf_pos >= len(self._buf):
+                            self._buf.clear()
+                            self._buf_pos = 0
                         self._buf.extend(chunk)
                         return True
                 # Iterator exhausted: verify whether full Content-Length was received
@@ -257,11 +261,18 @@ class ResumableHTTPStream(io.RawIOBase):
         """Read up to `len(b)` bytes into buffer `b`, advancing `self.pos`."""
         if self.closed:
             raise ValueError("I/O operation on closed ResumableHTTPStream.")
-        if not self._buf and not self._fill_buffer():
-            return 0
-        n = min(len(b), len(self._buf))
-        b[:n] = self._buf[:n]
-        del self._buf[:n]
+        avail = len(self._buf) - self._buf_pos
+        if avail <= 0:
+            if not self._fill_buffer():
+                return 0
+            avail = len(self._buf) - self._buf_pos
+        n = min(len(b), avail)
+        end = self._buf_pos + n
+        b[:n] = self._buf[self._buf_pos : end]
+        self._buf_pos = end
+        if self._buf_pos >= len(self._buf):
+            self._buf.clear()
+            self._buf_pos = 0
         self.pos += n
         return n
 
@@ -1056,8 +1067,10 @@ def _stream_booru_bucket_archive(
     stats_out: dict[str, Any] | None = None,
     miss_warn_interval: int = 1000,
     defer_formatting: bool = False,
+    defer_decode: bool = False,
     state_db: PipelineStateDB | None = None,
     require_1024: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[RawStreamSample]:
     """Stream one booru `.tar` archive with per-archive hit-rate & consecutive-miss logging."""
     scanned = 0
@@ -1079,6 +1092,7 @@ def _stream_booru_bucket_archive(
     if stats_out is not None:
         stats_out["archives_opened"] = int(stats_out.get("archives_opened", 0)) + 1
 
+    tar_bufsize = max(65_536, int(cfg.http_stream.chunk_size_bytes))
     try:
         with open_hf_resumable_stream(
             repo_id=repo_id,
@@ -1086,8 +1100,10 @@ def _stream_booru_bucket_archive(
             hf_token=cfg.env.hf_token,
             http_cfg=cfg.http_stream,
         ) as http_stream:
-            with tarfile.open(fileobj=http_stream, mode="r|") as tf:
+            with tarfile.open(fileobj=http_stream, mode="r|", bufsize=tar_bufsize) as tf:
                 for member in tf:
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     if not member.isfile():
                         continue
                     scanned += 1
@@ -1164,24 +1180,41 @@ def _stream_booru_bucket_archive(
                         )
                         continue
                     raw_bytes = fobj.read()
-                    img, check = decode_and_validate_image(
-                        raw_bytes=raw_bytes,
-                        min_short_side=min_short_side,
-                        min_file_bytes=cfg.filters.min_file_bytes,
-                        max_aspect_ratio=cfg.filters.max_aspect_ratio,
-                    )
-                    if img is None:
-                        _update_stream_stats(
-                            stats_out,
-                            base_scanned,
-                            base_matched,
-                            base_yielded,
-                            scanned,
-                            matched,
-                            yielded,
+                    if defer_decode:
+                        if len(raw_bytes) < cfg.filters.min_file_bytes:
+                            _update_stream_stats(
+                                stats_out,
+                                base_scanned,
+                                base_matched,
+                                base_yielded,
+                                scanned,
+                                matched,
+                                yielded,
+                            )
+                            continue
+                        sample_w = int(rec.width)
+                        sample_h = int(rec.height)
+                    else:
+                        img, check = decode_and_validate_image(
+                            raw_bytes=raw_bytes,
+                            min_short_side=min_short_side,
+                            min_file_bytes=cfg.filters.min_file_bytes,
+                            max_aspect_ratio=cfg.filters.max_aspect_ratio,
                         )
-                        continue
-                    img.close()
+                        if img is None:
+                            _update_stream_stats(
+                                stats_out,
+                                base_scanned,
+                                base_matched,
+                                base_yielded,
+                                scanned,
+                                matched,
+                                yielded,
+                            )
+                            continue
+                        img.close()
+                        sample_w = check.width
+                        sample_h = check.height
 
                     yielded += 1
                     _update_stream_stats(
@@ -1228,8 +1261,8 @@ def _stream_booru_bucket_archive(
                         source=source_name,
                         pool=pool,
                         raw_bytes=raw_bytes,
-                        width=check.width,
-                        height=check.height,
+                        width=sample_w,
+                        height=sample_h,
                         rating=rec.rating,
                         year=rec.year,
                         quality_tag=rec.quality_tag,
@@ -1284,6 +1317,9 @@ def stream_booru_tar_source(
     bucket_batch_size: int = 25,
     stats_out: dict[str, Any] | None = None,
     defer_formatting: bool = False,
+    defer_decode: bool = False,
+    archive_workers: int = 1,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[RawStreamSample]:
     """Filter cached Parquet metadata aligned to `.tar` buckets, then HTTP-stream (`mode='r|'`).
 
@@ -1456,55 +1492,240 @@ def stream_booru_tar_source(
                 by_bucket[rec.post_id % 1000][rec.post_id] = rec
             del selected
 
-            for bucket in batch_buckets:
-                wanted_map = by_bucket.get(bucket)
-                if not wanted_map:
-                    continue
-                tar_rel = tar_pattern.format(bucket=bucket)
-                if tar_rel in completed:
-                    logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
-                    continue
-                quota_reached = False
-                try:
-                    with contextlib.closing(
-                        _stream_booru_bucket_archive(
-                            repo_id=repo_id,
-                            tar_rel=tar_rel,
-                            bucket=bucket,
-                            wanted_map=wanted_map,
-                            source_name=source_name,
-                            pool=pool,
-                            cfg=cfg,
-                            min_short_side=min_short_side,
-                            max_text_len_512=max_text_len_512,
-                            max_text_len_1024=max_text_len_1024,
-                            tok_counter=tok_counter,
-                            seed=seed,
-                            stats_out=stats_out,
-                            defer_formatting=defer_formatting,
-                            state_db=state_db,
-                            require_1024=require_1024,
+            n_archive_workers = max(1, int(archive_workers))
+            if n_archive_workers == 1:
+                for bucket in batch_buckets:
+                    wanted_map = by_bucket.get(bucket)
+                    if not wanted_map:
+                        continue
+                    tar_rel = tar_pattern.format(bucket=bucket)
+                    if tar_rel in completed:
+                        logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
+                        continue
+                    quota_reached = False
+                    try:
+                        with contextlib.closing(
+                            _stream_booru_bucket_archive(
+                                repo_id=repo_id,
+                                tar_rel=tar_rel,
+                                bucket=bucket,
+                                wanted_map=wanted_map,
+                                source_name=source_name,
+                                pool=pool,
+                                cfg=cfg,
+                                min_short_side=min_short_side,
+                                max_text_len_512=max_text_len_512,
+                                max_text_len_1024=max_text_len_1024,
+                                tok_counter=tok_counter,
+                                seed=seed,
+                                stats_out=stats_out,
+                                defer_formatting=defer_formatting,
+                                defer_decode=defer_decode,
+                                state_db=state_db,
+                                require_1024=require_1024,
+                            )
+                        ) as bucket_gen:
+                            for sample in bucket_gen:
+                                yield sample
+                                yielded_total += 1
+                                if remaining_quota is not None and yielded_total >= remaining_quota:
+                                    quota_reached = True
+                                    break
+                    except Exception as exc:
+                        logger.warning(
+                            "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
+                            source_name,
+                            tar_rel,
+                            type(exc).__name__,
+                            exc,
                         )
-                    ) as bucket_gen:
-                        for sample in bucket_gen:
-                            yield sample
+                        continue
+                    if quota_reached:
+                        return
+                    if on_archive_finished is not None:
+                        on_archive_finished(pool, source_name, tar_rel)
+            else:
+                active_buckets: list[int] = []
+                for bucket in batch_buckets:
+                    if not by_bucket.get(bucket):
+                        continue
+                    tar_rel = tar_pattern.format(bucket=bucket)
+                    if tar_rel in completed:
+                        logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
+                        continue
+                    active_buckets.append(bucket)
+
+                if active_buckets:
+                    worker_count = min(n_archive_workers, len(active_buckets))
+                    bucket_q: queue.Queue[int] = queue.Queue()
+                    for b_id in active_buckets:
+                        bucket_q.put(b_id)
+                    sample_q: queue.Queue[Any] = queue.Queue(maxsize=max(32, worker_count * 16))
+                    batch_stop = threading.Event()
+                    tok_lock = threading.Lock()
+                    rem_lock = threading.Lock()
+                    rem_workers = worker_count
+                    batch_done_sentinel = object()
+                    archive_done_tag = object()
+
+                    def _is_batch_stopped(
+                        _batch_stop: threading.Event = batch_stop,
+                        _ext_stop: threading.Event | None = stop_event,
+                    ) -> bool:
+                        return _batch_stop.is_set() or (
+                            _ext_stop is not None and _ext_stop.is_set()
+                        )
+
+                    if defer_formatting:
+                        worker_tok_counter = tok_counter
+                    else:
+
+                        def _locked_tok_counter(
+                            text: str,
+                            _tc: Callable[[str], int] = tok_counter,
+                            _lk: threading.Lock = tok_lock,
+                        ) -> int:
+                            with _lk:
+                                return _tc(text)
+
+                        worker_tok_counter = _locked_tok_counter
+
+                    def _bucket_worker(
+                        _by_bucket: dict[int, dict[int, BooruRecord]] = by_bucket,
+                        _bucket_q: queue.Queue[int] = bucket_q,
+                        _sample_q: queue.Queue[Any] = sample_q,
+                        _batch_stop: threading.Event = batch_stop,
+                        _rem_lock: threading.Lock = rem_lock,
+                        _done_sentinel: object = batch_done_sentinel,
+                        _arch_tag: object = archive_done_tag,
+                        _tok_c: Callable[[str], int] = worker_tok_counter,
+                    ) -> None:
+                        nonlocal rem_workers
+                        try:
+                            while not _is_batch_stopped():
+                                try:
+                                    b_id = _bucket_q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                w_map = _by_bucket.get(b_id)
+                                if not w_map:
+                                    continue
+                                t_rel = tar_pattern.format(bucket=b_id)
+                                local_stats: dict[str, Any] | None = (
+                                    {} if stats_out is not None else None
+                                )
+                                archive_ok = False
+                                try:
+                                    with contextlib.closing(
+                                        _stream_booru_bucket_archive(
+                                            repo_id=repo_id,
+                                            tar_rel=t_rel,
+                                            bucket=b_id,
+                                            wanted_map=w_map,
+                                            source_name=source_name,
+                                            pool=pool,
+                                            cfg=cfg,
+                                            min_short_side=min_short_side,
+                                            max_text_len_512=max_text_len_512,
+                                            max_text_len_1024=max_text_len_1024,
+                                            tok_counter=_tok_c,
+                                            seed=seed,
+                                            stats_out=local_stats,
+                                            defer_formatting=defer_formatting,
+                                            defer_decode=defer_decode,
+                                            state_db=state_db,
+                                            require_1024=require_1024,
+                                            stop_event=_batch_stop,
+                                        )
+                                    ) as b_gen:
+                                        for smp in b_gen:
+                                            while not _is_batch_stopped():
+                                                try:
+                                                    _sample_q.put(smp, timeout=0.1)
+                                                    break
+                                                except queue.Full:
+                                                    continue
+                                            if _is_batch_stopped():
+                                                break
+                                    archive_ok = not _is_batch_stopped()
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Skipping failed %s archive %s (%s: %s); "
+                                        "archive left uncommitted.",
+                                        source_name,
+                                        t_rel,
+                                        type(exc).__name__,
+                                        exc,
+                                    )
+                                # Enqueue completion marker AFTER all samples of this archive so
+                                # on_archive_finished & stats_out only fire on the consumer thread
+                                # once every sample from the archive has actually been yielded.
+                                if not _is_batch_stopped():
+                                    marker = (_arch_tag, t_rel, archive_ok, local_stats)
+                                    while not _is_batch_stopped():
+                                        try:
+                                            _sample_q.put(marker, timeout=0.1)
+                                            break
+                                        except queue.Full:
+                                            continue
+                        finally:
+                            with _rem_lock:
+                                rem_workers -= 1
+                                is_last = rem_workers == 0
+                            if is_last:
+                                _put_source_control(_sample_q, _done_sentinel, _is_batch_stopped)
+
+                    workers = [
+                        threading.Thread(
+                            target=_bucket_worker,
+                            name=f"booru-tar-{source_name}-{i}",
+                            daemon=True,
+                        )
+                        for i in range(worker_count)
+                    ]
+                    for w_t in workers:
+                        w_t.start()
+                    try:
+                        while not _is_batch_stopped():
+                            try:
+                                item = sample_q.get(timeout=0.1)
+                            except queue.Empty:
+                                continue
+                            if item is batch_done_sentinel:
+                                break
+                            if isinstance(item, tuple) and item and item[0] is archive_done_tag:
+                                _, done_rel, done_ok, done_stats = item
+                                if stats_out is not None and done_stats is not None:
+                                    for k in (
+                                        "archives_opened",
+                                        "scanned_members",
+                                        "matched_members",
+                                        "yielded_members",
+                                    ):
+                                        stats_out[k] = int(stats_out.get(k, 0)) + int(
+                                            done_stats.get(k, 0)
+                                        )
+                                    sc = int(stats_out.get("scanned_members", 0))
+                                    mc = int(stats_out.get("matched_members", 0))
+                                    stats_out["hit_rate"] = (mc / sc) if sc > 0 else 0.0
+                                if done_ok and on_archive_finished is not None:
+                                    on_archive_finished(pool, source_name, done_rel)
+                                continue
+                            yield item
                             yielded_total += 1
                             if remaining_quota is not None and yielded_total >= remaining_quota:
-                                quota_reached = True
+                                batch_stop.set()
+                                return
+                    finally:
+                        batch_stop.set()
+                        while True:
+                            try:
+                                sample_q.get_nowait()
+                            except queue.Empty:
                                 break
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
-                        source_name,
-                        tar_rel,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    continue
-                if quota_reached:
-                    return
-                if on_archive_finished is not None:
-                    on_archive_finished(pool, source_name, tar_rel)
+                        deadline = time.monotonic() + 2.0
+                        for w_t in workers:
+                            w_t.join(timeout=max(0.0, deadline - time.monotonic()))
             del by_bucket
         return
 
@@ -1564,6 +1785,7 @@ def stream_booru_tar_source(
                 seed=seed,
                 stats_out=stats_out,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
             )
         except Exception as exc:
             logger.warning(
@@ -1606,6 +1828,7 @@ def stream_hf_webdataset_tar_source(
     tokenizer: Any | None = None,
     seed: int = 42,
     defer_formatting: bool = False,
+    defer_decode: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Zero-disk forward streaming (`tarfile mode='r|'`) of WebDataset `.tar` shards from HF Hub.
 
@@ -1645,15 +1868,23 @@ def stream_hf_webdataset_tar_source(
         if not caption:
             return None
 
-        img, check = decode_and_validate_image(
-            raw_bytes=raw_bytes,
-            min_short_side=min_short_side,
-            min_file_bytes=cfg.filters.min_file_bytes,
-            max_aspect_ratio=cfg.filters.max_aspect_ratio,
-        )
-        if img is None:
-            return None
-        img.close()
+        if defer_decode:
+            if len(raw_bytes) < cfg.filters.min_file_bytes:
+                return None
+            sample_w = 0
+            sample_h = 0
+        else:
+            img, check = decode_and_validate_image(
+                raw_bytes=raw_bytes,
+                min_short_side=min_short_side,
+                min_file_bytes=cfg.filters.min_file_bytes,
+                max_aspect_ratio=cfg.filters.max_aspect_ratio,
+            )
+            if img is None:
+                return None
+            img.close()
+            sample_w = check.width
+            sample_h = check.height
 
         if defer_formatting:
             fmt_512 = ""
@@ -1698,8 +1929,8 @@ def stream_hf_webdataset_tar_source(
             source=source_name,
             pool=pool,
             raw_bytes=raw_bytes,
-            width=check.width,
-            height=check.height,
+            width=sample_w,
+            height=sample_h,
             rating="general",
             year=0,
             quality_tag="",
@@ -1722,7 +1953,11 @@ def stream_hf_webdataset_tar_source(
                 hf_token=cfg.env.hf_token,
                 http_cfg=cfg.http_stream,
             ) as http_stream:
-                with tarfile.open(fileobj=http_stream, mode="r|") as tf:
+                with tarfile.open(
+                    fileobj=http_stream,
+                    mode="r|",
+                    bufsize=max(65_536, int(cfg.http_stream.chunk_size_bytes)),
+                ) as tf:
                     for member in tf:
                         if not member.isfile():
                             continue
@@ -1781,6 +2016,7 @@ def stream_hf_parquet_image_source(
     tokenizer: Any | None = None,
     seed: int = 42,
     defer_formatting: bool = False,
+    defer_decode: bool = False,
     *,
     batch_size: int = 256,
     fs_override: Any | None = None,
@@ -1870,15 +2106,23 @@ def stream_hf_parquet_image_source(
                             if not caption:
                                 continue
 
-                            img, check = decode_and_validate_image(
-                                raw_bytes=raw_bytes,
-                                min_short_side=min_short_side,
-                                min_file_bytes=cfg.filters.min_file_bytes,
-                                max_aspect_ratio=cfg.filters.max_aspect_ratio,
-                            )
-                            if img is None:
-                                continue
-                            img.close()
+                            if defer_decode:
+                                if len(raw_bytes) < cfg.filters.min_file_bytes:
+                                    continue
+                                sample_w = 0
+                                sample_h = 0
+                            else:
+                                img, check = decode_and_validate_image(
+                                    raw_bytes=raw_bytes,
+                                    min_short_side=min_short_side,
+                                    min_file_bytes=cfg.filters.min_file_bytes,
+                                    max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                                )
+                                if img is None:
+                                    continue
+                                img.close()
+                                sample_w = check.width
+                                sample_h = check.height
 
                             orig_id = (
                                 str(raw_id)
@@ -1939,8 +2183,8 @@ def stream_hf_parquet_image_source(
                                 source=source_name,
                                 pool=pool,
                                 raw_bytes=raw_bytes,
-                                width=check.width,
-                                height=check.height,
+                                width=sample_w,
+                                height=sample_h,
                                 rating="general",
                                 year=0,
                                 quality_tag="",
@@ -2069,12 +2313,15 @@ def build_pool_stream_iterators(
     seed: int = 42,
     max_booru_candidates: int | None = None,
     defer_formatting: bool = False,
+    defer_decode: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
+    danbooru_workers = max(1, int(cfg.runtime.danbooru_stream_workers))
     if pool == "base":
         pool_cfg = mix["base_pool"]
-        weights = cfg.base_pool_weights()
+        group_weights = cfg.base_pool_weights()
         res = int(pool_cfg["resolution"])
         max_l512 = int(pool_cfg["max_text_len"])
         max_l1024 = max_l512
@@ -2082,7 +2329,8 @@ def build_pool_stream_iterators(
         srcs = pool_cfg["sources"]
 
         iters: dict[str, Iterator[RawStreamSample]] = {}
-        if "danbooru2026" in weights:
+        eff_weights: dict[str, float] = {}
+        if "danbooru2026" in group_weights:
             dc = srcs["danbooru2026"]
             iters["danbooru2026"] = stream_booru_tar_source(
                 repo_id=dc["repo_id"],
@@ -2096,20 +2344,27 @@ def build_pool_stream_iterators(
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(dc.get("priority_years", [2018, 2026])),
                 min_percentile=0.0,
-                target_count=int(total_target * weights["danbooru2026"]),
+                target_count=int(total_target * group_weights["danbooru2026"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed,
                 max_candidates=max_booru_candidates,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
+                archive_workers=danbooru_workers,
+                stop_event=stop_event,
             )
-        if "anime_vlm" in weights:
-            sub_iters = [
-                stream_hf_webdataset_tar_source(
+            eff_weights["danbooru2026"] = group_weights["danbooru2026"]
+        if "anime_vlm" in group_weights:
+            entries = list(srcs["anime_vlm"])
+            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+            for idx, entry in enumerate(entries):
+                src_key = f"anime_vlm:{entry['repo_id'].split('/')[-1]}"
+                iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
-                    source_name=f"anime_vlm:{entry['repo_id'].split('/')[-1]}",
+                    source_name=src_key,
                     pool="base",
                     cfg=cfg,
                     min_short_side=res,
@@ -2120,16 +2375,20 @@ def build_pool_stream_iterators(
                     tokenizer=tokenizer,
                     seed=seed + idx,
                     defer_formatting=defer_formatting,
+                    defer_decode=defer_decode,
                 )
-                for idx, entry in enumerate(srcs["anime_vlm"])
-            ]
-            iters["anime_vlm"] = _round_robin_iters(sub_iters)
-        if "real_photo" in weights:
-            sub_iters = [
-                stream_hf_webdataset_tar_source(
+                eff_weights[src_key] = (
+                    group_weights["anime_vlm"] * float(entry.get("weight", 1.0)) / sub_total
+                )
+        if "real_photo" in group_weights:
+            entries = list(srcs["real_photo"])
+            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+            for idx, entry in enumerate(entries):
+                src_key = f"real_photo:{entry['repo_id'].split('/')[-1]}"
+                iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
-                    source_name=f"real_photo:{entry['repo_id'].split('/')[-1]}",
+                    source_name=src_key,
                     pool="base",
                     cfg=cfg,
                     min_short_side=res,
@@ -2140,11 +2399,12 @@ def build_pool_stream_iterators(
                     tokenizer=tokenizer,
                     seed=seed + 10 + idx,
                     defer_formatting=defer_formatting,
+                    defer_decode=defer_decode,
                 )
-                for idx, entry in enumerate(srcs["real_photo"])
-            ]
-            iters["real_photo"] = _round_robin_iters(sub_iters)
-        if "typography" in weights:
+                eff_weights[src_key] = (
+                    group_weights["real_photo"] * float(entry.get("weight", 1.0)) / sub_total
+                )
+        if "typography" in group_weights:
             tc = srcs["typography"]
             iters["typography"] = stream_hf_parquet_image_source(
                 repo_id=tc["repo_id"],
@@ -2160,14 +2420,16 @@ def build_pool_stream_iterators(
                 tokenizer=tokenizer,
                 seed=seed + 20,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
             )
-        return iters, weights
+            eff_weights["typography"] = group_weights["typography"]
+        return iters, eff_weights
 
     if pool == "golden":
         pool_cfg = mix["golden_pool"]
         raw_w = dict(pool_cfg["weights"])
         total_w = sum(float(v) for v in raw_w.values())
-        weights = {k: float(v) / total_w for k, v in raw_w.items() if float(v) > 0}
+        group_weights = {k: float(v) / total_w for k, v in raw_w.items() if float(v) > 0}
         res = int(pool_cfg["resolution"])
         max_l1024 = int(pool_cfg["max_text_len"])
         max_l512 = int(pool_cfg.get("max_text_len_512", 64))
@@ -2175,7 +2437,8 @@ def build_pool_stream_iterators(
         srcs = pool_cfg["sources"]
 
         iters = {}
-        if "danbooru2026_top" in weights:
+        eff_weights = {}
+        if "danbooru2026_top" in group_weights:
             dc = srcs["danbooru2026_top"]
             iters["danbooru2026_top"] = stream_booru_tar_source(
                 repo_id=dc["repo_id"],
@@ -2189,15 +2452,19 @@ def build_pool_stream_iterators(
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(dc.get("priority_years", [2020, 2026])),
                 min_percentile=float(dc.get("min_percentile", 0.85)),
-                target_count=int(total_target * weights["danbooru2026_top"]),
+                target_count=int(total_target * group_weights["danbooru2026_top"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 100,
                 max_candidates=max_booru_candidates,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
+                archive_workers=danbooru_workers,
+                stop_event=stop_event,
             )
-        if "yandere2026" in weights:
+            eff_weights["danbooru2026_top"] = group_weights["danbooru2026_top"]
+        if "yandere2026" in group_weights:
             yc = srcs["yandere2026"]
             iters["yandere2026"] = stream_booru_tar_source(
                 repo_id=yc["repo_id"],
@@ -2211,15 +2478,17 @@ def build_pool_stream_iterators(
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(yc.get("priority_years", [2018, 2026])),
                 min_percentile=float(yc.get("min_percentile", 0.50)),
-                target_count=int(total_target * weights["yandere2026"]),
+                target_count=int(total_target * group_weights["yandere2026"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
                 seed=seed + 101,
                 max_candidates=max_booru_candidates,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
             )
-        if "curated_danbooru_2026" in weights:
+            eff_weights["yandere2026"] = group_weights["yandere2026"]
+        if "curated_danbooru_2026" in group_weights:
             cc = srcs["curated_danbooru_2026"]
             iters["curated_danbooru_2026"] = stream_hf_parquet_image_source(
                 repo_id=cc["repo_id"],
@@ -2235,13 +2504,18 @@ def build_pool_stream_iterators(
                 tokenizer=tokenizer,
                 seed=seed + 102,
                 defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
             )
-        if "highres_art" in weights:
-            sub_iters = [
-                stream_hf_webdataset_tar_source(
+            eff_weights["curated_danbooru_2026"] = group_weights["curated_danbooru_2026"]
+        if "highres_art" in group_weights:
+            entries = list(srcs["highres_art"])
+            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+            for idx, entry in enumerate(entries):
+                src_key = f"highres_art:{entry['repo_id'].split('/')[-1]}"
+                iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
-                    source_name=f"highres_art:{entry['repo_id'].split('/')[-1]}",
+                    source_name=src_key,
                     pool="golden",
                     cfg=cfg,
                     min_short_side=res,
@@ -2252,16 +2526,20 @@ def build_pool_stream_iterators(
                     tokenizer=tokenizer,
                     seed=seed + 110 + idx,
                     defer_formatting=defer_formatting,
+                    defer_decode=defer_decode,
                 )
-                for idx, entry in enumerate(srcs["highres_art"])
-            ]
-            iters["highres_art"] = _round_robin_iters(sub_iters)
-        if "highres_photo" in weights:
-            sub_iters = [
-                stream_hf_webdataset_tar_source(
+                eff_weights[src_key] = (
+                    group_weights["highres_art"] * float(entry.get("weight", 1.0)) / sub_total
+                )
+        if "highres_photo" in group_weights:
+            entries = list(srcs["highres_photo"])
+            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+            for idx, entry in enumerate(entries):
+                src_key = f"highres_photo:{entry['repo_id'].split('/')[-1]}"
+                iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
-                    source_name=f"highres_photo:{entry['repo_id'].split('/')[-1]}",
+                    source_name=src_key,
                     pool="golden",
                     cfg=cfg,
                     min_short_side=res,
@@ -2272,11 +2550,12 @@ def build_pool_stream_iterators(
                     tokenizer=tokenizer,
                     seed=seed + 120 + idx,
                     defer_formatting=defer_formatting,
+                    defer_decode=defer_decode,
                 )
-                for idx, entry in enumerate(srcs["highres_photo"])
-            ]
-            iters["highres_photo"] = _round_robin_iters(sub_iters)
-        return iters, weights
+                eff_weights[src_key] = (
+                    group_weights["highres_photo"] * float(entry.get("weight", 1.0)) / sub_total
+                )
+        return iters, eff_weights
 
     raise ValueError(f"Unknown pool '{pool}'; expected 'base' or 'golden'.")
 

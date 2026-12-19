@@ -176,23 +176,26 @@ filters:
 runtime:
   # Simultaneous 3-encoder GPU limits for NVIDIA A100 (40/80 GB VRAM)
   vram_ceiling_gb: 36.0
-  # Auto OOM fallback steps down via largest power-of-2 (32->16+16->8->4->2->1)
-  batch_size_512: 32
-  # Auto OOM fallback: 8->4+4->2->1
-  batch_size_1024: 8
+  # Auto OOM fallback steps down via largest power-of-2 (64->32+32->16->8->4->2->1)
+  batch_size_512: 64
+  # Auto OOM fallback: 16->8+8->4->2->1
+  batch_size_1024: 16
   vae_channels_last: true
   compile_vae: true
   compile_dino: true
+  compile_qwen: true
   cudnn_benchmark: true
   qwen_quantization: "none"
-  # Larger shards halve Drive API overhead (~480-512 MB per shard, 2 parallel uploaders)
+  # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)
   shard_target_mb: 480
   shard_max_mb: 512
-  max_buffered_rgb_items: 384
-  prefetch_queue_size: 256
-  prefetch_per_source: 48
-  decode_workers: 10
-  upload_workers: 2
+  # Must stay >= 8 buckets * batch_size_512 (512) so partial batches never bypass torch.compile
+  max_buffered_rgb_items: 768
+  prefetch_queue_size: 512
+  prefetch_per_source: 64
+  decode_workers: 12
+  danbooru_stream_workers: 4
+  upload_workers: 4
   shuffle_seed: 42
   flush_tail_on_shutdown: false
 
@@ -205,7 +208,7 @@ state_sync:
   push_every_sec: 600
 
 http_stream:
-  chunk_size_bytes: 131072
+  chunk_size_bytes: 1048576
   timeout_sec: 30.0
   max_retries: 8
   backoff_base_sec: 1.0
@@ -213,6 +216,7 @@ http_stream:
 
 rclone:
   backend: "gdrive_api"
+  gdrive_chunk_mb: 64
   retries: 5
   low_level_retries: 10
   rcat_backoff_base_sec: 2.0

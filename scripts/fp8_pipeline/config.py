@@ -50,6 +50,7 @@ class RuntimeConfig:
     vae_channels_last: bool = True
     compile_vae: bool = True
     compile_dino: bool = False
+    compile_qwen: bool = False
     cudnn_benchmark: bool = False
     qwen_quantization: str = "torchao_int8_wo"
     shard_min_mb: int = 256
@@ -59,6 +60,7 @@ class RuntimeConfig:
     prefetch_queue_size: int = 64
     prefetch_per_source: int = 0
     decode_workers: int = 2
+    danbooru_stream_workers: int = 1
     upload_workers: int = 1
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
@@ -102,6 +104,7 @@ class RcloneConfig:
     shards_1024_subdir: str = "shards_1024"
     metadata_subdir: str = "metadata"
     save_local_metadata_parts: bool = False
+    gdrive_chunk_mb: int = 16
 
     @property
     def daily_upload_limit_bytes(self) -> int:
@@ -247,6 +250,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         vae_channels_last=bool(rt.get("vae_channels_last", True)),
         compile_vae=bool(rt.get("compile_vae", True)),
         compile_dino=bool(rt.get("compile_dino", False)),
+        compile_qwen=bool(rt.get("compile_qwen", False)),
         cudnn_benchmark=bool(rt.get("cudnn_benchmark", False)),
         qwen_quantization=qwen_quantization,
         shard_min_mb=shard_min_mb,
@@ -256,6 +260,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         prefetch_queue_size=int(rt.get("prefetch_queue_size", 64)),
         prefetch_per_source=max(0, int(rt.get("prefetch_per_source", 0))),
         decode_workers=max(1, int(rt.get("decode_workers", 2))),
+        danbooru_stream_workers=max(1, int(rt.get("danbooru_stream_workers", 1))),
         upload_workers=max(1, int(rt.get("upload_workers", 1))),
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
@@ -289,6 +294,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         shards_1024_subdir=str(rc.get("shards_1024_subdir", "shards_1024")),
         metadata_subdir=str(rc.get("metadata_subdir", "metadata")),
         save_local_metadata_parts=bool(rc.get("save_local_metadata_parts", False)),
+        gdrive_chunk_mb=max(1, int(rc.get("gdrive_chunk_mb", 16))),
     )
 
     fl = raw.get("filters", {})

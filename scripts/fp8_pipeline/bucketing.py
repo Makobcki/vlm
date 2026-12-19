@@ -163,9 +163,18 @@ def smart_crop_resize(
         top = min(max(top, 0), excess_h)
         box = (0, top, src_w, top + crop_h)
 
-    cropped = img.crop(box)
-    if cropped.size != (target_w, target_h):
-        cropped = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if box == (0, 0, src_w, src_h) and (src_w, src_h) == (target_w, target_h):
+        cropped = img
+    elif (box[2] - box[0], box[3] - box[1]) == (target_w, target_h):
+        cropped = img.crop(box)
+    else:
+        # Single-pass crop + Lanczos downscale (avoids intermediate crop bitmap allocation)
+        cropped = img.resize(
+            (target_w, target_h),
+            Image.Resampling.LANCZOS,
+            box=box,
+            reducing_gap=3.0,
+        )
     return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
 
 
@@ -188,16 +197,36 @@ def decode_and_validate_image(
         with Image.open(io.BytesIO(raw_bytes)) as opened:
             if getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1:
                 return None, ImageCheckResult(False, "animated_image", 0, 0, n_bytes)
-            opened.load()
-            img = ImageOps.exif_transpose(opened)
+            # Rotation-invariant header check BEFORE full pixel decode rejects low-res / extreme-AR
+            # images in microseconds without decoding pixels.
+            hdr_w, hdr_h = opened.size
+            hdr_check = check_image_geometry(
+                width=hdr_w,
+                height=hdr_h,
+                file_bytes=n_bytes,
+                min_short_side=min_short_side,
+                min_file_bytes=min_file_bytes,
+                max_aspect_ratio=max_aspect_ratio,
+            )
+            if not hdr_check.ok:
+                return None, hdr_check
+
+            ImageOps.exif_transpose(opened, in_place=True)
+            if opened.mode == "P" and "transparency" in opened.info:
+                img = opened.convert("RGBA")
+            elif opened.mode in ("LA", "PA"):
+                img = opened.convert("RGBA")
+            else:
+                img = opened
             if img.mode == "RGBA":
-                # Composite transparency cleanly onto neutral dark-gray or white?
                 # Composite onto white backdrop to avoid dark halo on transparent anime sprites.
                 bg = Image.new("RGB", img.size, (255, 255, 255))
                 bg.paste(img, mask=img.split()[-1])
                 img = bg
             elif img.mode != "RGB":
                 img = img.convert("RGB")
+            else:
+                img = img.copy()
     except Exception:
         return None, ImageCheckResult(False, "corrupt_image", 0, 0, n_bytes)
 

@@ -802,13 +802,16 @@ class GDriveAPIUploader(_BaseUploader):
         credentials_factory: Callable[[list[str]], Any] = _default_credentials_factory,
         request_factory: Callable[[], Any] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
-        chunk_size: int = DEFAULT_GDRIVE_CHUNK_SIZE,
+        chunk_size: int | None = None,
         timeout_sec: float = 120.0,
     ) -> None:
-        if chunk_size <= 0 or chunk_size % RESUMABLE_GRANULARITY != 0:
+        resolved_chunk_size = (
+            int(cfg.rclone.gdrive_chunk_mb) * 1024 * 1024 if chunk_size is None else int(chunk_size)
+        )
+        if resolved_chunk_size <= 0 or resolved_chunk_size % RESUMABLE_GRANULARITY != 0:
             raise ValueError(
                 f"chunk_size must be a positive multiple of {RESUMABLE_GRANULARITY} bytes, "
-                f"got {chunk_size}."
+                f"got {resolved_chunk_size}."
             )
         self.cfg = cfg
         self.dry_run = dry_run
@@ -817,7 +820,7 @@ class GDriveAPIUploader(_BaseUploader):
         self._credentials_factory = credentials_factory
         self._request_factory = request_factory
         self._sleep = sleep_fn
-        self.chunk_size = int(chunk_size)
+        self.chunk_size = resolved_chunk_size
         self.timeout_sec = float(timeout_sec)
         self._root_relpath = extract_remote_relpath(cfg.env.rclone_remote)
 
@@ -1526,7 +1529,38 @@ class GDriveAPIUploader(_BaseUploader):
 
     def upload_bytes(self, data: bytes | io.BytesIO, remote_path: str) -> int:
         """Upload in-memory bytes to Drive via resumable upload with size and MD5 verification."""
-        payload = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
+        if isinstance(data, io.BytesIO):
+            view = data.getbuffer()
+            try:
+                size_bytes = len(view)
+                expected_md5 = hashlib.md5(view).hexdigest()
+
+                if self.local_only:
+                    logger.info(
+                        "[local-only] Skipping Drive API upload (%.2f MB -> %s)",
+                        size_bytes / (1024**2),
+                        remote_path,
+                    )
+                    return size_bytes
+                if self.dry_run:
+                    logger.info(
+                        "[dry-run] Skipping Drive API upload (%.2f MB -> %s)",
+                        size_bytes / (1024**2),
+                        remote_path,
+                    )
+                    return size_bytes
+
+                self._upload_resumable(
+                    remote_path=remote_path,
+                    total_size=size_bytes,
+                    expected_md5=expected_md5,
+                    read_chunk=lambda off, length: bytes(view[off : off + length]),
+                )
+                return size_bytes
+            finally:
+                view.release()
+
+        payload = bytes(data)
         size_bytes = len(payload)
         expected_md5 = hashlib.md5(payload).hexdigest()
 

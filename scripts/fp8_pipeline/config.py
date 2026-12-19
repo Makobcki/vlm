@@ -51,6 +51,8 @@ class RuntimeConfig:
     compile_vae: bool = True
     compile_dino: bool = False
     compile_qwen: bool = False
+    dino_compile_mode: str = "default"
+    qwen_compile_mode: str = "default"
     cudnn_benchmark: bool = False
     qwen_quantization: str = "torchao_int8_wo"
     shard_min_mb: int = 256
@@ -186,6 +188,19 @@ class PipelineConfig:
         return {k: float(v) / total for k, v in weights.items() if float(v) > 0}
 
 
+_VALID_COMPILE_MODES = ("default", "reduce-overhead")
+
+
+def _parse_compile_mode(value: Any) -> str:
+    """Validate a `torch.compile` mode string for DINOv3 / Qwen (CUDA Graphs on or off)."""
+    mode = str(value).strip().lower()
+    if mode not in _VALID_COMPILE_MODES:
+        raise ValueError(
+            f"Unsupported compile mode {value!r}; expected one of {_VALID_COMPILE_MODES}."
+        )
+    return mode
+
+
 def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
     """Load pipeline configuration from YAML and apply .env / OS environment variables."""
     cfg_file = Path(config_path)
@@ -251,6 +266,8 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         compile_vae=bool(rt.get("compile_vae", True)),
         compile_dino=bool(rt.get("compile_dino", False)),
         compile_qwen=bool(rt.get("compile_qwen", False)),
+        dino_compile_mode=_parse_compile_mode(rt.get("dino_compile_mode", "default")),
+        qwen_compile_mode=_parse_compile_mode(rt.get("qwen_compile_mode", "default")),
         cudnn_benchmark=bool(rt.get("cudnn_benchmark", False)),
         qwen_quantization=qwen_quantization,
         shard_min_mb=shard_min_mb,

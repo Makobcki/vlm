@@ -2409,6 +2409,10 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.compile_vae is True
     assert cfg_a100.runtime.compile_dino is True
     assert cfg_a100.runtime.compile_qwen is True
+    assert cfg_a100.runtime.dino_compile_mode == "reduce-overhead"
+    assert cfg_a100.runtime.qwen_compile_mode == "reduce-overhead"
+    assert cfg_l4.runtime.dino_compile_mode == "default"
+    assert cfg_l4.runtime.qwen_compile_mode == "default"
     assert cfg_a100.runtime.cudnn_benchmark is True
     assert cfg_a100.runtime.upload_workers == 4
     assert cfg_a100.http_stream.chunk_size_bytes == 1_048_576

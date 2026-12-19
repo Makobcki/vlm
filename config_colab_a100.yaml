@@ -184,6 +184,9 @@ runtime:
   compile_vae: true
   compile_dino: true
   compile_qwen: true
+  # CUDA Graphs ("reduce-overhead") remove per-kernel Python launch cost; use "default" to disable.
+  dino_compile_mode: "reduce-overhead"
+  qwen_compile_mode: "reduce-overhead"
   cudnn_benchmark: true
   qwen_quantization: "none"
   # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)

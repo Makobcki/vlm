@@ -401,13 +401,13 @@ class UnifiedFP8Encoder:
                 if self.dino_backend == "timm":
                     self._dino_fn_compiled = torch.compile(
                         self.dino_model.forward_features,
-                        mode="reduce-overhead",
+                        mode=cfg.runtime.dino_compile_mode,
                         dynamic=False,
                     )
                 else:
                     compiled_dino_mod = torch.compile(
                         self.dino_model,
-                        mode="reduce-overhead",
+                        mode=cfg.runtime.dino_compile_mode,
                         dynamic=False,
                     )
                     self._dino_fn_compiled = lambda x, _m=compiled_dino_mod: (
@@ -444,6 +444,14 @@ class UnifiedFP8Encoder:
             gc.collect()
         self.lm = lm.to(self.device)
         self.text_quant_mode = _apply_weight_only_quant(self.lm, quant_mode, self.device)
+        fla_installed = importlib.util.find_spec("fla") is not None
+        logger.info(
+            "Qwen3.5 GatedDeltaNet backend: flash-linear-attention installed=%s, "
+            "dino_compile_mode=%s, qwen_compile_mode=%s",
+            fla_installed,
+            cfg.runtime.dino_compile_mode,
+            cfg.runtime.qwen_compile_mode,
+        )
         if self.device == "cuda":
             _maybe_patch_qwen35_single_chunk_gdr()
         self._lm_eager = self.lm
@@ -455,7 +463,7 @@ class UnifiedFP8Encoder:
                 )
                 self._lm_compiled = torch.compile(
                     self._lm_eager,
-                    mode="reduce-overhead",
+                    mode=cfg.runtime.qwen_compile_mode,
                     dynamic=False,
                 )
                 self.qwen_compiled = True

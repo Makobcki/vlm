@@ -51,6 +51,18 @@ float rel_l2_error(const std::vector<float>& a, const std::vector<float>& b) {
     return static_cast<float>(std::sqrt(num / std::max(den, 1e-12)));
 }
 
+float max_abs_diff_bf16(const std::vector<bf16>& a, const std::vector<bf16>& b) {
+    require(a.size() == b.size(), "max_abs_diff_bf16 size mismatch");
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        float fa = bf16_to_f32(a[i]);
+        float fb = bf16_to_f32(b[i]);
+        require(std::isfinite(fa) && std::isfinite(fb), "Non-finite BF16 value in sampler output");
+        m = std::max(m, std::fabs(fa - fb));
+    }
+    return m;
+}
+
 // ----------------------------------------------------------------------------
 // Test 1: Blackwell sm_120f MXFP8 PTX & cuBLASLt BF16/FP8/MXFP8 GEMM parity
 // ----------------------------------------------------------------------------
@@ -306,6 +318,113 @@ void test_kernel_numerical_parity(CudaContext& ctx) {
                 edV);
     require(eO < 1e-2f && edQ < 2e-2f && edK < 2e-2f && edV < 2e-2f,
             "FlashAttention sm_120f fwd/bwd parity failed");
+
+    // 3a-fp8. Blackwell sm_120f FP8 E4M3 FlashAttention + qk_rmsnorm_3d_mrope_fp8_fwd parity
+    //         (includes multi-tile unmasked visual path + masked text prefix + pad isolation)
+    {
+        const int Bf = 1, Hf = 2, Df = 64, Lf = 20, H32f = 12, W32f = 12;
+        const int N_tot_f = Lf + H32f * W32f;  // 164 tokens -> 3 tiles (masked + unmasked + tail)
+        const int D_mod = Hf * Df;
+        auto hqkv = make_rand_bf16(Bf * N_tot_f * 3 * D_mod, 351, 0.6f);
+        auto hqw = make_rand_bf16(D_mod, 352, 0.8f);
+        auto hkw = make_rand_bf16(D_mod, 353, 0.8f);
+        std::vector<uint8_t> hmask_f(Lf, 1);
+        for (int i = 13; i < Lf; ++i) hmask_f[i] = 0;  // 7 padded text tokens
+        // Put huge garbage in padded slots to verify strict pad isolation in FP8 tile scales
+        for (int i = 13; i < Lf; ++i) {
+            for (int c = 0; c < 3 * D_mod; ++c) hqkv[i * 3 * D_mod + c] = f32_to_bf16(64.0f);
+        }
+
+        DeviceBuffer<bf16> dqkv, dqw, dkw, dQ_b, dK_b, dV_b, dO_b, dO_fp8;
+        DeviceBuffer<float> dqr(Bf * N_tot_f * Hf), dkr(Bf * N_tot_f * Hf),
+            dlse_b(Bf * Hf * N_tot_f);
+        DeviceBuffer<uint8_t> dmask_f;
+        dqkv.copy_from_host(hqkv.data(), hqkv.size(), ctx.stream);
+        dqw.copy_from_host(hqw.data(), hqw.size(), ctx.stream);
+        dkw.copy_from_host(hkw.data(), hkw.size(), ctx.stream);
+        dmask_f.copy_from_host(hmask_f.data(), Lf, ctx.stream);
+        dQ_b.resize(Bf * N_tot_f * D_mod);
+        dK_b.resize(Bf * N_tot_f * D_mod);
+        dV_b.resize(Bf * N_tot_f * D_mod);
+        dO_b.resize(Bf * N_tot_f * D_mod);
+        dO_fp8.resize(Bf * N_tot_f * D_mod);
+
+        qk_rmsnorm_3d_mrope_fwd(ctx, dqkv.data(), dqw.data(), dkw.data(), dmask_f.data(),
+                                dQ_b.data(), dK_b.data(), dV_b.data(), dqr.data(), dkr.data(), Bf,
+                                Lf, H32f, W32f, Hf, RopeScalingMode::NTK, 16, 10000.0f);
+        flash_attn_sm120f_fwd(ctx, dQ_b.data(), dK_b.data(), dV_b.data(), dmask_f.data(),
+                              dO_b.data(), dlse_b.data(), Bf, N_tot_f, Lf, Hf, Df, scale);
+
+        int num_tiles_f = (N_tot_f + 63) / 64;
+        size_t qkv_fp8_n = static_cast<size_t>(Bf) * Hf * num_tiles_f * 64ULL * 64ULL;
+        size_t sc_n = static_cast<size_t>(Bf) * Hf * num_tiles_f;
+        DeviceBuffer<fp8_e4m3> dQ8(qkv_fp8_n), dK8(qkv_fp8_n), dV8T(qkv_fp8_n);
+        DeviceBuffer<float> dsc(3 * sc_n);
+        qk_rmsnorm_3d_mrope_fp8_fwd(ctx, dqkv.data(), dqw.data(), dkw.data(), dmask_f.data(),
+                                    dQ8.data(), dK8.data(), dV8T.data(), dsc.data(),
+                                    dsc.data() + sc_n, dsc.data() + 2 * sc_n, Bf, Lf, H32f, W32f,
+                                    Hf, RopeScalingMode::NTK, 16, 10000.0f);
+        flash_attn_sm120f_fp8_fwd(ctx, dQ8.data(), dK8.data(), dV8T.data(), dsc.data(),
+                                  dsc.data() + sc_n, dsc.data() + 2 * sc_n, dmask_f.data(),
+                                  dO_fp8.data(), nullptr, nullptr, nullptr, Bf, N_tot_f, Lf, Hf, Df,
+                                  scale);
+
+        std::vector<bf16> hO_b(Bf * N_tot_f * D_mod), hO_f8(Bf * N_tot_f * D_mod);
+        dO_b.copy_to_host(hO_b.data(), hO_b.size(), ctx.stream);
+        dO_fp8.copy_to_host(hO_f8.data(), hO_f8.size(), ctx.stream);
+        ctx.sync();
+        std::vector<float> fO_b(hO_b.size()), fO_f8(hO_f8.size());
+        for (size_t i = 0; i < hO_b.size(); ++i) {
+            fO_b[i] = bf16_to_f32(hO_b[i]);
+            fO_f8[i] = bf16_to_f32(hO_f8[i]);
+        }
+        // Check pad outputs are identically 0.0
+        for (int i = 13; i < Lf; ++i) {
+            for (int c = 0; c < D_mod; ++c) {
+                require(fO_f8[i * D_mod + c] == 0.0f, "FP8 FlashAttn leaked non-zero in pad slot");
+            }
+        }
+        float eO_fp8 = rel_l2_error(fO_f8, fO_b);
+        std::printf("  [FlashAttn sm_120f FP8 E4M3] rel_err vs BF16=%.4f\n", eO_fp8);
+        require(eO_fp8 < 6e-2f, "FlashAttention sm_120f FP8 E4M3 parity failed");
+    }
+
+    // 3b-vec2. Depthwise 7x7 Conv2d vec2 (C=64) parity vs CPU reference
+    {
+        const int H2 = 16, W2 = 16, C2 = 64;
+        auto hx2 = make_rand_bf16(H2 * W2 * C2, 361, 0.5f);
+        auto hw2 = make_rand_bf16(C2 * 49, 362, 0.3f);
+        DeviceBuffer<bf16> dx2, dw2, dy2(hx2.size());
+        dx2.copy_from_host(hx2.data(), hx2.size(), ctx.stream);
+        dw2.copy_from_host(hw2.data(), hw2.size(), ctx.stream);
+        depthwise_conv7x7_nhwc_fwd(ctx, dx2.data(), dw2.data(), dy2.data(), 1, H2, W2, C2);
+        std::vector<bf16> gy2(hx2.size());
+        dy2.copy_to_host(gy2.data(), gy2.size(), ctx.stream);
+        ctx.sync();
+        std::vector<float> ry2(hx2.size(), 0.0f), fy2(hx2.size(), 0.0f);
+        for (int y = 0; y < H2; ++y) {
+            for (int x = 0; x < W2; ++x) {
+                for (int c = 0; c < C2; ++c) {
+                    float acc = 0.0f;
+                    for (int ky = -3; ky <= 3; ++ky) {
+                        int iy = y + ky;
+                        if (iy < 0 || iy >= H2) continue;
+                        for (int kx = -3; kx <= 3; ++kx) {
+                            int ix = x + kx;
+                            if (ix < 0 || ix >= W2) continue;
+                            acc += bf16_to_f32(hx2[(iy * W2 + ix) * C2 + c]) *
+                                   bf16_to_f32(hw2[c * 49 + (ky + 3) * 7 + (kx + 3)]);
+                        }
+                    }
+                    ry2[(y * W2 + x) * C2 + c] = acc;
+                    fy2[(y * W2 + x) * C2 + c] = bf16_to_f32(gy2[(y * W2 + x) * C2 + c]);
+                }
+            }
+        }
+        float e_dw2 = rel_l2_error(fy2, ry2);
+        std::printf("  [DWConv7x7 vec2 C=64] rel_err=%.4f\n", e_dw2);
+        require(e_dw2 < 1e-2f, "DWConv7x7 vec2 C=64 parity failed");
+    }
 
     // 3b. Depthwise 7x7 Conv2d fwd + bwd vs CPU reference
     const int Hc = 8, Wc = 8, Cc = 16;
@@ -660,6 +779,126 @@ void test_training_and_full_1024_smoke(CudaContext& ctx) {
     std::printf("[PASS] Test 7: Training convergence & Full 390.2M 1024x1024 GPU execution\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: CUDA Graph Euler RF sampler determinism, prompt update & invalidation
+// ----------------------------------------------------------------------------
+void test_cuda_graph_sampler(CudaContext& ctx) {
+    for (PrecisionMode pm : {PrecisionMode::FP8_DYNAMIC, PrecisionMode::MXFP8_SM120F}) {
+        UDiTConfig cfg = UDiTConfig::micro_test(false);
+        cfg.precision = pm;
+        // Align dims to 128 so MXFP8 fused paths are exercised too
+        cfg.d_model = 256;
+        cfg.n_heads = 4;
+        cfg.d_ffn = 512;
+        cfg.c_conv = 128;
+        cfg.d_txt = 256;
+        cfg.max_text_len = 64;
+
+        UDiTModel model(ctx, cfg, false, false);
+        // Perturb zero-init output/alpha parameters so v_pred depends non-trivially on prompt
+        for (auto& p : model.params()) {
+            if (p->is_zero_init) {
+                auto h = make_rand_bf16(p->numel, 900 + static_cast<uint32_t>(p->numel), 0.15f);
+                p->data.copy_from_host(h.data(), h.size(), ctx.stream);
+            }
+        }
+        model.evict_weight_cache();
+        ctx.sync();
+
+        UDiTTrainer trainer(model);
+        const int B = 1, L = 64, H = 256, W = 256;  // N_img = 64, N_tot = 128 (MXFP8-aligned)
+        const size_t lat_n = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
+        const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
+
+        auto h_noise = make_rand_bf16(lat_n, 910, 0.8f);
+        auto h_txt1 = make_rand_bf16(txt_n, 911, 0.5f);
+        auto h_txt2 = make_rand_bf16(txt_n, 912, 0.5f);
+        auto h_txt_u = make_rand_bf16(txt_n, 913, 0.0f);
+        std::vector<uint8_t> h_mask1(B * L, 1);
+        std::vector<uint8_t> h_mask_u(B * L, 0);
+
+        DeviceBuffer<bf16> d_noise, d_txt1, d_txt2, d_txt_u, d_lat;
+        DeviceBuffer<uint8_t> d_mask1, d_mask_u;
+        d_noise.copy_from_host(h_noise.data(), lat_n, ctx.stream);
+        d_txt1.copy_from_host(h_txt1.data(), txt_n, ctx.stream);
+        d_txt2.copy_from_host(h_txt2.data(), txt_n, ctx.stream);
+        d_txt_u.copy_from_host(h_txt_u.data(), txt_n, ctx.stream);
+        d_mask1.copy_from_host(h_mask1.data(), h_mask1.size(), ctx.stream);
+        d_mask_u.copy_from_host(h_mask_u.data(), h_mask_u.size(), ctx.stream);
+        ctx.sync();
+
+        auto read_lat = [&]() {
+            std::vector<bf16> out(lat_n);
+            d_lat.copy_to_host(out.data(), lat_n, ctx.stream);
+            ctx.sync();
+            return out;
+        };
+
+        // Warmup 1 step (populates caches + captures graph)
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), nullptr, nullptr, B, L, H, W, 1,
+                                3.0f, 1.0f, d_lat, d_noise.data());
+
+        // 4-NFE replay #1 and #2 with identical noise + prompt -> exact bit equality
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), nullptr, nullptr, B, L, H, W, 4,
+                                3.0f, 1.0f, d_lat, d_noise.data());
+        auto lat_p1_a = read_lat();
+
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), nullptr, nullptr, B, L, H, W, 4,
+                                3.0f, 1.0f, d_lat, d_noise.data());
+        auto lat_p1_b = read_lat();
+        float diff_repeat = max_abs_diff_bf16(lat_p1_a, lat_p1_b);
+        require(diff_repeat == 0.0f, "CUDA Graph repeated 4-NFE sample must be bit-identical");
+
+        // Different prompt (same buffer pointer via copy!) must NOT hit stale prompt cache
+        d_txt1.copy_from_host(h_txt2.data(), txt_n, ctx.stream);
+        ctx.sync();
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), nullptr, nullptr, B, L, H, W, 4,
+                                3.0f, 1.0f, d_lat, d_noise.data());
+        auto lat_p2 = read_lat();
+        float diff_prompt = max_abs_diff_bf16(lat_p1_a, lat_p2);
+        require(diff_prompt > 1e-4f, "CUDA Graph sampler returned stale output for updated prompt");
+
+        // Restore prompt 1, evict weight cache & run a different-resolution forward -> graph must
+        // invalidate cleanly and reproduce lat_p1_a identically
+        d_txt1.copy_from_host(h_txt1.data(), txt_n, ctx.stream);
+        model.evict_weight_cache();
+        {
+            ForwardOutputs tmp_out;
+            auto h_x_alt = make_rand_bf16(static_cast<size_t>(cfg.latent_channels) * 16 * 16, 920,
+                                          0.3f);
+            std::vector<float> h_t_alt = {0.5f};
+            DeviceBuffer<bf16> d_x_alt;
+            DeviceBuffer<float> d_t_alt;
+            d_x_alt.copy_from_host(h_x_alt.data(), h_x_alt.size(), ctx.stream);
+            d_t_alt.copy_from_host(h_t_alt.data(), 1, ctx.stream);
+            model.forward(d_x_alt.data(), d_t_alt.data(), d_txt1.data(), d_mask1.data(), 1, L, 128,
+                          128, tmp_out, false, false, false, false);
+        }
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), nullptr, nullptr, B, L, H, W, 4,
+                                3.0f, 1.0f, d_lat, d_noise.data());
+        auto lat_p1_after = read_lat();
+        float diff_after = max_abs_diff_bf16(lat_p1_a, lat_p1_after);
+        require(diff_after == 0.0f, "CUDA Graph sampler mismatch after eviction + resolution switch");
+
+        // CFG path (cfg_scale = 4.0f): warmup + 2 replays must match identically and differ from CFG=1
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), d_txt_u.data(), d_mask_u.data(), B,
+                                L, H, W, 1, 3.0f, 4.0f, d_lat, d_noise.data());
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), d_txt_u.data(), d_mask_u.data(), B,
+                                L, H, W, 4, 3.0f, 4.0f, d_lat, d_noise.data());
+        auto lat_cfg_a = read_lat();
+        trainer.sample_euler_rf(d_txt1.data(), d_mask1.data(), d_txt_u.data(), d_mask_u.data(), B,
+                                L, H, W, 4, 3.0f, 4.0f, d_lat, d_noise.data());
+        auto lat_cfg_b = read_lat();
+        require(max_abs_diff_bf16(lat_cfg_a, lat_cfg_b) == 0.0f,
+                "CUDA Graph CFG 4-NFE repeat must be bit-identical");
+        require(max_abs_diff_bf16(lat_cfg_a, lat_p1_a) > 1e-4f,
+                "CFG=4.0 output must differ from CFG=1.0 output");
+    }
+
+    std::printf(
+        "[PASS] Test 8: CUDA Graph sampler determinism, prompt update, CFG & cache invalidation\n");
+}
+
 }  // namespace
 
 int main() {
@@ -675,8 +914,9 @@ int main() {
         test_pad_isolation_and_empty_cfg(ctx);
         test_aspect_ratios_and_looped_v11(ctx);
         test_training_and_full_1024_smoke(ctx);
+        test_cuda_graph_sampler(ctx);
 
-        std::printf("=== ALL 7 CUDA VERIFICATION TESTS PASSED ===\n");
+        std::printf("=== ALL 8 CUDA VERIFICATION TESTS PASSED ===\n");
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FATAL: " << e.what() << "\n";

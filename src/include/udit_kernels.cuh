@@ -24,6 +24,23 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
                      int weight_cache_override = -1);
 
 /**
+ * @brief MXFP8 linear forward when activation X is already quantized & 128x4 swizzled
+ *        (e.g. produced directly by fused norm/activation+MXFP8 kernels).
+ */
+void gemm_linear_fwd_mxfp8_prequant(CudaContext& ctx, const fp8_e4m3* X_fp8, const uint8_t* sf_X,
+                                    const bf16* W, const bf16* bias_opt, bf16* Y, int M, int N,
+                                    int K, int weight_cache_override = -1);
+
+/**
+ * @brief FP8_DYNAMIC linear forward when activation X's tensor amax was already computed
+ *        into `amax_x_slot` by a preceding fused kernel (skips reduce_amax_bf16_kernel).
+ *        Zeroes `next_amax_zero_opt` (if non-null) inside quantize_bf16_to_fp8_kernel.
+ */
+void gemm_linear_fwd_fp8_with_amax(CudaContext& ctx, const bf16* X, const float* amax_x_slot,
+                                   float* next_amax_zero_opt, const bf16* W, const bf16* bias_opt,
+                                   bf16* Y, int M, int N, int K, int weight_cache_override = -1);
+
+/**
  * @brief Row-major linear backward:
  *        dX[M, K] = dY[M, N] * W[N, K] (if dX != nullptr)
  *        dW[N, K] (+)= dY[M, N]^T * X[M, K] (if dW != nullptr)
@@ -78,7 +95,8 @@ void mxfp8_sm120f_ptx_gemm_f32(CudaContext& ctx, const bf16* A_bf16, const bf16*
 // 2. Norms, AdaLN-Single, 3D-mRoPE, SwiGLU, Residuals, Masked Attention Pooling
 // ============================================================================
 
-void sinusoidal_timestep_256_fwd(CudaContext& ctx, const float* t, bf16* out, int B, int dim);
+void sinusoidal_timestep_256_fwd(CudaContext& ctx, const float* t, bf16* out, int B, int dim,
+                                 float* zero_two_slots = nullptr);
 
 void add_bf16(CudaContext& ctx, const bf16* a, const bf16* b, bf16* out, size_t n);
 void add_inplace_bf16(CudaContext& ctx, bf16* dst, const bf16* src, size_t n);
@@ -95,7 +113,37 @@ void rmsnorm_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* we
  */
 void rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf16* w, const bf16* global_mod,
                        const bf16* table_mod, int mod_stride, int g_slot, int b_slot, bf16* y,
-                       float* rstd, int B, int T, int D, float eps = 1e-6f);
+                       float* rstd, int B, int T, int D, float eps = 1e-6f,
+                       float* out_amax_opt = nullptr);
+
+/**
+ * @brief Fused RMSNorm + AdaLN-Single directly outputting MXFP8 E4M3 + 128x4 swizzled UE8M0
+ *        scales (eliminates BF16 intermediate write/read and standalone quantize_mxfp8 launch).
+ */
+void rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* x, const bf16* w,
+                             const bf16* global_mod, const bf16* table_mod, int mod_stride,
+                             int g_slot, int b_slot, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T,
+                             int D, float eps = 1e-6f);
+
+/**
+ * @brief Fused U-Skip injection + RMSNorm + AdaLN-Single:
+ *        x_out = prev + gate * skip (on visual slice if visual_only),
+ *        y_out = rmsnorm_adaln(x_out, ...) with optional tensor amax tracking.
+ */
+void uskip_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip, const bf16* gate,
+                             const bf16* w, const bf16* global_mod, const bf16* table_mod,
+                             int mod_stride, int g_slot, int b_slot, bf16* x_out, bf16* y_out,
+                             float* rstd, int B, int L, int N_img, int D, bool visual_only,
+                             float eps = 1e-6f, float* out_amax_opt = nullptr);
+
+/**
+ * @brief Fused U-Skip injection + RMSNorm + AdaLN-Single directly outputting MXFP8 + swizzled scales.
+ */
+void uskip_rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip,
+                                   const bf16* gate, const bf16* w, const bf16* global_mod,
+                                   const bf16* table_mod, int mod_stride, int g_slot, int b_slot,
+                                   bf16* x_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int L,
+                                   int N_img, int D, bool visual_only, float eps = 1e-6f);
 
 void rmsnorm_adaln_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* w,
                        const bf16* global_mod, const bf16* table_mod, const float* rstd,
@@ -120,7 +168,17 @@ void gated_residual_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf1
                                       const bf16* norm_global_mod, const bf16* norm_table_mod,
                                       int norm_mod_stride, int g_slot, int b_slot, bf16* res_out,
                                       bf16* norm_out, float* rstd, int B, int T, int D,
-                                      float eps = 1e-6f);
+                                      float eps = 1e-6f, float* out_amax_opt = nullptr);
+
+/**
+ * @brief Fused gated residual (BF16) + RMSNorm + AdaLN-Single directly outputting MXFP8 + scales.
+ */
+void gated_residual_rmsnorm_adaln_mxfp8_fwd(
+    CudaContext& ctx, const bf16* x, const bf16* h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* norm_w,
+    const bf16* norm_global_mod, const bf16* norm_table_mod, int norm_mod_stride, int g_slot,
+    int b_slot, bf16* res_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T, int D,
+    float eps = 1e-6f);
 
 void gated_residual_bwd(CudaContext& ctx, const bf16* dout, const bf16* h, const bf16* global_mod,
                         const bf16* table_mod, int mod_stride, int a_slot, bf16* dx, bf16* dh,
@@ -157,6 +215,19 @@ void qk_rmsnorm_3d_mrope_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_no
                              float theta, bool is_1d_text_only = false,
                              const float* cos_sin_cache = nullptr);
 
+/**
+ * @brief Fused QK-RMSNorm + 3D-mRoPE directly outputting head-contiguous per-64-tile quantized
+ *        FP8 E4M3 Q, K, and k_perm-transposed V_T plus per-tile scales for sm_120f FP8 FlashAttn.
+ *        Padded text tokens (mask == 0) are zeroed and excluded from tile amax (exact isolation).
+ */
+void qk_rmsnorm_3d_mrope_fp8_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_norm_w,
+                                 const bf16* k_norm_w, const uint8_t* text_mask, fp8_e4m3* Q_fp8,
+                                 fp8_e4m3* K_fp8, fp8_e4m3* V_fp8_T, float* q_scales,
+                                 float* k_scales, float* v_scales, int B, int L, int H_32, int W_32,
+                                 int H, RopeScalingMode rope_mode, int base_grid, float theta,
+                                 bool is_1d_text_only = false,
+                                 const float* cos_sin_cache = nullptr);
+
 void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, const bf16* dV,
                              const bf16* qkv, const bf16* q_norm_w, const bf16* k_norm_w,
                              const float* q_rstd, const float* k_rstd, const uint8_t* text_mask,
@@ -165,14 +236,19 @@ void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, c
                              bool is_1d_text_only = false,
                              const float* cos_sin_cache = nullptr);
 
-void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int d_ffn);
+void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int d_ffn,
+                float* out_amax_opt = nullptr);
+void swiglu_mxfp8_fwd(CudaContext& ctx, const bf16* gate_up, fp8_e4m3* q_out, uint8_t* sf_out,
+                      int rows, int d_ffn);
 void swiglu_bwd(CudaContext& ctx, const bf16* dout, const bf16* gate_up, bf16* dgate_up, int rows,
                 int d_ffn);
 
 void silu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n);
 void silu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t n);
 
-void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n);
+void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n, float* out_amax_opt = nullptr);
+void gelu_mxfp8_fwd(CudaContext& ctx, const bf16* x, fp8_e4m3* q_out, uint8_t* sf_out, int rows,
+                    int K);
 void gelu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t n);
 
 /**
@@ -196,6 +272,18 @@ void masked_attn_pool_bwd(CudaContext& ctx, const bf16* dpooled, const bf16* x_n
 void flash_attn_sm120f_fwd(CudaContext& ctx, const bf16* Q, const bf16* K, const bf16* V,
                            const uint8_t* text_mask, bf16* O, float* lse, int B, int N_tot, int L,
                            int H, int d_head, float softmax_scale);
+
+/**
+ * @brief Blackwell sm_120f FP8 E4M3 FlashAttention forward (mma.sync.aligned.m16n8k32.e4m3).
+ *        Supports direct BF16 output, BF16 + tensor amax (FP8_DYNAMIC), or direct MXFP8 output
+ *        (q_out + sf_out) to fuse out post-attention quantization.
+ */
+void flash_attn_sm120f_fp8_fwd(CudaContext& ctx, const fp8_e4m3* Q_fp8, const fp8_e4m3* K_fp8,
+                               const fp8_e4m3* V_fp8_T, const float* q_scales,
+                               const float* k_scales, const float* v_scales,
+                               const uint8_t* text_mask, bf16* O_bf16_opt, float* out_amax_opt,
+                               fp8_e4m3* O_mxfp8_opt, uint8_t* sf_mxfp8_opt, int B, int N_tot,
+                               int L, int H, int d_head, float softmax_scale);
 
 void flash_attn_sm120f_bwd(CudaContext& ctx, const bf16* Q, const bf16* K, const bf16* V,
                            const bf16* O, const bf16* dO, const float* lse,

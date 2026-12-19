@@ -106,7 +106,23 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::high_resolution_clock::now();
         double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        double gmac_step = (L <= 128) ? rep.gmac_1024_l128 : rep.gmac_1024_l256;
+        double D = cfg.d_model;
+        double C = cfg.c_conv;
+        double C_mid = C * cfg.conv_expansion;
+        double C_patch = 4.0 * cfg.latent_channels;
+        double FFN = cfg.d_ffn;
+        double N_16 = static_cast<double>(H / 16) * static_cast<double>(W / 16);
+        double N_32 = static_cast<double>(H / 32) * static_cast<double>(W / 32);
+        double N_tot = static_cast<double>(L) + N_32;
+        double eff_dit = static_cast<double>(model.last_effective_dit_passes());
+        double mac = 0.0;
+        mac += 2.0 * (C_patch * C * 9.0) * N_16;
+        mac += (C * D * 4.0) * N_32 + (D * 4.0 * C) * N_32 + (2.0 * C * C) * N_16;
+        mac += (cfg.n_enc_conv + cfg.n_dec_conv) * (C * 49.0 + 2.0 * C * C_mid) * N_16;
+        mac += eff_dit * ((4.0 * D * D + 3.0 * D * FFN) * N_tot + 2.0 * N_tot * N_tot * D);
+        mac += (cfg.d_txt * D + D * cfg.n_heads) * L + D * D;
+        mac += cfg.n_text_refiner * ((4.0 * D * D + 3.0 * D * FFN) * L + 2.0 * L * L * D);
+        double gmac_step = mac * 1e-9;
         std::printf("U-DiT-0.4B Inference (%s, sm_%d%d, %s)\n", ctx.props.name, ctx.props.major,
                     ctx.props.minor, prec.c_str());
         std::printf("  Backbone params : %.2fM (effective DiT blocks: %d)\n",

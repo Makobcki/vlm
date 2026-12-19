@@ -81,6 +81,10 @@ struct TransformerBlockAct {
     DeviceBuffer<bf16> Q;
     DeviceBuffer<bf16> K;
     DeviceBuffer<bf16> V;
+    DeviceBuffer<fp8_e4m3> Q_fp8;
+    DeviceBuffer<fp8_e4m3> K_fp8;
+    DeviceBuffer<fp8_e4m3> V_fp8_T;
+    DeviceBuffer<float> qkv_fp8_scales;
     DeviceBuffer<float> q_rstd;
     DeviceBuffer<float> k_rstd;
     DeviceBuffer<bf16> attn_out;
@@ -146,8 +150,21 @@ public:
                  bool run_disc = false, bool stop_after_dit = false,
                  bool reuse_text_cache = false);
 
+    /**
+     * @brief Precompute timestep-invariant text projection, attention pooler, pool MLP,
+     *        and 1D/3D-mRoPE cos/sin tables once per prompt before a multi-NFE sampling loop.
+     */
+    void prepare_text_cache(const bf16* txt_hidden, const uint8_t* text_mask, int B, int L, int H,
+                            int W, ForwardOutputs& out);
+
     /** @brief Invalidate cached timestep-invariant text projection & pooling outputs. */
-    void invalidate_text_cache() { txt_cache_valid_ = false; }
+    void invalidate_text_cache() {
+        txt_cache_valid_ = false;
+        rope_dit_cache_valid_ = false;
+    }
+
+    /** @brief Monotonic epoch bumped on weight updates, evictions, or activation reallocations. */
+    uint64_t graph_epoch() const { return model_graph_epoch_; }
 
     /**
      * @brief Full reverse-mode autodiff accumulating gradients into all trainable parameters.
@@ -196,7 +213,10 @@ private:
                                TransformerBlockAct& act, int B, int L, int H_32, int W_32,
                                bool is_1d_text_only, bool save_act,
                                const float* cos_sin_cache = nullptr,
-                               bool skip_final_residual = false);
+                               bool skip_final_residual = false,
+                               const bf16* uskip_skip = nullptr,
+                               const bf16* uskip_gate = nullptr,
+                               bf16* uskip_x_out = nullptr);
 
     void transformer_block_bwd(const TransformerBlockParams& p, const bf16* dx_out,
                                const bf16* adaln_mod, const uint8_t* text_mask,
@@ -353,12 +373,16 @@ private:
     std::thread ema_cpu_thread_;
     int ema_steps_since_update_ = 0;
 
-    // Text conditioning cache for multi-NFE inference (avoids recomputing text proj/pool/refiner)
+    // Text conditioning & 3D-mRoPE caches for multi-NFE inference
     bool txt_cache_valid_ = false;
     const bf16* txt_cache_ptr_ = nullptr;
     const uint8_t* txt_cache_mask_ptr_ = nullptr;
     int txt_cache_B_ = 0;
     int txt_cache_L_ = 0;
+    bool rope_dit_cache_valid_ = false;
+    int rope_dit_cache_H32_ = 0;
+    int rope_dit_cache_W32_ = 0;
+    mutable uint64_t model_graph_epoch_ = 0;
 
     DeviceBuffer<bf16> act_z_final_, act_img_out32_;
     DeviceBuffer<bf16> act_up_conv_, act_up_shuf_, act_skip_cat_, act_skip_norm_, act_skip_out_;

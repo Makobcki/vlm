@@ -447,6 +447,127 @@ __global__ void dwconv7x7_nhwc_tiled_kernel(const bf16* __restrict__ in,
     }
 }
 
+/**
+ * @brief Vectorized 2-channel (BF16x2) + 2-row sliding-window Depthwise 7x7 Conv2d forward.
+ *        TILE_H=8, TILE_W=8, TILE_C=64 (32 bf162), Block (32, 4) = 128 threads.
+ *        Shares 6/7 SMEM input rows between py0 and py1 and uses 32-bit LDS/STG (~3.5x fewer LSU ops).
+ */
+__global__ void dwconv7x7_nhwc_vec2_fwd_kernel(const bf16* __restrict__ in,
+                                               const bf16* __restrict__ w, bf16* __restrict__ out,
+                                               int B, int H, int W, int C) {
+    __shared__ alignas(16) __nv_bfloat162 s_in[14][14][32];
+    __shared__ alignas(16) __nv_bfloat162 s_w[49][32];
+
+    int tc = threadIdx.x;  // 0..31 -> 2 channels (c0 + 2*tc, c0 + 2*tc + 1)
+    int ty = threadIdx.y;  // 0..3  -> 2 output rows (py0 = tile_y0 + 2*ty, py1 = py0 + 1)
+    int tid = ty * 32 + tc;
+
+    int c0 = blockIdx.x * 64;
+    int tile_x0 = blockIdx.y * 8;
+    int tiles_h = (H + 7) >> 3;
+    int total_bh_tiles = B * tiles_h;
+
+    for (int idx = tid; idx < 49 * 32; idx += 128) {
+        int k = idx >> 5;
+        int p = idx & 31;
+        int c_even = c0 + (p << 1);
+        bf16 w0 = w[static_cast<size_t>(c_even) * 49 + k];
+        bf16 w1 = w[static_cast<size_t>(c_even + 1) * 49 + k];
+        s_w[k][p] = __halves2bfloat162(w0, w1);
+    }
+
+    for (int bz = blockIdx.z; bz < total_bh_tiles; bz += gridDim.z) {
+        int b = bz / tiles_h;
+        int tile_y0 = (bz - b * tiles_h) * 8;
+
+        for (int idx = tid; idx < 196 * 8; idx += 128) {
+            int pix = idx >> 3;
+            int v = idx & 7;
+            int sy = pix / 14;
+            int sx = pix - sy * 14;
+            int iy = tile_y0 - 3 + sy;
+            int ix = tile_x0 - 3 + sx;
+            uint4 val = make_uint4(0U, 0U, 0U, 0U);
+            if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
+                size_t off =
+                    ((static_cast<size_t>(b) * H + iy) * W + ix) * C + c0 + (v << 3);
+                val = *reinterpret_cast<const uint4*>(in + off);
+            }
+            *reinterpret_cast<uint4*>(&s_in[sy][sx][v << 2]) = val;
+        }
+        __syncthreads();
+
+        int py0 = tile_y0 + (ty << 1);
+        int py1 = py0 + 1;
+        if (py0 < H) {
+            float acc0x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float acc0y[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float acc1x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float acc1y[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int sy = (ty << 1) + r;
+                float rx[14], ry[14];
+#pragma unroll
+                for (int sx = 0; sx < 14; ++sx) {
+                    float2 f = __bfloat1622float2(s_in[sy][sx][tc]);
+                    rx[sx] = f.x;
+                    ry[sx] = f.y;
+                }
+                if (r < 7) {
+#pragma unroll
+                    for (int kx = 0; kx < 7; ++kx) {
+                        float2 wf = __bfloat1622float2(s_w[r * 7 + kx][tc]);
+#pragma unroll
+                        for (int ox = 0; ox < 8; ++ox) {
+                            acc0x[ox] = fmaf(rx[ox + kx], wf.x, acc0x[ox]);
+                            acc0y[ox] = fmaf(ry[ox + kx], wf.y, acc0y[ox]);
+                        }
+                    }
+                }
+                if (r > 0 && py1 < H) {
+                    int ky1 = r - 1;
+#pragma unroll
+                    for (int kx = 0; kx < 7; ++kx) {
+                        float2 wf = __bfloat1622float2(s_w[ky1 * 7 + kx][tc]);
+#pragma unroll
+                        for (int ox = 0; ox < 8; ++ox) {
+                            acc1x[ox] = fmaf(rx[ox + kx], wf.x, acc1x[ox]);
+                            acc1y[ox] = fmaf(ry[ox + kx], wf.y, acc1y[ox]);
+                        }
+                    }
+                }
+            }
+
+            size_t row0_base = (static_cast<size_t>(b) * H + py0) * W * C + c0 + (tc << 1);
+#pragma unroll
+            for (int ox = 0; ox < 8; ++ox) {
+                int px = tile_x0 + ox;
+                if (px < W) {
+                    *reinterpret_cast<__nv_bfloat162*>(
+                        out + row0_base + static_cast<size_t>(px) * C) =
+                        __floats2bfloat162_rn(acc0x[ox], acc0y[ox]);
+                }
+            }
+            if (py1 < H) {
+                size_t row1_base = (static_cast<size_t>(b) * H + py1) * W * C + c0 + (tc << 1);
+#pragma unroll
+                for (int ox = 0; ox < 8; ++ox) {
+                    int px = tile_x0 + ox;
+                    if (px < W) {
+                        *reinterpret_cast<__nv_bfloat162*>(
+                            out + row1_base + static_cast<size_t>(px) * C) =
+                            __floats2bfloat162_rn(acc1x[ox], acc1y[ox]);
+                    }
+                }
+            }
+        }
+
+        if (bz + static_cast<int>(gridDim.z) < total_bh_tiles) __syncthreads();
+    }
+}
+
 template <bool VEC8>
 __global__ void dwconv7x7_nhwc_bwd_weight_tiled_kernel(const bf16* __restrict__ dy,
                                                        const bf16* __restrict__ x,
@@ -1162,6 +1283,14 @@ void depthwise_conv7x7_nhwc_fwd(CudaContext& ctx, const bf16* x, const bf16* w, 
                                 int H, int W, int C) {
     if (B <= 0 || H <= 0 || W <= 0 || C <= 0) return;
     int tiles_h = (H + 7) >> 3;
+    if ((C % 64 == 0) && is_aligned16(x) && is_aligned16(y)) {
+        dim3 grid(static_cast<unsigned>(C / 64),
+                  static_cast<unsigned>(ceil_div(static_cast<size_t>(W), 8ULL)),
+                  static_cast<unsigned>(std::min<int>(B * tiles_h, 65535)));
+        dim3 blk(32, 4);
+        dwconv7x7_nhwc_vec2_fwd_kernel<<<grid, blk, 0, ctx.stream>>>(x, w, y, B, H, W, C);
+        return;
+    }
     dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(C), 32ULL)),
               static_cast<unsigned>(ceil_div(static_cast<size_t>(W), 8ULL)),
               static_cast<unsigned>(std::min<int>(B * tiles_h, 65535)));

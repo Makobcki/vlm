@@ -37,6 +37,62 @@ __global__ void fill_f32_kernel(float* __restrict__ dst, float val, int n) {
     if (i < n) dst[i] = val;
 }
 
+__global__ void fill_f32_from_sched_kernel(float* __restrict__ dst,
+                                           const float* __restrict__ sched,
+                                           const int* __restrict__ step_idx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = sched[*step_idx];
+}
+
+__global__ void euler_rf_step_from_sched_kernel(bf16* __restrict__ x_t,
+                                                const bf16* __restrict__ v_pred,
+                                                const float* __restrict__ dt_sched,
+                                                const int* __restrict__ step_idx, size_t n) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    float dt = dt_sched[*step_idx];
+    bool aligned = ((reinterpret_cast<uintptr_t>(x_t) & 15ULL) == 0ULL) &&
+                   ((reinterpret_cast<uintptr_t>(v_pred) & 15ULL) == 0ULL);
+    if (aligned) {
+        size_t n_vec = n >> 3;
+        uint4* xv_ptr = reinterpret_cast<uint4*>(x_t);
+        const uint4* vv_ptr = reinterpret_cast<const uint4*>(v_pred);
+        for (size_t i = tid; i < n_vec; i += stride) {
+            uint4 xv = xv_ptr[i];
+            uint4 vv = vv_ptr[i];
+            __nv_bfloat162* xp = reinterpret_cast<__nv_bfloat162*>(&xv);
+            const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fx = __bfloat1622float2(xp[k]);
+                float2 fv = __bfloat1622float2(vp[k]);
+                xp[k] = __floats2bfloat162_rn(fx.x - dt * fv.x, fx.y - dt * fv.y);
+            }
+            xv_ptr[i] = xv;
+        }
+        size_t tail_base = n_vec << 3;
+        for (size_t i = tail_base + tid; i < n; i += stride) {
+            x_t[i] = __float2bfloat16(__bfloat162float(x_t[i]) - dt * __bfloat162float(v_pred[i]));
+        }
+    } else {
+        for (size_t i = tid; i < n; i += stride) {
+            x_t[i] = __float2bfloat16(__bfloat162float(x_t[i]) - dt * __bfloat162float(v_pred[i]));
+        }
+    }
+}
+
+__global__ void advance_step_idx_kernel(int* __restrict__ step_idx) { *step_idx += 1; }
+
+inline void launch_euler_rf_step_from_sched(CudaContext& ctx, bf16* x_t, const bf16* v_pred,
+                                            const float* dt_sched, const int* step_idx, size_t n) {
+    if (n == 0) return;
+    size_t n_vec = (n + 7ULL) >> 3;
+    int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 65535ULL));
+    if (blocks < 1) blocks = 1;
+    euler_rf_step_from_sched_kernel<<<blocks, 256, 0, ctx.stream>>>(x_t, v_pred, dt_sched,
+                                                                    step_idx, n);
+}
+
 __global__ void apply_cfg_dropout_mask_kernel(const uint8_t* __restrict__ src_mask,
                                               uint8_t* __restrict__ dst_mask, int B, int L,
                                               float drop_prob, uint64_t seed) {
@@ -370,6 +426,16 @@ void ShardDatasetReader::read_batch(CudaContext& ctx, int start_idx, int batch_s
 // ============================================================================
 UDiTTrainer::UDiTTrainer(UDiTModel& model) : model_(model), ctx_(model.context()) {}
 
+UDiTTrainer::~UDiTTrainer() { invalidate_sample_graph(); }
+
+void UDiTTrainer::invalidate_sample_graph() {
+    if (sample_graph_exec_ != nullptr) {
+        cudaGraphExecDestroy(sample_graph_exec_);
+        sample_graph_exec_ = nullptr;
+    }
+    sample_graph_valid_ = false;
+}
+
 void UDiTTrainer::fill_gaussian_bf16(DeviceBuffer<bf16>& buf, size_t count) {
     size_t gen_n = (count % 2 == 0) ? count : (count + 1);
     f32_rng_tmp_.resize(gen_n, ctx_.stream);
@@ -383,6 +449,7 @@ TrainStepMetrics UDiTTrainer::step_stage1_2(const TrainingBatch& batch, int step
                                             const float* fixed_t_opt, const bf16* fixed_eps_opt,
                                             bool zero_grad_before, bool apply_optimizer,
                                             float inv_accum_scale, bool sync_metrics) {
+    invalidate_sample_graph();
     const auto& cfg = model_.config();
     if (cfg.stage == TrainStage::STAGE1_WARMUP_256 && step_idx > cfg.stage1_max_warmup_steps) {
         throw std::runtime_error(
@@ -478,6 +545,7 @@ TrainStepMetrics UDiTTrainer::step_stage3_distill(const TrainingBatch& batch, in
                                                   float repa_weight_override,
                                                   bool zero_grad_before, bool apply_optimizer,
                                                   float inv_accum_scale, bool sync_metrics) {
+    invalidate_sample_graph();
     const auto& cfg = model_.config();
     if (!cfg.teacher_license_confirmed) {
         throw std::runtime_error(
@@ -592,6 +660,7 @@ TrainStepMetrics UDiTTrainer::step_stage3_distill(const TrainingBatch& batch, in
 
 TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTModel& real_teacher,
                                                UDiTModel& fake_critic, int step_idx) {
+    invalidate_sample_graph();
     const auto& cfg = model_.config();
     auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -824,31 +893,53 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
     } else {
         fill_gaussian_bf16(latent_out, total);
     }
-
-    std::vector<float> t_sched(nfe_steps + 1);
-    for (int k = 0; k <= nfe_steps; ++k) {
-        float u = 1.0f - static_cast<float>(k) / static_cast<float>(nfe_steps);
-        t_sched[k] = (shift_alpha * u) / (1.0f + (shift_alpha - 1.0f) * u);
+    if (nfe_steps <= 0) {
+        ctx_.sync();
+        return;
     }
 
+    std::vector<float> t_sched(static_cast<size_t>(nfe_steps));
+    std::vector<float> dt_sched(static_cast<size_t>(nfe_steps));
+    auto eval_t = [&](int k) -> float {
+        float u = 1.0f - static_cast<float>(k) / static_cast<float>(nfe_steps);
+        return (shift_alpha * u) / (1.0f + (shift_alpha - 1.0f) * u);
+    };
+    for (int k = 0; k < nfe_steps; ++k) {
+        float tk = eval_t(k);
+        float tnext = eval_t(k + 1);
+        t_sched[k] = tk;
+        dt_sched[k] = tk - tnext;
+    }
+
+    const size_t sched_cap = std::max<size_t>(256ULL, static_cast<size_t>(nfe_steps));
+    if (d_t_sched_.capacity() < sched_cap) {
+        d_t_sched_.resize(sched_cap, ctx_.stream);
+        d_dt_sched_.resize(sched_cap, ctx_.stream);
+    }
+    UDIT_CUDA_CHECK(cudaMemcpyAsync(d_t_sched_.data(), t_sched.data(),
+                                    static_cast<size_t>(nfe_steps) * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx_.stream));
+    UDIT_CUDA_CHECK(cudaMemcpyAsync(d_dt_sched_.data(), dt_sched.data(),
+                                    static_cast<size_t>(nfe_steps) * sizeof(float),
+                                    cudaMemcpyHostToDevice, ctx_.stream));
+    d_graph_step_.resize(1, ctx_.stream);
+    UDIT_CUDA_CHECK(cudaMemsetAsync(d_graph_step_.data(), 0, sizeof(int), ctx_.stream));
+
     const bool use_cfg = (cfg_scale > 1.0001f && txt_uncond_opt != nullptr);
+    const uint8_t* eff_mask_ptr = nullptr;
+    bool has_mask = false;
+
     if (use_cfg) {
         const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
         const size_t mask_n = static_cast<size_t>(B) * L;
 
-        // Pre-populate batched 2*B [uncond, cond] text & mask once so NFEs 2..N hit text cache.
-        // Alternate 256B-aligned offset per call so distinct calls with new prompts never collide.
-        static std::atomic<uint32_t> cfg_call_toggle{0};
-        size_t txt_off =
-            (cfg_call_toggle.fetch_add(1, std::memory_order_relaxed) & 1U) ? 128ULL : 0ULL;
-        cfg_txt_buf_.resize(2 * txt_n + 128ULL, ctx_.stream);
-        bf16* cfg_txt_ptr = cfg_txt_buf_.data() + txt_off;
-        UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_txt_ptr, txt_uncond_opt, txt_n * sizeof(bf16),
+        cfg_txt_buf_.resize(2 * txt_n, ctx_.stream);
+        UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_txt_buf_.data(), txt_uncond_opt, txt_n * sizeof(bf16),
                                         cudaMemcpyDeviceToDevice, ctx_.stream));
-        UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_txt_ptr + txt_n, txt_hidden, txt_n * sizeof(bf16),
-                                        cudaMemcpyDeviceToDevice, ctx_.stream));
+        UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_txt_buf_.data() + txt_n, txt_hidden,
+                                        txt_n * sizeof(bf16), cudaMemcpyDeviceToDevice,
+                                        ctx_.stream));
 
-        const uint8_t* cfg_mask_ptr = nullptr;
         if (text_mask != nullptr || mask_uncond_opt != nullptr) {
             cfg_mask_buf_.resize(2 * mask_n, ctx_.stream);
             if (mask_uncond_opt != nullptr) {
@@ -864,18 +955,32 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
                 UDIT_CUDA_CHECK(
                     cudaMemsetAsync(cfg_mask_buf_.data() + mask_n, 1, mask_n, ctx_.stream));
             }
-            cfg_mask_ptr = cfg_mask_buf_.data();
+            eff_mask_ptr = cfg_mask_buf_.data();
+            has_mask = true;
         }
+
+        // Unconditionally encode the new prompt + 1D/3D-mRoPE once before the NFE loop
+        model_.prepare_text_cache(cfg_txt_buf_.data(), eff_mask_ptr, 2 * B, L, H, W, step_out_);
 
         cfg_x_buf_.resize(2 * total, ctx_.stream);
         cfg_t_buf_.resize(2 * static_cast<size_t>(B), ctx_.stream);
         cfg_v_comb_.resize(total, ctx_.stream);
-        int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(2 * B), 256ULL));
+    } else {
+        if (text_mask != nullptr) {
+            const size_t mask_n = static_cast<size_t>(B) * L;
+            sample_mask_buf_.copy_from_device(text_mask, mask_n, ctx_.stream);
+            eff_mask_ptr = sample_mask_buf_.data();
+            has_mask = true;
+        }
+        model_.prepare_text_cache(txt_hidden, eff_mask_ptr, B, L, H, W, step_out_);
+        t_buf_.resize(B, ctx_.stream);
+    }
 
-        for (int k = 0; k < nfe_steps; ++k) {
-            float dt = t_sched[k] - t_sched[k + 1];
-            fill_f32_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(cfg_t_buf_.data(), t_sched[k],
-                                                               2 * B);
+    auto run_one_step = [&]() {
+        if (use_cfg) {
+            int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(2 * B), 256ULL));
+            fill_f32_from_sched_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(
+                cfg_t_buf_.data(), d_t_sched_.data(), d_graph_step_.data(), 2 * B);
             UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_x_buf_.data(), latent_out.data(),
                                             total * sizeof(bf16), cudaMemcpyDeviceToDevice,
                                             ctx_.stream));
@@ -883,23 +988,100 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
                                             total * sizeof(bf16), cudaMemcpyDeviceToDevice,
                                             ctx_.stream));
 
-            model_.forward(cfg_x_buf_.data(), cfg_t_buf_.data(), cfg_txt_ptr, cfg_mask_ptr, 2 * B,
-                           L, H, W, step_out_, false, false, false, false, false,
-                           /*reuse_text_cache=*/(k > 0));
+            model_.forward(cfg_x_buf_.data(), cfg_t_buf_.data(), cfg_txt_buf_.data(), eff_mask_ptr,
+                           2 * B, L, H, W, step_out_, false, false, false, false, false,
+                           /*reuse_text_cache=*/true);
             cfg_combine_velocity(ctx_, step_out_.v_pred.data(), step_out_.v_pred.data() + total,
                                  cfg_v_comb_.data(), cfg_scale, total);
-            euler_rf_step(ctx_, latent_out.data(), cfg_v_comb_.data(), dt, total);
+            launch_euler_rf_step_from_sched(ctx_, latent_out.data(), cfg_v_comb_.data(),
+                                            d_dt_sched_.data(), d_graph_step_.data(), total);
+        } else {
+            int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(B), 256ULL));
+            fill_f32_from_sched_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(
+                t_buf_.data(), d_t_sched_.data(), d_graph_step_.data(), B);
+            model_.forward(latent_out.data(), t_buf_.data(), txt_hidden, eff_mask_ptr, B, L, H, W,
+                           step_out_, false, false, false, false, false,
+                           /*reuse_text_cache=*/true);
+            launch_euler_rf_step_from_sched(ctx_, latent_out.data(), step_out_.v_pred.data(),
+                                            d_dt_sched_.data(), d_graph_step_.data(), total);
+        }
+        advance_step_idx_kernel<<<1, 1, 0, ctx_.stream>>>(d_graph_step_.data());
+    };
+
+    auto make_key = [&]() {
+        SampleGraphKey k{};
+        k.B = B;
+        k.L = L;
+        k.H = H;
+        k.W = W;
+        k.use_cfg = use_cfg;
+        k.has_mask = has_mask;
+        uint32_t cfg_bits = 0;
+        if (use_cfg) std::memcpy(&cfg_bits, &cfg_scale, sizeof(uint32_t));
+        k.cfg_scale_bits = cfg_bits;
+        k.precision = static_cast<int>(cfg.precision);
+        k.looped = cfg.looped_dit_v11;
+        k.model_epoch = model_.graph_epoch();
+        k.ctx_alloc_epoch = ctx_.alloc_epoch;
+        k.latent_ptr = latent_out.data();
+        k.step_v_pred_ptr = step_out_.v_pred.data();
+        k.mask_ptr = eff_mask_ptr;
+        k.t_buf_ptr = use_cfg ? cfg_t_buf_.data() : t_buf_.data();
+        k.cfg_x_ptr = use_cfg ? cfg_x_buf_.data() : nullptr;
+        k.cfg_v_comb_ptr = use_cfg ? cfg_v_comb_.data() : nullptr;
+        k.d_t_sched_ptr = d_t_sched_.data();
+        k.d_dt_sched_ptr = d_dt_sched_.data();
+        k.d_graph_step_ptr = d_graph_step_.data();
+        return k;
+    };
+
+    const SampleGraphKey cur_key = make_key();
+    if (sample_graph_valid_ && sample_graph_key_ == cur_key) {
+        for (int k = 0; k < nfe_steps; ++k) {
+            UDIT_CUDA_CHECK(cudaGraphLaunch(sample_graph_exec_, ctx_.stream));
         }
     } else {
-        t_buf_.resize(B, ctx_.stream);
-        int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(B), 256ULL));
-        for (int k = 0; k < nfe_steps; ++k) {
-            float dt = t_sched[k] - t_sched[k + 1];
-            fill_f32_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(t_buf_.data(), t_sched[k], B);
-            model_.forward(latent_out.data(), t_buf_.data(), txt_hidden, text_mask, B, L, H, W,
-                           step_out_, false, false, false, false, false,
-                           /*reuse_text_cache=*/(k > 0));
-            euler_rf_step(ctx_, latent_out.data(), step_out_.v_pred.data(), dt, total);
+        invalidate_sample_graph();
+
+        // Execute step 0 eagerly to populate all lazy buffers, weight caches, and cuBLASLt algos
+        run_one_step();
+
+        // Capture one reusable denoising step into a CUDA Graph (does not execute on GPU)
+        cudaGraph_t graph = nullptr;
+        cudaError_t cap_st = cudaStreamBeginCapture(ctx_.stream, cudaStreamCaptureModeThreadLocal);
+        if (cap_st == cudaSuccess) {
+            try {
+                run_one_step();
+                cap_st = cudaStreamEndCapture(ctx_.stream, &graph);
+            } catch (...) {
+                cudaGraph_t dummy = nullptr;
+                cudaStreamEndCapture(ctx_.stream, &dummy);
+                if (dummy != nullptr) cudaGraphDestroy(dummy);
+                cap_st = cudaErrorUnknown;
+            }
+        }
+        if (cap_st == cudaSuccess && graph != nullptr) {
+            cudaError_t inst_st = cudaGraphInstantiate(&sample_graph_exec_, graph, 0);
+            cudaGraphDestroy(graph);
+            if (inst_st == cudaSuccess && sample_graph_exec_ != nullptr) {
+                sample_graph_key_ = make_key();
+                sample_graph_valid_ = true;
+            } else {
+                sample_graph_exec_ = nullptr;
+                sample_graph_valid_ = false;
+                cudaGetLastError();
+            }
+        } else {
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            cudaGetLastError();
+        }
+
+        for (int k = 1; k < nfe_steps; ++k) {
+            if (sample_graph_valid_) {
+                UDIT_CUDA_CHECK(cudaGraphLaunch(sample_graph_exec_, ctx_.stream));
+            } else {
+                run_one_step();
+            }
         }
     }
     ctx_.sync();

@@ -15,6 +15,20 @@ except ImportError:
     from udit_bridge import UDiTEngine
 
 
+def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Convert contiguous float32 array to raw uint16 BF16 (round-to-nearest-even)."""
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+
+
+def _bf16_u16_to_f32(arr: np.ndarray) -> np.ndarray:
+    """Convert raw uint16 BF16 array to float32."""
+    return (np.ascontiguousarray(arr, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(
+        np.float32
+    )
+
+
 def main() -> int:
     """Run U-DiT-0.4B latent sampling on GPU via libudit_sm120f.so."""
     parser = argparse.ArgumentParser(description="U-DiT-0.4B 4-NFE DMD2 / CFG inference script")
@@ -67,45 +81,48 @@ def main() -> int:
         budget = engine.get_budget()
         d_txt = int(cfg.get("d_txt", 1024))
         rng = np.random.default_rng(42)
-        txt = rng.standard_normal((1, args.text_len, d_txt)).astype(np.float32) * 0.25
+        txt = _f32_to_bf16_u16(
+            rng.standard_normal((1, args.text_len, d_txt)).astype(np.float32) * 0.25
+        )
         mask = np.ones((1, args.text_len), dtype=np.uint8)
         txt_u = np.zeros_like(txt) if args.cfg_scale > 1.0001 else None
         mask_u = np.zeros_like(mask) if args.cfg_scale > 1.0001 else None
 
         # Warmup 1 step before timing (matching udit_infer_main.cu)
-        engine.sample_euler(
-            txt_hidden=txt,
+        engine.sample_euler_bf16(
+            txt_hidden_bf16=txt,
             text_mask=mask,
             height=height,
             width=width,
             nfe_steps=1,
             shift_alpha=args.shift_alpha,
             cfg_scale=args.cfg_scale,
-            txt_uncond=txt_u,
+            txt_uncond_bf16=txt_u,
             mask_uncond=mask_u,
         )
 
         t0 = time.perf_counter()
-        latent = engine.sample_euler(
-            txt_hidden=txt,
+        latent_bf16 = engine.sample_euler_bf16(
+            txt_hidden_bf16=txt,
             text_mask=mask,
             height=height,
             width=width,
             nfe_steps=args.nfe,
             shift_alpha=args.shift_alpha,
             cfg_scale=args.cfg_scale,
-            txt_uncond=txt_u,
+            txt_uncond_bf16=txt_u,
             mask_uncond=mask_u,
         )
         dt_ms = (time.perf_counter() - t0) * 1000.0
 
         print(
-            f"Sampled latent {tuple(latent.shape)} | backbone={budget.backbone_total / 1e6:.2f}M | "
+            f"Sampled latent {tuple(latent_bf16.shape)} | "
+            f"backbone={budget.backbone_total / 1e6:.2f}M | "
             f"NFE={args.nfe} | {dt_ms:.2f} ms ({dt_ms / args.nfe:.2f} ms/NFE)"
         )
         if args.save_latent is not None:
             args.save_latent.parent.mkdir(parents=True, exist_ok=True)
-            np.save(args.save_latent, latent)
+            np.save(args.save_latent, _bf16_u16_to_f32(latent_bf16))
             print(f"Saved latent to {args.save_latent}")
     return 0
 

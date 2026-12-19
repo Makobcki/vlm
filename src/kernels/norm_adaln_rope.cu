@@ -110,6 +110,50 @@ __device__ __forceinline__ int block_reduce_sum_int_smem(int v, int* s_warp) {
     }
 }
 
+__device__ __forceinline__ void atomic_max_abs_f32_norm(float* addr, float val) {
+    val = fabsf(val);
+    if (val <= 0.0f) return;
+    int* addr_i = reinterpret_cast<int*>(addr);
+    int old = *addr_i;
+    int assumed;
+    do {
+        assumed = old;
+        if (__int_as_float(assumed) >= val) return;
+        old = atomicCAS(addr_i, assumed, __float_as_int(val));
+    } while (assumed != old);
+}
+
+__device__ __forceinline__ void quantize_store_mxfp8_8(const float vals[8], bool valid,
+                                                       fp8_e4m3* q_dst, uint8_t* sf_dst, int row,
+                                                       int kb, int sub_lane, int num_tile_cols) {
+    float amax = 0.0f;
+    if (valid) {
+        float m01 =
+            fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+        float m23 =
+            fmaxf(fmaxf(fabsf(vals[4]), fabsf(vals[5])), fmaxf(fabsf(vals[6]), fabsf(vals[7])));
+        amax = fmaxf(m01, m23);
+    }
+    // All 32 warp lanes participate unconditionally to avoid warp-sync divergence when D%256 != 0
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+    if (valid) {
+        uint8_t e = encode_ue8m0_from_amax(amax);
+        float inv_scale = decode_ue8m0_inv(e);
+        fp8_e4m3 q8[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
+        }
+        uint2 packed;
+        std::memcpy(&packed, q8, sizeof(packed));
+        *reinterpret_cast<uint2*>(q_dst) = packed;
+        if (sub_lane == 0) {
+            sf_dst[mxfp8_sf_swizzle_offset(row, kb, num_tile_cols)] = e;
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Basic elementwise helpers (128-bit vectorized + scalar fallback)
 // ----------------------------------------------------------------------------
@@ -185,11 +229,15 @@ __global__ void add_f32_to_bf16_kernel(bf16* __restrict__ dst, const float* __re
 // Sinusoidal Timestep Embedding (dim = 256, scaled t * 1000)
 // ----------------------------------------------------------------------------
 __global__ void sinusoidal_timestep_kernel(const float* __restrict__ t, bf16* __restrict__ out,
-                                           int B, int dim) {
+                                           int B, int dim, float* __restrict__ zero_two_slots) {
     int b = blockIdx.x;
     int half = dim >> 1;
     int i = threadIdx.x;
     if (b >= B || i >= half) return;
+    if (zero_two_slots != nullptr && b == 0 && i == 0) {
+        zero_two_slots[0] = 0.0f;
+        zero_two_slots[1] = 0.0f;
+    }
 
     float t_scaled = t[b] * 1000.0f;
     float freq = expf(-logf(10000.0f) * static_cast<float>(i) / static_cast<float>(half));
@@ -231,7 +279,7 @@ __global__ void rmsnorm_fwd_vec_kernel(const bf16* __restrict__ x, const bf16* _
     __shared__ float s_warp[BLOCK_DIM / 32];
     float total_ss = block_reduce_sum_smem<BLOCK_DIM>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
     if (c < D8) {
         Bf16x8 vw = wr[c];
@@ -262,7 +310,7 @@ __global__ void rmsnorm_fwd_general_kernel(const bf16* __restrict__ x, const bf1
     __shared__ float s_warp[8];
     float total_ss = block_reduce_sum_smem<256>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float v = __bfloat162float(xr[d]) * inv_rms * __bfloat162float(w[d]);
@@ -383,13 +431,15 @@ __global__ void rmsnorm_bwd_general_kernel(const bf16* __restrict__ dy, const bf
 // ----------------------------------------------------------------------------
 // Fused RMSNorm + AdaLN-Single (fwd + bwd) & Fused Gated Residual + RMSNorm + AdaLN
 // ----------------------------------------------------------------------------
-template <int BLOCK_DIM>
+template <int BLOCK_DIM, bool TRACK_AMAX = false, bool OUT_MXFP8 = false>
 __global__ void rmsnorm_adaln_fwd_vec_kernel(const bf16* __restrict__ x, const bf16* __restrict__ w,
                                              const bf16* __restrict__ global_mod,
                                              const bf16* __restrict__ table_mod, int mod_stride,
                                              int g_slot, int b_slot, bf16* __restrict__ y,
                                              float* __restrict__ rstd, int B, int T, int D,
-                                             float eps) {
+                                             float eps, float* __restrict__ amax_out = nullptr,
+                                             fp8_e4m3* __restrict__ q_out = nullptr,
+                                             uint8_t* __restrict__ sf_out = nullptr) {
     int t = blockIdx.x;
     int b = blockIdx.y;
     if (t >= T || b >= B) return;
@@ -398,7 +448,6 @@ __global__ void rmsnorm_adaln_fwd_vec_kernel(const bf16* __restrict__ x, const b
     int c = threadIdx.x;
 
     const Bf16x8* xr = reinterpret_cast<const Bf16x8*>(x + static_cast<size_t>(row) * D);
-    Bf16x8* yr = reinterpret_cast<Bf16x8*>(y + static_cast<size_t>(row) * D);
 
     float rx[8];
     float ss = 0.0f;
@@ -416,8 +465,10 @@ __global__ void rmsnorm_adaln_fwd_vec_kernel(const bf16* __restrict__ x, const b
     __shared__ float s_warp[BLOCK_DIM / 32];
     float total_ss = block_reduce_sum_smem<BLOCK_DIM>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
+    float local_max = 0.0f;
+    float ry[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (c < D8) {
         const Bf16x8* wr = reinterpret_cast<const Bf16x8*>(w);
         const Bf16x8* gg = reinterpret_cast<const Bf16x8*>(
@@ -445,9 +496,143 @@ __global__ void rmsnorm_adaln_fwd_vec_kernel(const bf16* __restrict__ x, const b
             float y0 = (rx[2 * k] * inv_rms * fw.x) * (1.0f + fgg.x + ftg.x) + (fgb.x + ftb.x);
             float y1 =
                 (rx[2 * k + 1] * inv_rms * fw.y) * (1.0f + fgg.y + ftg.y) + (fgb.y + ftb.y);
-            vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            ry[2 * k] = y0;
+            ry[2 * k + 1] = y1;
+            if constexpr (!OUT_MXFP8) {
+                vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            }
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
+            }
         }
-        yr[c] = vy;
+        if constexpr (!OUT_MXFP8) {
+            reinterpret_cast<Bf16x8*>(y + static_cast<size_t>(row) * D)[c] = vy;
+        }
+    }
+    if constexpr (OUT_MXFP8) {
+        int k_blocks = D >> 5;
+        int num_tile_cols = (k_blocks + 3) >> 2;
+        quantize_store_mxfp8_8(ry, c < D8, q_out + static_cast<size_t>(row) * D + (c << 3), sf_out,
+                               row, c >> 2, c & 3, num_tile_cols);
+    }
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[BLOCK_DIM / 32];
+        float blk_max = block_reduce_max_smem<BLOCK_DIM>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) {
+            atomic_max_abs_f32_norm(amax_out, blk_max);
+        }
+    }
+}
+
+template <int BLOCK_DIM, bool TRACK_AMAX = false, bool OUT_MXFP8 = false>
+__global__ void uskip_rmsnorm_adaln_fwd_vec_kernel(
+    const bf16* __restrict__ prev, const bf16* __restrict__ skip, const bf16* __restrict__ gate,
+    const bf16* __restrict__ w, const bf16* __restrict__ global_mod,
+    const bf16* __restrict__ table_mod, int mod_stride, int g_slot, int b_slot,
+    bf16* __restrict__ x_out, bf16* __restrict__ y_out, float* __restrict__ rstd, int B, int L,
+    int N_tot, int D, bool visual_only, float eps, float* __restrict__ amax_out = nullptr,
+    fp8_e4m3* __restrict__ q_out = nullptr, uint8_t* __restrict__ sf_out = nullptr) {
+    int n = blockIdx.x;
+    int b = blockIdx.y;
+    if (n >= N_tot || b >= B) return;
+    int row = b * N_tot + n;
+    int D8 = D >> 3;
+    int c = threadIdx.x;
+
+    float rx[8];
+    float ss = 0.0f;
+    if (c < D8) {
+        size_t row_off = static_cast<size_t>(row) * D;
+        Bf16x8 vp = reinterpret_cast<const Bf16x8*>(prev + row_off)[c];
+        Bf16x8 vx;
+        if (visual_only && n < L) {
+            vx = vp;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(vx.v[k]);
+                rx[2 * k] = f.x;
+                rx[2 * k + 1] = f.y;
+                ss += f.x * f.x + f.y * f.y;
+            }
+        } else {
+            Bf16x8 vs = reinterpret_cast<const Bf16x8*>(skip + row_off)[c];
+            Bf16x8 vg = reinterpret_cast<const Bf16x8*>(gate)[c];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fp = __bfloat1622float2(vp.v[k]);
+                float2 fs = __bfloat1622float2(vs.v[k]);
+                float2 fg = __bfloat1622float2(vg.v[k]);
+                vx.v[k] = __floats2bfloat162_rn(fp.x + fg.x * fs.x, fp.y + fg.y * fs.y);
+                float2 fx = __bfloat1622float2(vx.v[k]);
+                rx[2 * k] = fx.x;
+                rx[2 * k + 1] = fx.y;
+                ss += fx.x * fx.x + fx.y * fx.y;
+            }
+        }
+        if (x_out != nullptr) {
+            reinterpret_cast<Bf16x8*>(x_out + row_off)[c] = vx;
+        }
+    }
+
+    __shared__ float s_warp[BLOCK_DIM / 32];
+    float total_ss = block_reduce_sum_smem<BLOCK_DIM>(ss, s_warp);
+    float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
+
+    float local_max = 0.0f;
+    float ry[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (c < D8) {
+        const Bf16x8* wr = reinterpret_cast<const Bf16x8*>(w);
+        const Bf16x8* gg = reinterpret_cast<const Bf16x8*>(
+            global_mod + (static_cast<size_t>(b) * mod_stride + g_slot) * D);
+        const Bf16x8* gb = reinterpret_cast<const Bf16x8*>(
+            global_mod + (static_cast<size_t>(b) * mod_stride + b_slot) * D);
+        const Bf16x8* tg =
+            reinterpret_cast<const Bf16x8*>(table_mod + static_cast<size_t>(g_slot) * D);
+        const Bf16x8* tb =
+            reinterpret_cast<const Bf16x8*>(table_mod + static_cast<size_t>(b_slot) * D);
+
+        Bf16x8 vw = wr[c];
+        Bf16x8 vgg = gg[c];
+        Bf16x8 vgb = gb[c];
+        Bf16x8 vtg = tg[c];
+        Bf16x8 vtb = tb[c];
+        Bf16x8 vy;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fw = __bfloat1622float2(vw.v[k]);
+            float2 fgg = __bfloat1622float2(vgg.v[k]);
+            float2 fgb = __bfloat1622float2(vgb.v[k]);
+            float2 ftg = __bfloat1622float2(vtg.v[k]);
+            float2 ftb = __bfloat1622float2(vtb.v[k]);
+            float y0 = (rx[2 * k] * inv_rms * fw.x) * (1.0f + fgg.x + ftg.x) + (fgb.x + ftb.x);
+            float y1 =
+                (rx[2 * k + 1] * inv_rms * fw.y) * (1.0f + fgg.y + ftg.y) + (fgb.y + ftb.y);
+            ry[2 * k] = y0;
+            ry[2 * k + 1] = y1;
+            if constexpr (!OUT_MXFP8) {
+                vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            }
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
+            }
+        }
+        if constexpr (!OUT_MXFP8) {
+            reinterpret_cast<Bf16x8*>(y_out + static_cast<size_t>(row) * D)[c] = vy;
+        }
+    }
+    if constexpr (OUT_MXFP8) {
+        int k_blocks = D >> 5;
+        int num_tile_cols = (k_blocks + 3) >> 2;
+        quantize_store_mxfp8_8(ry, c < D8, q_out + static_cast<size_t>(row) * D + (c << 3), sf_out,
+                               row, c >> 2, c & 3, num_tile_cols);
+    }
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[BLOCK_DIM / 32];
+        float blk_max = block_reduce_max_smem<BLOCK_DIM>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) {
+            atomic_max_abs_f32_norm(amax_out, blk_max);
+        }
     }
 }
 
@@ -457,7 +642,7 @@ __global__ void rmsnorm_adaln_fwd_general_kernel(const bf16* __restrict__ x,
                                                  const bf16* __restrict__ table_mod, int mod_stride,
                                                  int g_slot, int b_slot, bf16* __restrict__ y,
                                                  float* __restrict__ rstd, int B, int T, int D,
-                                                 float eps) {
+                                                 float eps, float* __restrict__ amax_out = nullptr) {
     int t = blockIdx.x;
     int b = blockIdx.y;
     if (t >= T || b >= B) return;
@@ -478,24 +663,34 @@ __global__ void rmsnorm_adaln_fwd_general_kernel(const bf16* __restrict__ x,
     __shared__ float s_warp[8];
     float total_ss = block_reduce_sum_smem<256>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
+    float local_max = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float x_norm = __bfloat162float(xr[d]) * inv_rms * __bfloat162float(w[d]);
         float gamma = 1.0f + __bfloat162float(gg[d]) + __bfloat162float(tg[d]);
         float beta = __bfloat162float(gb[d]) + __bfloat162float(tb[d]);
-        yr[d] = __float2bfloat16(x_norm * gamma + beta);
+        float out_v = x_norm * gamma + beta;
+        yr[d] = __float2bfloat16(out_v);
+        if (amax_out != nullptr) local_max = fmaxf(local_max, fabsf(out_v));
+    }
+    if (amax_out != nullptr) {
+        __shared__ float s_amax[8];
+        float blk_max = block_reduce_max_smem<256>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) atomic_max_abs_f32_norm(amax_out, blk_max);
     }
 }
 
-template <int BLOCK_DIM>
+template <int BLOCK_DIM, bool TRACK_AMAX = false, bool OUT_MXFP8 = false>
 __global__ void gated_residual_rmsnorm_adaln_fwd_vec_kernel(
     const bf16* __restrict__ x, const bf16* __restrict__ h,
     const bf16* __restrict__ res_global_mod, const bf16* __restrict__ res_table_mod,
     int res_mod_stride, int a_slot, const bf16* __restrict__ norm_w,
     const bf16* __restrict__ norm_global_mod, const bf16* __restrict__ norm_table_mod,
     int norm_mod_stride, int g_slot, int b_slot, bf16* __restrict__ res_out,
-    bf16* __restrict__ norm_out, float* __restrict__ rstd, int B, int T, int D, float eps) {
+    bf16* __restrict__ norm_out, float* __restrict__ rstd, int B, int T, int D, float eps,
+    float* __restrict__ amax_out = nullptr, fp8_e4m3* __restrict__ q_out = nullptr,
+    uint8_t* __restrict__ sf_out = nullptr) {
     int t = blockIdx.x;
     int b = blockIdx.y;
     if (t >= T || b >= B) return;
@@ -541,8 +736,10 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_vec_kernel(
     __shared__ float s_warp[BLOCK_DIM / 32];
     float total_ss = block_reduce_sum_smem<BLOCK_DIM>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
+    float local_max = 0.0f;
+    float ry[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (c < D8) {
         const Bf16x8* wr = reinterpret_cast<const Bf16x8*>(norm_w);
         const Bf16x8* gg = reinterpret_cast<const Bf16x8*>(
@@ -570,9 +767,31 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_vec_kernel(
             float y0 = (rr[2 * k] * inv_rms * fw.x) * (1.0f + fgg.x + ftg.x) + (fgb.x + ftb.x);
             float y1 =
                 (rr[2 * k + 1] * inv_rms * fw.y) * (1.0f + fgg.y + ftg.y) + (fgb.y + ftb.y);
-            vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            ry[2 * k] = y0;
+            ry[2 * k + 1] = y1;
+            if constexpr (!OUT_MXFP8) {
+                vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            }
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
+            }
         }
-        reinterpret_cast<Bf16x8*>(norm_out + static_cast<size_t>(row) * D)[c] = vy;
+        if constexpr (!OUT_MXFP8) {
+            reinterpret_cast<Bf16x8*>(norm_out + static_cast<size_t>(row) * D)[c] = vy;
+        }
+    }
+    if constexpr (OUT_MXFP8) {
+        int k_blocks = D >> 5;
+        int num_tile_cols = (k_blocks + 3) >> 2;
+        quantize_store_mxfp8_8(ry, c < D8, q_out + static_cast<size_t>(row) * D + (c << 3), sf_out,
+                               row, c >> 2, c & 3, num_tile_cols);
+    }
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[BLOCK_DIM / 32];
+        float blk_max = block_reduce_max_smem<BLOCK_DIM>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) {
+            atomic_max_abs_f32_norm(amax_out, blk_max);
+        }
     }
 }
 
@@ -582,7 +801,8 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_general_kernel(
     int res_mod_stride, int a_slot, const bf16* __restrict__ norm_w,
     const bf16* __restrict__ norm_global_mod, const bf16* __restrict__ norm_table_mod,
     int norm_mod_stride, int g_slot, int b_slot, bf16* __restrict__ res_out,
-    bf16* __restrict__ norm_out, float* __restrict__ rstd, int B, int T, int D, float eps) {
+    bf16* __restrict__ norm_out, float* __restrict__ rstd, int B, int T, int D, float eps,
+    float* __restrict__ amax_out = nullptr) {
     int t = blockIdx.x;
     int b = blockIdx.y;
     if (t >= T || b >= B) return;
@@ -606,13 +826,14 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_general_kernel(
     __shared__ float s_warp[8];
     float total_ss = block_reduce_sum_smem<256>(ss, s_warp);
     float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
-    if (threadIdx.x == 0) rstd[row] = inv_rms;
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
 
     const bf16* gg = norm_global_mod + (static_cast<size_t>(b) * norm_mod_stride + g_slot) * D;
     const bf16* gb = norm_global_mod + (static_cast<size_t>(b) * norm_mod_stride + b_slot) * D;
     const bf16* tg = norm_table_mod + static_cast<size_t>(g_slot) * D;
     const bf16* tb = norm_table_mod + static_cast<size_t>(b_slot) * D;
 
+    float local_max = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float rv;
         if (rr != nullptr) {
@@ -625,7 +846,14 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_general_kernel(
         float x_norm = rv * inv_rms * __bfloat162float(norm_w[d]);
         float gamma = 1.0f + __bfloat162float(gg[d]) + __bfloat162float(tg[d]);
         float beta = __bfloat162float(gb[d]) + __bfloat162float(tb[d]);
-        yr[d] = __float2bfloat16(x_norm * gamma + beta);
+        float out_v = x_norm * gamma + beta;
+        yr[d] = __float2bfloat16(out_v);
+        if (amax_out != nullptr) local_max = fmaxf(local_max, fabsf(out_v));
+    }
+    if (amax_out != nullptr) {
+        __shared__ float s_amax[8];
+        float blk_max = block_reduce_max_smem<256>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) atomic_max_abs_f32_norm(amax_out, blk_max);
     }
 }
 
@@ -1271,8 +1499,8 @@ __global__ void qk_rmsnorm_3d_mrope_fwd_kernel(const bf16* __restrict__ qkv,
     float qr = rsqrtf(q_ss * (1.0f / 64.0f) + 1e-6f);
     float kr = rsqrtf(k_ss * (1.0f / 64.0f) + 1e-6f);
     if (pair == 0) {
-        q_rstd[head_idx] = qr;
-        k_rstd[head_idx] = kr;
+        if (q_rstd != nullptr) q_rstd[head_idx] = qr;
+        if (k_rstd != nullptr) k_rstd[head_idx] = kr;
     }
 
     float2 qwf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(q_norm_w + h * 64)[pair]);
@@ -1296,6 +1524,180 @@ __global__ void qk_rmsnorm_3d_mrope_fwd_kernel(const bf16* __restrict__ qkv,
     reinterpret_cast<__nv_bfloat162*>(K_out + out_base)[pair] =
         __floats2bfloat162_rn(k_rot0, k_rot1);
     reinterpret_cast<__nv_bfloat162*>(V_out + out_base)[pair] = v2;
+}
+
+__global__ void qk_rmsnorm_3d_mrope_fp8_fwd_kernel(
+    const bf16* __restrict__ qkv, const bf16* __restrict__ q_norm_w,
+    const bf16* __restrict__ k_norm_w, const float* __restrict__ cos_sin_cache,
+    const uint8_t* __restrict__ text_mask, fp8_e4m3* __restrict__ Q_fp8,
+    fp8_e4m3* __restrict__ K_fp8, fp8_e4m3* __restrict__ V_fp8_T, float* __restrict__ q_scales,
+    float* __restrict__ k_scales, float* __restrict__ v_scales, int B, int N_tot, int L, int H,
+    int num_tiles) {
+    // 256 threads = 8 warps; each CTA owns one 64-token x 64-dim tile of (b, h)
+    // Each warp handles 8 tokens; lane 0..31 handles rotary pair 0..31.
+    int tile = blockIdx.x;
+    int bh = blockIdx.y;
+    int b = bh / H;
+    int h = bh % H;
+    int tile_start = tile * 64;
+    int D = H * 64;
+
+    int tid = threadIdx.x;  // 0..255
+    int warp_id = tid >> 5;
+    int pair = tid & 31;
+
+    float2 qwf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(q_norm_w + h * 64)[pair]);
+    float2 kwf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(k_norm_w + h * 64)[pair]);
+
+    float q0_arr[8], q1_arr[8];
+    float k0_arr[8], k1_arr[8];
+    float v0_arr[8], v1_arr[8];
+
+    float q_max = 0.0f;
+    float k_max = 0.0f;
+    float v_max = 0.0f;
+
+#pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        int local_n = warp_id * 8 + step;
+        int n = tile_start + local_n;
+        bool valid = (n < N_tot);
+        if (valid && n < L && text_mask != nullptr) {
+            valid = (text_mask[static_cast<size_t>(b) * L + n] != 0);
+        }
+        if (valid) {
+            int bn = b * N_tot + n;
+            const bf16* row_qkv = qkv + static_cast<size_t>(bn) * (3 * D);
+            float2 qf = __bfloat1622float2(
+                reinterpret_cast<const __nv_bfloat162*>(row_qkv + h * 64)[pair]);
+            float2 kf = __bfloat1622float2(
+                reinterpret_cast<const __nv_bfloat162*>(row_qkv + D + h * 64)[pair]);
+            float2 vf = __bfloat1622float2(
+                reinterpret_cast<const __nv_bfloat162*>(row_qkv + 2 * D + h * 64)[pair]);
+
+            float q_ss = qf.x * qf.x + qf.y * qf.y;
+            float k_ss = kf.x * kf.x + kf.y * kf.y;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q_ss += __shfl_xor_sync(0xffffffff, q_ss, off);
+                k_ss += __shfl_xor_sync(0xffffffff, k_ss, off);
+            }
+            float qr = rsqrtf(q_ss * (1.0f / 64.0f) + 1e-6f);
+            float kr = rsqrtf(k_ss * (1.0f / 64.0f) + 1e-6f);
+
+            float qn0 = qf.x * qr * qwf.x;
+            float qn1 = qf.y * qr * qwf.y;
+            float kn0 = kf.x * kr * kwf.x;
+            float kn1 = kf.y * kr * kwf.y;
+
+            float2 cs =
+                reinterpret_cast<const float2*>(cos_sin_cache + static_cast<size_t>(bn) * 64)[pair];
+            float qr0 = qn0 * cs.x - qn1 * cs.y;
+            float qr1 = qn0 * cs.y + qn1 * cs.x;
+            float kr0 = kn0 * cs.x - kn1 * cs.y;
+            float kr1 = kn0 * cs.y + kn1 * cs.x;
+
+            q0_arr[step] = qr0;
+            q1_arr[step] = qr1;
+            k0_arr[step] = kr0;
+            k1_arr[step] = kr1;
+            v0_arr[step] = vf.x;
+            v1_arr[step] = vf.y;
+
+            q_max = fmaxf(q_max, fmaxf(fabsf(qr0), fabsf(qr1)));
+            k_max = fmaxf(k_max, fmaxf(fabsf(kr0), fabsf(kr1)));
+            v_max = fmaxf(v_max, fmaxf(fabsf(vf.x), fabsf(vf.y)));
+        } else {
+            q0_arr[step] = 0.0f;
+            q1_arr[step] = 0.0f;
+            k0_arr[step] = 0.0f;
+            k1_arr[step] = 0.0f;
+            v0_arr[step] = 0.0f;
+            v1_arr[step] = 0.0f;
+        }
+    }
+
+    // Tile-wide max reduction across all 8 warps (single sync)
+    q_max = warp_reduce_max(q_max);
+    k_max = warp_reduce_max(k_max);
+    v_max = warp_reduce_max(v_max);
+
+    __shared__ float s_qmax[8];
+    __shared__ float s_kmax[8];
+    __shared__ float s_vmax[8];
+    if (pair == 0) {
+        s_qmax[warp_id] = q_max;
+        s_kmax[warp_id] = k_max;
+        s_vmax[warp_id] = v_max;
+    }
+    __syncthreads();
+
+    float tq = (pair < 8) ? s_qmax[pair] : 0.0f;
+    float tk = (pair < 8) ? s_kmax[pair] : 0.0f;
+    float tv = (pair < 8) ? s_vmax[pair] : 0.0f;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        tq = fmaxf(tq, __shfl_down_sync(0xffffffff, tq, off));
+        tk = fmaxf(tk, __shfl_down_sync(0xffffffff, tk, off));
+        tv = fmaxf(tv, __shfl_down_sync(0xffffffff, tv, off));
+    }
+    tq = __shfl_sync(0xffffffff, tq, 0);
+    tk = __shfl_sync(0xffffffff, tk, 0);
+    tv = __shfl_sync(0xffffffff, tv, 0);
+
+    float qs = (tq > 1e-12f) ? fmaxf(tq * (1.0f / 448.0f), 1e-12f) : 1.0f;
+    float ks = (tk > 1e-12f) ? fmaxf(tk * (1.0f / 448.0f), 1e-12f) : 1.0f;
+    float vs = (tv > 1e-12f) ? fmaxf(tv * (1.0f / 448.0f), 1e-12f) : 1.0f;
+    if (tid == 0) {
+        size_t s_idx = static_cast<size_t>(bh) * num_tiles + tile;
+        q_scales[s_idx] = qs;
+        k_scales[s_idx] = ks;
+        v_scales[s_idx] = vs;
+    }
+
+    float inv_q = 1.0f / qs;
+    float inv_k = 1.0f / ks;
+    float inv_v = 1.0f / vs;
+
+    __shared__ uint8_t sV_tmp[64][68];
+    size_t tile_base = (static_cast<size_t>(bh) * num_tiles + tile) * 64ULL * 64ULL;
+
+#pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        int local_n = warp_id * 8 + step;
+        size_t row_off = tile_base + static_cast<size_t>(local_n) * 64ULL;
+        __nv_fp8x2_storage_t q2 =
+            __nv_cvt_float2_to_fp8x2(make_float2(q0_arr[step] * inv_q, q1_arr[step] * inv_q),
+                                     __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t k2 =
+            __nv_cvt_float2_to_fp8x2(make_float2(k0_arr[step] * inv_k, k1_arr[step] * inv_k),
+                                     __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t v2 =
+            __nv_cvt_float2_to_fp8x2(make_float2(v0_arr[step] * inv_v, v1_arr[step] * inv_v),
+                                     __NV_SATFINITE, __NV_E4M3);
+
+        reinterpret_cast<uint16_t*>(Q_fp8 + row_off)[pair] = q2;
+        reinterpret_cast<uint16_t*>(K_fp8 + row_off)[pair] = k2;
+        reinterpret_cast<uint16_t*>(&sV_tmp[local_n][pair * 2])[0] = v2;
+    }
+    __syncthreads();
+
+    // Transpose V_fp8 into [B*H, num_tiles, 64_d, 64_k_perm] via coalesced 128-bit uint4 stores
+    int d = tid >> 2;          // 0..63
+    int k_chunk16 = tid & 3;   // 0..3 -> 16 k_perm elements
+    uint8_t buf[16];
+    int k_base16 = k_chunk16 * 16;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        int pair4 = (j >> 2) & 3;
+        int sub8 = (j >> 1) & 1;
+        int bit = j & 1;
+        int src_n = k_base16 + sub8 * 8 + pair4 * 2 + bit;
+        buf[j] = sV_tmp[src_n][d];
+    }
+    uint4 v4;
+    std::memcpy(&v4, buf, sizeof(v4));
+    *reinterpret_cast<uint4*>(V_fp8_T + tile_base + static_cast<size_t>(d) * 64ULL + k_base16) = v4;
 }
 
 __global__ void qk_rmsnorm_3d_mrope_bwd_kernel(
@@ -1399,39 +1801,137 @@ __global__ void qk_rmsnorm_bwd_epilogue_kernel(bf16* __restrict__ dq_norm_w,
 // ----------------------------------------------------------------------------
 // SwiGLU, SiLU, GELU (fwd + bwd, 2D grids + uint4 vectorization + __expf)
 // ----------------------------------------------------------------------------
+template <bool TRACK_AMAX = false>
 __global__ void swiglu_fwd_vec_kernel(const bf16* __restrict__ gate_up, bf16* __restrict__ out,
-                                      int rows, int d_ffn) {
+                                      int rows, int d_ffn,
+                                      float* __restrict__ amax_out = nullptr) {
     int d8 = d_ffn >> 3;
     int r = blockIdx.x * blockDim.y + threadIdx.y;
     int c = blockIdx.y * blockDim.x + threadIdx.x;
-    if (r >= rows || c >= d8) return;
-
-    const bf16* row = gate_up + static_cast<size_t>(r) * (2 * d_ffn);
-    Bf16x8 vu = reinterpret_cast<const Bf16x8*>(row)[c];
-    Bf16x8 vv = reinterpret_cast<const Bf16x8*>(row + d_ffn)[c];
-    Bf16x8 vo;
+    float local_max = 0.0f;
+    if (r < rows && c < d8) {
+        const bf16* row = gate_up + static_cast<size_t>(r) * (2 * d_ffn);
+        Bf16x8 vu = reinterpret_cast<const Bf16x8*>(row)[c];
+        Bf16x8 vv = reinterpret_cast<const Bf16x8*>(row + d_ffn)[c];
+        Bf16x8 vo;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        float2 fu = __bfloat1622float2(vu.v[k]);
-        float2 fv = __bfloat1622float2(vv.v[k]);
-        float sig0 = 1.0f / (1.0f + __expf(-fu.x));
-        float sig1 = 1.0f / (1.0f + __expf(-fu.y));
-        vo.v[k] = __floats2bfloat162_rn((fu.x * sig0) * fv.x, (fu.y * sig1) * fv.y);
+        for (int k = 0; k < 4; ++k) {
+            float2 fu = __bfloat1622float2(vu.v[k]);
+            float2 fv = __bfloat1622float2(vv.v[k]);
+            float sig0 = 1.0f / (1.0f + __expf(-fu.x));
+            float sig1 = 1.0f / (1.0f + __expf(-fu.y));
+            float o0 = (fu.x * sig0) * fv.x;
+            float o1 = (fu.y * sig1) * fv.y;
+            vo.v[k] = __floats2bfloat162_rn(o0, o1);
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(o0), fabsf(o1)));
+            }
+        }
+        reinterpret_cast<Bf16x8*>(out + static_cast<size_t>(r) * d_ffn)[c] = vo;
     }
-    reinterpret_cast<Bf16x8*>(out + static_cast<size_t>(r) * d_ffn)[c] = vo;
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[8];
+        int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int nwarps = (blockDim.x * blockDim.y) >> 5;
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) s_amax[wid] = local_max;
+        __syncthreads();
+        if (wid == 0) {
+            float best = (lane < nwarps) ? s_amax[lane] : 0.0f;
+            best = warp_reduce_max(best);
+            if (lane == 0 && best > 0.0f) atomic_max_abs_f32_norm(amax_out, best);
+        }
+    }
+}
+
+__global__ void swiglu_mxfp8_fwd_kernel(const bf16* __restrict__ gate_up,
+                                        fp8_e4m3* __restrict__ q_out,
+                                        uint8_t* __restrict__ sf_out, int rows, int d_ffn) {
+    int k_blocks = d_ffn >> 5;
+    int num_tile_cols = (k_blocks + 3) >> 2;
+    int tx_global = blockIdx.x * blockDim.x + threadIdx.x;
+    int kb = tx_global >> 2;
+    int sub_lane = tx_global & 3;
+    int k_off = (kb << 5) + (sub_lane << 3);
+    bool k_valid = (kb < k_blocks);
+
+    int by_i = static_cast<int>(blockDim.y);
+    int r_limit = ((rows + by_i - 1) / by_i) * by_i;
+    int r_stride = static_cast<int>(gridDim.y) * by_i;
+
+    for (int r = blockIdx.y * by_i + static_cast<int>(threadIdx.y); r < r_limit; r += r_stride) {
+        bool valid = k_valid && (r < rows);
+        float vals[8];
+        float amax = 0.0f;
+        if (valid) {
+            const bf16* row = gate_up + static_cast<size_t>(r) * (2 * d_ffn);
+            Bf16x8 vu = *reinterpret_cast<const Bf16x8*>(row + k_off);
+            Bf16x8 vv = *reinterpret_cast<const Bf16x8*>(row + d_ffn + k_off);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fu = __bfloat1622float2(vu.v[k]);
+                float2 fv = __bfloat1622float2(vv.v[k]);
+                float sig0 = 1.0f / (1.0f + __expf(-fu.x));
+                float sig1 = 1.0f / (1.0f + __expf(-fu.y));
+                float o0 = (fu.x * sig0) * fv.x;
+                float o1 = (fu.y * sig1) * fv.y;
+                vals[2 * k] = o0;
+                vals[2 * k + 1] = o1;
+                amax = fmaxf(amax, fmaxf(fabsf(o0), fabsf(o1)));
+            }
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+        if (valid) {
+            uint8_t e = encode_ue8m0_from_amax(amax);
+            float inv_scale = decode_ue8m0_inv(e);
+            fp8_e4m3 q8[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
+            }
+            uint2 packed;
+            std::memcpy(&packed, q8, sizeof(packed));
+            *reinterpret_cast<uint2*>(q_out + static_cast<size_t>(r) * d_ffn + k_off) = packed;
+            if (sub_lane == 0) {
+                sf_out[mxfp8_sf_swizzle_offset(r, kb, num_tile_cols)] = e;
+            }
+        }
+    }
 }
 
 __global__ void swiglu_fwd_scalar_kernel(const bf16* __restrict__ gate_up, bf16* __restrict__ out,
-                                         int rows, int d_ffn) {
+                                         int rows, int d_ffn,
+                                         float* __restrict__ amax_out = nullptr) {
     int r = blockIdx.x * blockDim.y + threadIdx.y;
     int c = blockIdx.y * blockDim.x + threadIdx.x;
-    if (r >= rows || c >= d_ffn) return;
-
-    const bf16* row = gate_up + static_cast<size_t>(r) * (2 * d_ffn);
-    float u = __bfloat162float(row[c]);
-    float v = __bfloat162float(row[d_ffn + c]);
-    float sig = 1.0f / (1.0f + __expf(-u));
-    out[static_cast<size_t>(r) * d_ffn + c] = __float2bfloat16((u * sig) * v);
+    float local_max = 0.0f;
+    if (r < rows && c < d_ffn) {
+        const bf16* row = gate_up + static_cast<size_t>(r) * (2 * d_ffn);
+        float u = __bfloat162float(row[c]);
+        float v = __bfloat162float(row[d_ffn + c]);
+        float sig = 1.0f / (1.0f + __expf(-u));
+        float o = (u * sig) * v;
+        out[static_cast<size_t>(r) * d_ffn + c] = __float2bfloat16(o);
+        if (amax_out != nullptr) local_max = fabsf(o);
+    }
+    if (amax_out != nullptr) {
+        __shared__ float s_amax[8];
+        int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int nwarps = (blockDim.x * blockDim.y) >> 5;
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) s_amax[wid] = local_max;
+        __syncthreads();
+        if (wid == 0) {
+            float best = (lane < nwarps) ? s_amax[lane] : 0.0f;
+            best = warp_reduce_max(best);
+            if (lane == 0 && best > 0.0f) atomic_max_abs_f32_norm(amax_out, best);
+        }
+    }
 }
 
 __global__ void swiglu_bwd_vec_kernel(const bf16* __restrict__ dout,
@@ -1571,29 +2071,106 @@ __device__ __forceinline__ float gelu_bwd_elem(float dyv, float v) {
     return dyv * dgelu;
 }
 
-__global__ void gelu_fwd_vec_kernel(const bf16* __restrict__ x, bf16* __restrict__ y, size_t n) {
+template <bool TRACK_AMAX = false>
+__global__ void gelu_fwd_vec_kernel(const bf16* __restrict__ x, bf16* __restrict__ y, size_t n,
+                                    float* __restrict__ amax_out = nullptr) {
     size_t vec_n = n >> 3;
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    float local_max = 0.0f;
     if (idx < vec_n) {
         Bf16x8 vx = reinterpret_cast<const Bf16x8*>(x)[idx];
         Bf16x8 vy;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float2 f = __bfloat1622float2(vx.v[k]);
-            vy.v[k] = __floats2bfloat162_rn(gelu_fwd_elem(f.x), gelu_fwd_elem(f.y));
+            float g0 = gelu_fwd_elem(f.x);
+            float g1 = gelu_fwd_elem(f.y);
+            vy.v[k] = __floats2bfloat162_rn(g0, g1);
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(g0), fabsf(g1)));
+            }
         }
         reinterpret_cast<Bf16x8*>(y)[idx] = vy;
     } else if (idx == vec_n) {
         for (size_t i = vec_n << 3; i < n; ++i) {
-            y[i] = __float2bfloat16(gelu_fwd_elem(__bfloat162float(x[i])));
+            float g = gelu_fwd_elem(__bfloat162float(x[i]));
+            y[i] = __float2bfloat16(g);
+            if constexpr (TRACK_AMAX) local_max = fmaxf(local_max, fabsf(g));
+        }
+    }
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[8];
+        float blk_max = block_reduce_max_smem<256>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) {
+            atomic_max_abs_f32_norm(amax_out, blk_max);
         }
     }
 }
 
-__global__ void gelu_fwd_scalar_kernel(const bf16* __restrict__ x, bf16* __restrict__ y, size_t n) {
+__global__ void gelu_mxfp8_fwd_kernel(const bf16* __restrict__ x, fp8_e4m3* __restrict__ q_out,
+                                      uint8_t* __restrict__ sf_out, int rows, int K) {
+    int k_blocks = K >> 5;
+    int num_tile_cols = (k_blocks + 3) >> 2;
+    int tx_global = blockIdx.x * blockDim.x + threadIdx.x;
+    int kb = tx_global >> 2;
+    int sub_lane = tx_global & 3;
+    int k_off = (kb << 5) + (sub_lane << 3);
+    bool k_valid = (kb < k_blocks);
+
+    int by_i = static_cast<int>(blockDim.y);
+    int r_limit = ((rows + by_i - 1) / by_i) * by_i;
+    int r_stride = static_cast<int>(gridDim.y) * by_i;
+
+    for (int r = blockIdx.y * by_i + static_cast<int>(threadIdx.y); r < r_limit; r += r_stride) {
+        bool valid = k_valid && (r < rows);
+        float vals[8];
+        float amax = 0.0f;
+        size_t elem_off = static_cast<size_t>(r) * K + k_off;
+        if (valid) {
+            Bf16x8 vx = *reinterpret_cast<const Bf16x8*>(x + elem_off);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(vx.v[k]);
+                float g0 = gelu_fwd_elem(f.x);
+                float g1 = gelu_fwd_elem(f.y);
+                vals[2 * k] = g0;
+                vals[2 * k + 1] = g1;
+                amax = fmaxf(amax, fmaxf(fabsf(g0), fabsf(g1)));
+            }
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+        if (valid) {
+            uint8_t e = encode_ue8m0_from_amax(amax);
+            float inv_scale = decode_ue8m0_inv(e);
+            fp8_e4m3 q8[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
+            }
+            uint2 packed;
+            std::memcpy(&packed, q8, sizeof(packed));
+            *reinterpret_cast<uint2*>(q_out + elem_off) = packed;
+            if (sub_lane == 0) {
+                sf_out[mxfp8_sf_swizzle_offset(r, kb, num_tile_cols)] = e;
+            }
+        }
+    }
+}
+
+__global__ void gelu_fwd_scalar_kernel(const bf16* __restrict__ x, bf16* __restrict__ y, size_t n,
+                                       float* __restrict__ amax_out = nullptr) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    float local_max = 0.0f;
     if (i < n) {
-        y[i] = __float2bfloat16(gelu_fwd_elem(__bfloat162float(x[i])));
+        float g = gelu_fwd_elem(__bfloat162float(x[i]));
+        y[i] = __float2bfloat16(g);
+        if (amax_out != nullptr) local_max = fabsf(g);
+    }
+    if (amax_out != nullptr) {
+        __shared__ float s_amax[8];
+        float blk_max = block_reduce_max_smem<256>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) atomic_max_abs_f32_norm(amax_out, blk_max);
     }
 }
 
@@ -1812,9 +2389,10 @@ __global__ void masked_attn_pool_bwd_kernel(const bf16* __restrict__ dpooled,
 
 }  // namespace
 
-void sinusoidal_timestep_256_fwd(CudaContext& ctx, const float* t, bf16* out, int B, int dim) {
+void sinusoidal_timestep_256_fwd(CudaContext& ctx, const float* t, bf16* out, int B, int dim,
+                                 float* zero_two_slots) {
     if (B <= 0 || dim <= 0) return;
-    sinusoidal_timestep_kernel<<<B, dim / 2, 0, ctx.stream>>>(t, out, B, dim);
+    sinusoidal_timestep_kernel<<<B, dim / 2, 0, ctx.stream>>>(t, out, B, dim, zero_two_slots);
 }
 
 void add_bf16(CudaContext& ctx, const bf16* a, const bf16* b, bf16* out, size_t n) {
@@ -1896,27 +2474,172 @@ void rmsnorm_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* we
 
 void rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf16* w, const bf16* global_mod,
                        const bf16* table_mod, int mod_stride, int g_slot, int b_slot, bf16* y,
-                       float* rstd, int B, int T, int D, float eps) {
+                       float* rstd, int B, int T, int D, float eps, float* out_amax_opt) {
     if (B <= 0 || T <= 0 || D <= 0) return;
     dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
     if ((D & 7) == 0 && D <= 2048 && is_aligned16(x) && is_aligned16(w) &&
         is_aligned16(global_mod) && is_aligned16(table_mod) && is_aligned16(y)) {
-        if (D <= 256) {
-            rmsnorm_adaln_fwd_vec_kernel<32><<<grid, 32, 0, ctx.stream>>>(
-                x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
-        } else if (D <= 512) {
-            rmsnorm_adaln_fwd_vec_kernel<64><<<grid, 64, 0, ctx.stream>>>(
-                x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
-        } else if (D <= 1024) {
-            rmsnorm_adaln_fwd_vec_kernel<128><<<grid, 128, 0, ctx.stream>>>(
-                x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+        if (out_amax_opt != nullptr) {
+            if (D <= 256) {
+                rmsnorm_adaln_fwd_vec_kernel<32, true, false><<<grid, 32, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
+                    out_amax_opt);
+            } else if (D <= 512) {
+                rmsnorm_adaln_fwd_vec_kernel<64, true, false><<<grid, 64, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
+                    out_amax_opt);
+            } else if (D <= 1024) {
+                rmsnorm_adaln_fwd_vec_kernel<128, true, false><<<grid, 128, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
+                    out_amax_opt);
+            } else {
+                rmsnorm_adaln_fwd_vec_kernel<256, true, false><<<grid, 256, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
+                    out_amax_opt);
+            }
         } else {
-            rmsnorm_adaln_fwd_vec_kernel<256><<<grid, 256, 0, ctx.stream>>>(
-                x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            if (D <= 256) {
+                rmsnorm_adaln_fwd_vec_kernel<32, false, false><<<grid, 32, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            } else if (D <= 512) {
+                rmsnorm_adaln_fwd_vec_kernel<64, false, false><<<grid, 64, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            } else if (D <= 1024) {
+                rmsnorm_adaln_fwd_vec_kernel<128, false, false><<<grid, 128, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            } else {
+                rmsnorm_adaln_fwd_vec_kernel<256, false, false><<<grid, 256, 0, ctx.stream>>>(
+                    x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            }
         }
     } else {
         rmsnorm_adaln_fwd_general_kernel<<<grid, 256, 0, ctx.stream>>>(
-            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps);
+            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
+            out_amax_opt);
+    }
+}
+
+void rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* x, const bf16* w,
+                             const bf16* global_mod, const bf16* table_mod, int mod_stride,
+                             int g_slot, int b_slot, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T,
+                             int D, float eps) {
+    if (B <= 0 || T <= 0 || D <= 0) return;
+    if (D > 2048 || (D % 32) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) || !is_aligned16(w) ||
+        !is_aligned16(global_mod) || !is_aligned16(table_mod)) {
+        throw std::invalid_argument(
+            "rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*T)%128==0, 16B alignment");
+    }
+    dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
+    if (D <= 256) {
+        rmsnorm_adaln_fwd_vec_kernel<32, false, true><<<grid, 32, 0, ctx.stream>>>(
+            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, nullptr, nullptr, B, T, D, eps,
+            nullptr, q_out, sf_out);
+    } else if (D <= 512) {
+        rmsnorm_adaln_fwd_vec_kernel<64, false, true><<<grid, 64, 0, ctx.stream>>>(
+            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, nullptr, nullptr, B, T, D, eps,
+            nullptr, q_out, sf_out);
+    } else if (D <= 1024) {
+        rmsnorm_adaln_fwd_vec_kernel<128, false, true><<<grid, 128, 0, ctx.stream>>>(
+            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, nullptr, nullptr, B, T, D, eps,
+            nullptr, q_out, sf_out);
+    } else {
+        rmsnorm_adaln_fwd_vec_kernel<256, false, true><<<grid, 256, 0, ctx.stream>>>(
+            x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, nullptr, nullptr, B, T, D, eps,
+            nullptr, q_out, sf_out);
+    }
+}
+
+void uskip_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip, const bf16* gate,
+                             const bf16* w, const bf16* global_mod, const bf16* table_mod,
+                             int mod_stride, int g_slot, int b_slot, bf16* x_out, bf16* y_out,
+                             float* rstd, int B, int L, int N_img, int D, bool visual_only,
+                             float eps, float* out_amax_opt) {
+    int N_tot = L + N_img;
+    if (B <= 0 || N_tot <= 0 || D <= 0) return;
+    bool aligned = is_aligned16(prev) && is_aligned16(skip) && is_aligned16(gate) &&
+                   is_aligned16(w) && is_aligned16(global_mod) && is_aligned16(table_mod) &&
+                   (x_out == nullptr || is_aligned16(x_out)) && is_aligned16(y_out);
+    if ((D & 7) == 0 && D <= 2048 && aligned) {
+        dim3 grid(static_cast<unsigned>(N_tot), static_cast<unsigned>(B));
+        if (out_amax_opt != nullptr) {
+            if (D <= 256) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<32, true, false><<<grid, 32, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else if (D <= 512) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<64, true, false><<<grid, 64, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else if (D <= 1024) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<128, true, false><<<grid, 128, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<256, true, false><<<grid, 256, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            }
+        } else {
+            if (D <= 256) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<32, false, false><<<grid, 32, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else if (D <= 512) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<64, false, false><<<grid, 64, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else if (D <= 1024) {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<128, false, false><<<grid, 128, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else {
+                uskip_rmsnorm_adaln_fwd_vec_kernel<256, false, false><<<grid, 256, 0, ctx.stream>>>(
+                    prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out,
+                    y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            }
+        }
+    } else {
+        if (x_out == nullptr) {
+            throw std::invalid_argument(
+                "uskip_rmsnorm_adaln_fwd fallback requires non-null x_out");
+        }
+        uskip_add_fwd(ctx, prev, skip, gate, x_out, B, L, N_img, D, visual_only);
+        rmsnorm_adaln_fwd(ctx, x_out, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y_out,
+                          rstd, B, N_tot, D, eps, out_amax_opt);
+    }
+}
+
+void uskip_rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip,
+                                   const bf16* gate, const bf16* w, const bf16* global_mod,
+                                   const bf16* table_mod, int mod_stride, int g_slot, int b_slot,
+                                   bf16* x_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int L,
+                                   int N_img, int D, bool visual_only, float eps) {
+    int N_tot = L + N_img;
+    if (B <= 0 || N_tot <= 0 || D <= 0) return;
+    if (D > 2048 || (D % 32) != 0 || ((B * N_tot) % 128) != 0 || !is_aligned16(prev) ||
+        !is_aligned16(skip) || !is_aligned16(gate) || !is_aligned16(w) ||
+        !is_aligned16(global_mod) || !is_aligned16(table_mod) ||
+        (x_out != nullptr && !is_aligned16(x_out))) {
+        throw std::invalid_argument(
+            "uskip_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*N_tot)%128==0, 16B alignment");
+    }
+    dim3 grid(static_cast<unsigned>(N_tot), static_cast<unsigned>(B));
+    if (D <= 256) {
+        uskip_rmsnorm_adaln_fwd_vec_kernel<32, false, true><<<grid, 32, 0, ctx.stream>>>(
+            prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out, nullptr,
+            nullptr, B, L, N_tot, D, visual_only, eps, nullptr, q_out, sf_out);
+    } else if (D <= 512) {
+        uskip_rmsnorm_adaln_fwd_vec_kernel<64, false, true><<<grid, 64, 0, ctx.stream>>>(
+            prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out, nullptr,
+            nullptr, B, L, N_tot, D, visual_only, eps, nullptr, q_out, sf_out);
+    } else if (D <= 1024) {
+        uskip_rmsnorm_adaln_fwd_vec_kernel<128, false, true><<<grid, 128, 0, ctx.stream>>>(
+            prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out, nullptr,
+            nullptr, B, L, N_tot, D, visual_only, eps, nullptr, q_out, sf_out);
+    } else {
+        uskip_rmsnorm_adaln_fwd_vec_kernel<256, false, true><<<grid, 256, 0, ctx.stream>>>(
+            prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out, nullptr,
+            nullptr, B, L, N_tot, D, visual_only, eps, nullptr, q_out, sf_out);
     }
 }
 
@@ -1925,7 +2648,8 @@ void gated_residual_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf1
                                       int res_mod_stride, int a_slot, const bf16* norm_w,
                                       const bf16* norm_global_mod, const bf16* norm_table_mod,
                                       int norm_mod_stride, int g_slot, int b_slot, bf16* res_out,
-                                      bf16* norm_out, float* rstd, int B, int T, int D, float eps) {
+                                      bf16* norm_out, float* rstd, int B, int T, int D, float eps,
+                                      float* out_amax_opt) {
     if (B <= 0 || T <= 0 || D <= 0) return;
     dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
     bool aligned = is_aligned16(x) && is_aligned16(h) && is_aligned16(res_global_mod) &&
@@ -1933,31 +2657,101 @@ void gated_residual_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf1
                    is_aligned16(norm_global_mod) && is_aligned16(norm_table_mod) &&
                    (res_out == nullptr || is_aligned16(res_out)) && is_aligned16(norm_out);
     if ((D & 7) == 0 && D <= 2048 && aligned) {
-        if (D <= 256) {
-            gated_residual_rmsnorm_adaln_fwd_vec_kernel<32><<<grid, 32, 0, ctx.stream>>>(
-                x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
-                norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out,
-                rstd, B, T, D, eps);
-        } else if (D <= 512) {
-            gated_residual_rmsnorm_adaln_fwd_vec_kernel<64><<<grid, 64, 0, ctx.stream>>>(
-                x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
-                norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out,
-                rstd, B, T, D, eps);
-        } else if (D <= 1024) {
-            gated_residual_rmsnorm_adaln_fwd_vec_kernel<128><<<grid, 128, 0, ctx.stream>>>(
-                x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
-                norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out,
-                rstd, B, T, D, eps);
+        if (out_amax_opt != nullptr) {
+            if (D <= 256) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<32, true, false>
+                    <<<grid, 32, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps, out_amax_opt);
+            } else if (D <= 512) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<64, true, false>
+                    <<<grid, 64, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps, out_amax_opt);
+            } else if (D <= 1024) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<128, true, false>
+                    <<<grid, 128, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps, out_amax_opt);
+            } else {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<256, true, false>
+                    <<<grid, 256, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps, out_amax_opt);
+            }
         } else {
-            gated_residual_rmsnorm_adaln_fwd_vec_kernel<256><<<grid, 256, 0, ctx.stream>>>(
-                x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
-                norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out,
-                rstd, B, T, D, eps);
+            if (D <= 256) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<32, false, false>
+                    <<<grid, 32, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps);
+            } else if (D <= 512) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<64, false, false>
+                    <<<grid, 64, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps);
+            } else if (D <= 1024) {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<128, false, false>
+                    <<<grid, 128, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps);
+            } else {
+                gated_residual_rmsnorm_adaln_fwd_vec_kernel<256, false, false>
+                    <<<grid, 256, 0, ctx.stream>>>(
+                        x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w,
+                        norm_global_mod, norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out,
+                        norm_out, rstd, B, T, D, eps);
+            }
         }
     } else {
         gated_residual_rmsnorm_adaln_fwd_general_kernel<<<grid, 256, 0, ctx.stream>>>(
             x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w, norm_global_mod,
-            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out, rstd, B, T, D, eps);
+            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out, rstd, B, T, D, eps,
+            out_amax_opt);
+    }
+}
+
+void gated_residual_rmsnorm_adaln_mxfp8_fwd(
+    CudaContext& ctx, const bf16* x, const bf16* h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* norm_w,
+    const bf16* norm_global_mod, const bf16* norm_table_mod, int norm_mod_stride, int g_slot,
+    int b_slot, bf16* res_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T, int D, float eps) {
+    if (B <= 0 || T <= 0 || D <= 0) return;
+    if (D > 2048 || (D % 32) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) || !is_aligned16(h) ||
+        !is_aligned16(res_global_mod) || !is_aligned16(res_table_mod) || !is_aligned16(norm_w) ||
+        !is_aligned16(norm_global_mod) || !is_aligned16(norm_table_mod) ||
+        (res_out != nullptr && !is_aligned16(res_out))) {
+        throw std::invalid_argument(
+            "gated_residual_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*T)%128==0, 16B alignment");
+    }
+    dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
+    if (D <= 256) {
+        gated_residual_rmsnorm_adaln_fwd_vec_kernel<32, false, true><<<grid, 32, 0, ctx.stream>>>(
+            x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w, norm_global_mod,
+            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, nullptr, nullptr, B, T, D,
+            eps, nullptr, q_out, sf_out);
+    } else if (D <= 512) {
+        gated_residual_rmsnorm_adaln_fwd_vec_kernel<64, false, true><<<grid, 64, 0, ctx.stream>>>(
+            x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w, norm_global_mod,
+            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, nullptr, nullptr, B, T, D,
+            eps, nullptr, q_out, sf_out);
+    } else if (D <= 1024) {
+        gated_residual_rmsnorm_adaln_fwd_vec_kernel<128, false, true><<<grid, 128, 0, ctx.stream>>>(
+            x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w, norm_global_mod,
+            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, nullptr, nullptr, B, T, D,
+            eps, nullptr, q_out, sf_out);
+    } else {
+        gated_residual_rmsnorm_adaln_fwd_vec_kernel<256, false, true><<<grid, 256, 0, ctx.stream>>>(
+            x, h, res_global_mod, res_table_mod, res_mod_stride, a_slot, norm_w, norm_global_mod,
+            norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, nullptr, nullptr, B, T, D,
+            eps, nullptr, q_out, sf_out);
     }
 }
 
@@ -2164,6 +2958,30 @@ void qk_rmsnorm_3d_mrope_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_no
         H);
 }
 
+void qk_rmsnorm_3d_mrope_fp8_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_norm_w,
+                                 const bf16* k_norm_w, const uint8_t* text_mask, fp8_e4m3* Q_fp8,
+                                 fp8_e4m3* K_fp8, fp8_e4m3* V_fp8_T, float* q_scales,
+                                 float* k_scales, float* v_scales, int B, int L, int H_32, int W_32,
+                                 int H, RopeScalingMode rope_mode, int base_grid, float theta,
+                                 bool is_1d_text_only, const float* cos_sin_cache) {
+    int N_tot = is_1d_text_only ? L : (L + H_32 * W_32);
+    if (B <= 0 || N_tot <= 0 || H <= 0) return;
+
+    if (cos_sin_cache == nullptr) {
+        float* cs_buf = ctx.ensure_rope_cos_sin(static_cast<size_t>(B) * N_tot * 64ULL);
+        int* lv_buf = ctx.ensure_l_valid(static_cast<size_t>(B));
+        prepare_3d_mrope_cache(ctx, text_mask, B, L, H_32, W_32, rope_mode, base_grid, theta,
+                               is_1d_text_only, cs_buf, lv_buf);
+        cos_sin_cache = cs_buf;
+    }
+
+    int num_tiles = (N_tot + 63) / 64;
+    dim3 grid(static_cast<unsigned>(num_tiles), static_cast<unsigned>(B * H));
+    qk_rmsnorm_3d_mrope_fp8_fwd_kernel<<<grid, 256, 0, ctx.stream>>>(
+        qkv, q_norm_w, k_norm_w, cos_sin_cache, text_mask, Q_fp8, K_fp8, V_fp8_T, q_scales,
+        k_scales, v_scales, B, N_tot, L, H, num_tiles);
+}
+
 void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, const bf16* dV,
                              const bf16* qkv, const bf16* q_norm_w, const bf16* k_norm_w,
                              const float* q_rstd, const float* k_rstd, const uint8_t* text_mask,
@@ -2198,26 +3016,53 @@ void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, c
                                                                   tmp + D, D);
 }
 
-void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int d_ffn) {
+void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int d_ffn,
+                float* out_amax_opt) {
     if (rows <= 0 || d_ffn <= 0) return;
     if ((d_ffn & 7) == 0 && is_aligned16(gate_up) && is_aligned16(out)) {
         int d8 = d_ffn >> 3;
-        int bx = std::min(d8, 256);
-        int by = (bx <= 128) ? (256 / bx) : 1;
-        dim3 block(static_cast<unsigned>(bx), static_cast<unsigned>(by));
-        dim3 grid(
-            static_cast<unsigned>(ceil_div(static_cast<size_t>(rows), static_cast<size_t>(by))),
-            static_cast<unsigned>(ceil_div(static_cast<size_t>(d8), static_cast<size_t>(bx))));
-        swiglu_fwd_vec_kernel<<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn);
+        // Power-of-2 bx ensures bx * by == 256 (8 full warps) for warp-safe TRACK_AMAX reduction
+        unsigned bx = 16;
+        while (bx < static_cast<unsigned>(d8) && bx < 256U) bx <<= 1;
+        unsigned by = 256U / bx;
+        dim3 block(bx, by);
+        dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(rows), by)),
+                  static_cast<unsigned>(ceil_div(static_cast<size_t>(d8), bx)));
+        if (out_amax_opt != nullptr) {
+            swiglu_fwd_vec_kernel<true>
+                <<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn, out_amax_opt);
+        } else {
+            swiglu_fwd_vec_kernel<false><<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn);
+        }
     } else {
-        int bx = std::min(d_ffn, 256);
-        int by = (bx <= 128) ? (256 / bx) : 1;
-        dim3 block(static_cast<unsigned>(bx), static_cast<unsigned>(by));
-        dim3 grid(
-            static_cast<unsigned>(ceil_div(static_cast<size_t>(rows), static_cast<size_t>(by))),
-            static_cast<unsigned>(ceil_div(static_cast<size_t>(d_ffn), static_cast<size_t>(bx))));
-        swiglu_fwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn);
+        unsigned bx = 16;
+        while (bx < static_cast<unsigned>(d_ffn) && bx < 256U) bx <<= 1;
+        unsigned by = 256U / bx;
+        dim3 block(bx, by);
+        dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(rows), by)),
+                  static_cast<unsigned>(ceil_div(static_cast<size_t>(d_ffn), bx)));
+        swiglu_fwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn,
+                                                                 out_amax_opt);
     }
+}
+
+void swiglu_mxfp8_fwd(CudaContext& ctx, const bf16* gate_up, fp8_e4m3* q_out, uint8_t* sf_out,
+                      int rows, int d_ffn) {
+    if (rows <= 0 || d_ffn <= 0) return;
+    if ((rows % 128) != 0 || (d_ffn % 32) != 0 || !is_aligned16(gate_up)) {
+        throw std::invalid_argument(
+            "swiglu_mxfp8_fwd requires rows%128==0, d_ffn%32==0, 16B alignment");
+    }
+    int k_blocks = d_ffn >> 5;
+    int threads_per_row = k_blocks << 2;
+    unsigned bx = 16;
+    while (bx < static_cast<unsigned>(threads_per_row) && bx < 256U) bx <<= 1;
+    unsigned by = 256U / bx;
+    unsigned gx = static_cast<unsigned>(ceil_div(static_cast<size_t>(threads_per_row), bx));
+    unsigned gy =
+        static_cast<unsigned>(std::min<size_t>(ceil_div(static_cast<size_t>(rows), by), 65535ULL));
+    swiglu_mxfp8_fwd_kernel<<<dim3(gx, gy), dim3(bx, by), 0, ctx.stream>>>(gate_up, q_out, sf_out,
+                                                                           rows, d_ffn);
 }
 
 void swiglu_bwd(CudaContext& ctx, const bf16* dout, const bf16* gate_up, bf16* dgate_up, int rows,
@@ -2268,16 +3113,38 @@ void silu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t 
     }
 }
 
-void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n) {
+void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n, float* out_amax_opt) {
     if (n == 0) return;
     if (is_aligned16(x) && is_aligned16(y)) {
         size_t items = (n >> 3) + ((n & 7ULL) ? 1ULL : 0ULL);
-        gelu_fwd_vec_kernel<<<static_cast<int>(ceil_div(items, 256ULL)), 256, 0, ctx.stream>>>(
-            x, y, n);
+        int blocks = static_cast<int>(ceil_div(items, 256ULL));
+        if (out_amax_opt != nullptr) {
+            gelu_fwd_vec_kernel<true><<<blocks, 256, 0, ctx.stream>>>(x, y, n, out_amax_opt);
+        } else {
+            gelu_fwd_vec_kernel<false><<<blocks, 256, 0, ctx.stream>>>(x, y, n);
+        }
     } else {
         gelu_fwd_scalar_kernel<<<static_cast<int>(ceil_div(n, 256ULL)), 256, 0, ctx.stream>>>(
-            x, y, n);
+            x, y, n, out_amax_opt);
     }
+}
+
+void gelu_mxfp8_fwd(CudaContext& ctx, const bf16* x, fp8_e4m3* q_out, uint8_t* sf_out, int rows,
+                    int K) {
+    if (rows <= 0 || K <= 0) return;
+    if ((rows % 128) != 0 || (K % 32) != 0 || !is_aligned16(x)) {
+        throw std::invalid_argument(
+            "gelu_mxfp8_fwd requires rows%128==0, K%32==0, 16B alignment");
+    }
+    int k_blocks = K >> 5;
+    int threads_per_row = k_blocks << 2;
+    unsigned bx = 16;
+    while (bx < static_cast<unsigned>(threads_per_row) && bx < 256U) bx <<= 1;
+    unsigned by = 256U / bx;
+    unsigned gx = static_cast<unsigned>(ceil_div(static_cast<size_t>(threads_per_row), bx));
+    unsigned gy =
+        static_cast<unsigned>(std::min<size_t>(ceil_div(static_cast<size_t>(rows), by), 65535ULL));
+    gelu_mxfp8_fwd_kernel<<<dim3(gx, gy), dim3(bx, by), 0, ctx.stream>>>(x, q_out, sf_out, rows, K);
 }
 
 void gelu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t n) {

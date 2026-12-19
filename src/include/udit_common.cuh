@@ -242,6 +242,9 @@ struct CudaContext {
     std::unordered_map<const bf16*, Mxfp8CachedWeight> mxfp8_weight_cache;
     std::unordered_map<const bf16*, Fp8CachedWeight> fp8_weight_cache;
 
+    // Monotonic epoch incremented on scratch reallocation or weight-cache eviction (CUDA Graph key)
+    uint64_t alloc_epoch = 0;
+
     // Reusable FP8 / MXFP8 quantization + transpose scratch buffers (stream-ordered, grown lazily)
     uint8_t* fp8_buf_a = nullptr;
     size_t fp8_buf_a_bytes = 0;
@@ -251,10 +254,12 @@ struct CudaContext {
     size_t sf_buf_a_bytes = 0;
     uint8_t* sf_buf_b = nullptr;
     size_t sf_buf_b_bytes = 0;
-    // [0..7]: FP8 amax/scale slots, [8]: grad_norm_sq, [9]: grad_scale_dev,
-    // [10..15]: async scalar loss slots, [16..79]: batched muon norms (up to 64 slices)
+    // [0..1]: FP8 weight/bwd amax/scale, [8]: grad_norm_sq, [9]: grad_scale_dev,
+    // [10..15]: async scalar loss slots, [18..81]: batched muon norms (up to 64 slices),
+    // [96..99]: FP8 ping-pong fwd amax (96,97) & scale (98,99)
     float* scalar_scales = nullptr;
     float* h_pinned_scalars = nullptr;
+    int fp8_amax_toggle = 0;
 
     // Reusable Muon NS-5 workspace (batched slices)
     bf16* muon_scratch = nullptr;
@@ -296,6 +301,7 @@ struct CudaContext {
         UDIT_CURAND_CHECK(curandSetPseudoRandomGeneratorSeed(curand_gen, 1337ULL));
         UDIT_CUDA_CHECK(cudaMalloc(&lt_workspace, lt_workspace_bytes));
         UDIT_CUDA_CHECK(cudaMalloc(&scalar_scales, 128 * sizeof(float)));
+        UDIT_CUDA_CHECK(cudaMemset(scalar_scales, 0, 128 * sizeof(float)));
         UDIT_CUDA_CHECK(cudaHostAlloc(&h_pinned_scalars, 32 * sizeof(float), cudaHostAllocDefault));
     }
 
@@ -332,16 +338,21 @@ struct CudaContext {
             if (it_m->second.w_fp8) cudaFreeAsync(it_m->second.w_fp8, stream);
             if (it_m->second.sf_w) cudaFreeAsync(it_m->second.sf_w, stream);
             mxfp8_weight_cache.erase(it_m);
+            ++alloc_epoch;
         }
         auto it_f = fp8_weight_cache.find(w_ptr);
         if (it_f != fp8_weight_cache.end()) {
             if (it_f->second.w_fp8) cudaFreeAsync(it_f->second.w_fp8, stream);
             if (it_f->second.scale_w) cudaFreeAsync(it_f->second.scale_w, stream);
             fp8_weight_cache.erase(it_f);
+            ++alloc_epoch;
         }
     }
 
     void clear_weight_cache() {
+        if (!mxfp8_weight_cache.empty() || !fp8_weight_cache.empty()) {
+            ++alloc_epoch;
+        }
         for (auto& kv : mxfp8_weight_cache) {
             if (kv.second.w_fp8) cudaFreeAsync(kv.second.w_fp8, stream);
             if (kv.second.sf_w) cudaFreeAsync(kv.second.sf_w, stream);
@@ -361,6 +372,7 @@ struct CudaContext {
                 size_t alloc_bytes = ((req + 255ULL) / 256ULL) * 256ULL;
                 UDIT_CUDA_CHECK(cudaMallocAsync(&ptr, alloc_bytes, stream));
                 cap = alloc_bytes;
+                ++alloc_epoch;
             }
         };
         grow(fp8_buf_a, fp8_buf_a_bytes, bytes_a);

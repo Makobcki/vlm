@@ -326,6 +326,7 @@ void UDiTModel::evict_weight_cache() const {
             ctx_.evict_weight_ptr(up->data.data());
         }
     }
+    ++model_graph_epoch_;
 }
 
 ParamTensor* UDiTModel::add_param(const std::string& name, ModuleGroup group, OptimGroup optim,
@@ -639,69 +640,228 @@ void UDiTModel::transformer_block_fwd(const TransformerBlockParams& p, const bf1
                                       const bf16* adaln_mod, const uint8_t* text_mask, bf16* x_out,
                                       TransformerBlockAct& act, int B, int L, int H_32, int W_32,
                                       bool is_1d_text_only, bool save_act,
-                                      const float* cos_sin_cache, bool skip_final_residual) {
+                                      const float* cos_sin_cache, bool skip_final_residual,
+                                      const bf16* uskip_skip, const bf16* uskip_gate,
+                                      bf16* uskip_x_out) {
     const int D = cfg_.d_model;
     const int H = cfg_.n_heads;
-    const int N_tot = is_1d_text_only ? L : (L + H_32 * W_32);
+    const int N_img = is_1d_text_only ? 0 : (H_32 * W_32);
+    const int N_tot = is_1d_text_only ? L : (L + N_img);
     const int rows = B * N_tot;
     const size_t seq_elems = static_cast<size_t>(rows) * D;
     const int wcache = use_weight_cache_ ? 1 : 0;
 
+    const bool fuse_mxfp8 = (!save_act && cfg_.precision == PrecisionMode::MXFP8_SM120F &&
+                             ctx_.is_blackwell_sm120() && (rows % 128 == 0) && (D % 128 == 0) &&
+                             (D <= 2048));
+    const bool fuse_fp8 = (!save_act && cfg_.precision == PrecisionMode::FP8_DYNAMIC &&
+                           (rows % 16 == 0) && (D % 16 == 0) && (D <= 2048));
+
+    auto next_fp8_slots = [&](float*& cur_amax, float*& nxt_amax) {
+        int cur = ctx_.fp8_amax_toggle;
+        int nxt = cur ^ 1;
+        ctx_.fp8_amax_toggle = nxt;
+        cur_amax = ctx_.scalar_scales + 96 + cur;
+        nxt_amax = ctx_.scalar_scales + 96 + nxt;
+    };
+
     if (save_act) {
         act.x_in.copy_from_device(x_in, seq_elems, ctx_.stream);
+        act.rstd1.resize(rows, ctx_.stream);
+        act.q_rstd.resize(static_cast<size_t>(rows) * H, ctx_.stream);
+        act.k_rstd.resize(static_cast<size_t>(rows) * H, ctx_.stream);
+        act.lse.resize(static_cast<size_t>(B) * H * N_tot, ctx_.stream);
+        act.rstd2.resize(rows, ctx_.stream);
     }
-    act.rstd1.resize(rows, ctx_.stream);
-    act.norm1_out.resize(seq_elems, ctx_.stream);
+    const bool use_fp8_attn =
+        (!save_act &&
+         (cfg_.precision == PrecisionMode::FP8_DYNAMIC ||
+          cfg_.precision == PrecisionMode::MXFP8_SM120F) &&
+         ctx_.is_blackwell_sm120());
+
+    if (!fuse_mxfp8) {
+        act.norm1_out.resize(seq_elems, ctx_.stream);
+        act.norm2_out.resize(seq_elems, ctx_.stream);
+    }
     act.qkv.resize(static_cast<size_t>(rows) * 3 * D, ctx_.stream);
-    act.Q.resize(seq_elems, ctx_.stream);
-    act.K.resize(seq_elems, ctx_.stream);
-    act.V.resize(seq_elems, ctx_.stream);
-    act.q_rstd.resize(static_cast<size_t>(rows) * H, ctx_.stream);
-    act.k_rstd.resize(static_cast<size_t>(rows) * H, ctx_.stream);
-    act.attn_out.resize(seq_elems, ctx_.stream);
-    act.lse.resize(static_cast<size_t>(B) * H * N_tot, ctx_.stream);
+    if (!use_fp8_attn) {
+        act.Q.resize(seq_elems, ctx_.stream);
+        act.K.resize(seq_elems, ctx_.stream);
+        act.V.resize(seq_elems, ctx_.stream);
+    }
+    if (!(use_fp8_attn && fuse_mxfp8)) {
+        act.attn_out.resize(seq_elems, ctx_.stream);
+    }
     act.proj_out.resize(seq_elems, ctx_.stream);
     act.x_mid.resize(seq_elems, ctx_.stream);
-    act.rstd2.resize(rows, ctx_.stream);
-    act.norm2_out.resize(seq_elems, ctx_.stream);
     act.gate_up.resize(static_cast<size_t>(rows) * 2 * cfg_.d_ffn, ctx_.stream);
-    act.swiglu_out.resize(static_cast<size_t>(rows) * cfg_.d_ffn, ctx_.stream);
+    if (!(fuse_mxfp8 && (cfg_.d_ffn % 128 == 0))) {
+        act.swiglu_out.resize(static_cast<size_t>(rows) * cfg_.d_ffn, ctx_.stream);
+    }
     act.ffn_out.resize(seq_elems, ctx_.stream);
 
-    // 1. Pre-RMSNorm + AdaLN-Single (gamma1=slot 0, beta1=slot 1)
-    rmsnorm_adaln_fwd(ctx_, x_in, p.norm1_w->data.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 0,
-                      1, act.norm1_out.data(), act.rstd1.data(), B, N_tot, D);
+    float* rstd1_p = save_act ? act.rstd1.data() : nullptr;
+    float* q_rstd_p = save_act ? act.q_rstd.data() : nullptr;
+    float* k_rstd_p = save_act ? act.k_rstd.data() : nullptr;
+    float* lse_p = save_act ? act.lse.data() : nullptr;
+    float* rstd2_p = save_act ? act.rstd2.data() : nullptr;
+    const bf16* x_res = (uskip_skip != nullptr) ? uskip_x_out : x_in;
 
-    // 2. QKV projection (FP8 / MXFP8 / BF16)
-    gemm_linear_fwd(ctx_, act.norm1_out.data(), p.w_qkv->data.data(), nullptr, act.qkv.data(), rows,
-                    3 * D, D, cfg_.precision, wcache);
+    // 1+2. (Optional U-Skip) + Pre-RMSNorm + AdaLN-Single -> QKV projection
+    if (fuse_mxfp8) {
+        size_t q_bytes = static_cast<size_t>(rows) * D;
+        size_t sf_bytes = static_cast<size_t>(rows) * (D >> 5);
+        ctx_.ensure_fp8_scratch(16, q_bytes, 16, sf_bytes);
+        auto* q_buf = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+        if (uskip_skip != nullptr) {
+            uskip_rmsnorm_adaln_mxfp8_fwd(ctx_, x_in, uskip_skip, uskip_gate,
+                                          p.norm1_w->data.data(), adaln_mod,
+                                          p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out, q_buf,
+                                          ctx_.sf_buf_b, B, L, N_img, D, cfg_.uskip_visual_only);
+        } else {
+            rmsnorm_adaln_mxfp8_fwd(ctx_, x_in, p.norm1_w->data.data(), adaln_mod,
+                                    p.adaln_tbl->data.data(), 6, 0, 1, q_buf, ctx_.sf_buf_b, B,
+                                    N_tot, D);
+        }
+        gemm_linear_fwd_mxfp8_prequant(ctx_, q_buf, ctx_.sf_buf_b, p.w_qkv->data.data(), nullptr,
+                                       act.qkv.data(), rows, 3 * D, D, wcache);
+    } else if (fuse_fp8) {
+        float *cur_amax = nullptr, *nxt_amax = nullptr;
+        next_fp8_slots(cur_amax, nxt_amax);
+        if (uskip_skip != nullptr) {
+            uskip_rmsnorm_adaln_fwd(ctx_, x_in, uskip_skip, uskip_gate, p.norm1_w->data.data(),
+                                    adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out,
+                                    act.norm1_out.data(), rstd1_p, B, L, N_img, D,
+                                    cfg_.uskip_visual_only, 1e-6f, cur_amax);
+        } else {
+            rmsnorm_adaln_fwd(ctx_, x_in, p.norm1_w->data.data(), adaln_mod,
+                              p.adaln_tbl->data.data(), 6, 0, 1, act.norm1_out.data(), rstd1_p, B,
+                              N_tot, D, 1e-6f, cur_amax);
+        }
+        gemm_linear_fwd_fp8_with_amax(ctx_, act.norm1_out.data(), cur_amax, nxt_amax,
+                                      p.w_qkv->data.data(), nullptr, act.qkv.data(), rows, 3 * D, D,
+                                      wcache);
+    } else {
+        if (uskip_skip != nullptr) {
+            uskip_rmsnorm_adaln_fwd(ctx_, x_in, uskip_skip, uskip_gate, p.norm1_w->data.data(),
+                                    adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out,
+                                    act.norm1_out.data(), rstd1_p, B, L, N_img, D,
+                                    cfg_.uskip_visual_only);
+        } else {
+            rmsnorm_adaln_fwd(ctx_, x_in, p.norm1_w->data.data(), adaln_mod,
+                              p.adaln_tbl->data.data(), 6, 0, 1, act.norm1_out.data(), rstd1_p, B,
+                              N_tot, D);
+        }
+        gemm_linear_fwd(ctx_, act.norm1_out.data(), p.w_qkv->data.data(), nullptr, act.qkv.data(),
+                        rows, 3 * D, D, cfg_.precision, wcache);
+    }
 
-    // 3. Fused QK-RMSNorm + 3D-mRoPE (or 1D-RoPE for Text Refiner) using precomputed cos/sin cache
-    qk_rmsnorm_3d_mrope_fwd(ctx_, act.qkv.data(), p.q_norm_w->data.data(), p.k_norm_w->data.data(),
-                            text_mask, act.Q.data(), act.K.data(), act.V.data(), act.q_rstd.data(),
-                            act.k_rstd.data(), B, L, H_32, W_32, H, cfg_.rope_scaling,
-                            cfg_.rope_base_grid, cfg_.rope_theta, is_1d_text_only, cos_sin_cache);
-
-    // 4. Native sm_120f FlashAttention (d_head=64)
+    // 3+4+5. QK-RMSNorm + 3D-mRoPE + FlashAttention + W_o projection
     float scale = 1.0f / std::sqrt(static_cast<float>(cfg_.d_head));
-    flash_attn_sm120f_fwd(ctx_, act.Q.data(), act.K.data(), act.V.data(), text_mask,
-                          act.attn_out.data(), act.lse.data(), B, N_tot, L, H, cfg_.d_head, scale);
+    if (use_fp8_attn) {
+        int num_tiles = (N_tot + 63) / 64;
+        size_t fp8_qkv_bytes = static_cast<size_t>(B) * H * num_tiles * 64ULL * 64ULL;
+        size_t scale_elems = static_cast<size_t>(B) * H * num_tiles;
+        act.Q_fp8.resize(fp8_qkv_bytes, ctx_.stream);
+        act.K_fp8.resize(fp8_qkv_bytes, ctx_.stream);
+        act.V_fp8_T.resize(fp8_qkv_bytes, ctx_.stream);
+        act.qkv_fp8_scales.resize(3ULL * scale_elems, ctx_.stream);
+        float* q_sc = act.qkv_fp8_scales.data();
+        float* k_sc = q_sc + scale_elems;
+        float* v_sc = k_sc + scale_elems;
 
-    // 5+6. Output projection + Fused gated residual (alpha1=slot 2) & MLP Pre-RMSNorm + AdaLN (slots 3, 4)
-    gemm_linear_fwd(ctx_, act.attn_out.data(), p.w_o->data.data(), nullptr, act.proj_out.data(),
-                    rows, D, D, cfg_.precision, wcache);
-    gated_residual_rmsnorm_adaln_fwd(ctx_, x_in, act.proj_out.data(), adaln_mod,
-                                     p.adaln_tbl->data.data(), 6, 2, p.norm2_w->data.data(),
-                                     adaln_mod, p.adaln_tbl->data.data(), 6, 3, 4,
-                                     act.x_mid.data(), act.norm2_out.data(), act.rstd2.data(), B,
-                                     N_tot, D);
+        qk_rmsnorm_3d_mrope_fp8_fwd(ctx_, act.qkv.data(), p.q_norm_w->data.data(),
+                                    p.k_norm_w->data.data(), text_mask, act.Q_fp8.data(),
+                                    act.K_fp8.data(), act.V_fp8_T.data(), q_sc, k_sc, v_sc, B, L,
+                                    H_32, W_32, H, cfg_.rope_scaling, cfg_.rope_base_grid,
+                                    cfg_.rope_theta, is_1d_text_only, cos_sin_cache);
 
-    // 7. SwiGLU FFN + gated residual (alpha2 = slot 5)
-    gemm_linear_fwd(ctx_, act.norm2_out.data(), p.w_gate_up->data.data(), nullptr,
-                    act.gate_up.data(), rows, 2 * cfg_.d_ffn, D, cfg_.precision, wcache);
-    swiglu_fwd(ctx_, act.gate_up.data(), act.swiglu_out.data(), rows, cfg_.d_ffn);
-    gemm_linear_fwd(ctx_, act.swiglu_out.data(), p.w_down->data.data(), nullptr, act.ffn_out.data(),
-                    rows, D, cfg_.d_ffn, cfg_.precision, wcache);
+        if (fuse_mxfp8) {
+            size_t q_d_bytes = static_cast<size_t>(rows) * D;
+            size_t sf_d_bytes = static_cast<size_t>(rows) * (D >> 5);
+            ctx_.ensure_fp8_scratch(16, q_d_bytes, 16, sf_d_bytes);
+            auto* q_o = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+            flash_attn_sm120f_fp8_fwd(ctx_, act.Q_fp8.data(), act.K_fp8.data(), act.V_fp8_T.data(),
+                                      q_sc, k_sc, v_sc, text_mask, nullptr, nullptr, q_o,
+                                      ctx_.sf_buf_b, B, N_tot, L, H, cfg_.d_head, scale);
+            gemm_linear_fwd_mxfp8_prequant(ctx_, q_o, ctx_.sf_buf_b, p.w_o->data.data(), nullptr,
+                                           act.proj_out.data(), rows, D, D, wcache);
+        } else if (fuse_fp8) {
+            float *cur_amax = nullptr, *nxt_amax = nullptr;
+            next_fp8_slots(cur_amax, nxt_amax);
+            flash_attn_sm120f_fp8_fwd(ctx_, act.Q_fp8.data(), act.K_fp8.data(), act.V_fp8_T.data(),
+                                      q_sc, k_sc, v_sc, text_mask, act.attn_out.data(), cur_amax,
+                                      nullptr, nullptr, B, N_tot, L, H, cfg_.d_head, scale);
+            gemm_linear_fwd_fp8_with_amax(ctx_, act.attn_out.data(), cur_amax, nxt_amax,
+                                          p.w_o->data.data(), nullptr, act.proj_out.data(), rows, D,
+                                          D, wcache);
+        } else {
+            flash_attn_sm120f_fp8_fwd(ctx_, act.Q_fp8.data(), act.K_fp8.data(), act.V_fp8_T.data(),
+                                      q_sc, k_sc, v_sc, text_mask, act.attn_out.data(), nullptr,
+                                      nullptr, nullptr, B, N_tot, L, H, cfg_.d_head, scale);
+            gemm_linear_fwd(ctx_, act.attn_out.data(), p.w_o->data.data(), nullptr,
+                            act.proj_out.data(), rows, D, D, cfg_.precision, wcache);
+        }
+    } else {
+        qk_rmsnorm_3d_mrope_fwd(ctx_, act.qkv.data(), p.q_norm_w->data.data(),
+                                p.k_norm_w->data.data(), text_mask, act.Q.data(), act.K.data(),
+                                act.V.data(), q_rstd_p, k_rstd_p, B, L, H_32, W_32, H,
+                                cfg_.rope_scaling, cfg_.rope_base_grid, cfg_.rope_theta,
+                                is_1d_text_only, cos_sin_cache);
+        flash_attn_sm120f_fwd(ctx_, act.Q.data(), act.K.data(), act.V.data(), text_mask,
+                              act.attn_out.data(), lse_p, B, N_tot, L, H, cfg_.d_head, scale);
+        gemm_linear_fwd(ctx_, act.attn_out.data(), p.w_o->data.data(), nullptr, act.proj_out.data(),
+                        rows, D, D, cfg_.precision, wcache);
+    }
+
+    if (fuse_mxfp8 && (cfg_.d_ffn % 128 == 0)) {
+        size_t q_d_bytes = static_cast<size_t>(rows) * D;
+        size_t sf_d_bytes = static_cast<size_t>(rows) * (D >> 5);
+        ctx_.ensure_fp8_scratch(16, q_d_bytes, 16, sf_d_bytes);
+        auto* q_d = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+        gated_residual_rmsnorm_adaln_mxfp8_fwd(
+            ctx_, x_res, act.proj_out.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 2,
+            p.norm2_w->data.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 3, 4, act.x_mid.data(),
+            q_d, ctx_.sf_buf_b, B, N_tot, D);
+        gemm_linear_fwd_mxfp8_prequant(ctx_, q_d, ctx_.sf_buf_b, p.w_gate_up->data.data(), nullptr,
+                                       act.gate_up.data(), rows, 2 * cfg_.d_ffn, D, wcache);
+
+        size_t q_f_bytes = static_cast<size_t>(rows) * cfg_.d_ffn;
+        size_t sf_f_bytes = static_cast<size_t>(rows) * (cfg_.d_ffn >> 5);
+        ctx_.ensure_fp8_scratch(16, q_f_bytes, 16, sf_f_bytes);
+        auto* q_f = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+        swiglu_mxfp8_fwd(ctx_, act.gate_up.data(), q_f, ctx_.sf_buf_b, rows, cfg_.d_ffn);
+        gemm_linear_fwd_mxfp8_prequant(ctx_, q_f, ctx_.sf_buf_b, p.w_down->data.data(), nullptr,
+                                       act.ffn_out.data(), rows, D, cfg_.d_ffn, wcache);
+    } else if (fuse_fp8 && (cfg_.d_ffn % 16 == 0)) {
+        float *cur_amax = nullptr, *nxt_amax = nullptr;
+        next_fp8_slots(cur_amax, nxt_amax);
+        gated_residual_rmsnorm_adaln_fwd(ctx_, x_res, act.proj_out.data(), adaln_mod,
+                                         p.adaln_tbl->data.data(), 6, 2, p.norm2_w->data.data(),
+                                         adaln_mod, p.adaln_tbl->data.data(), 6, 3, 4,
+                                         act.x_mid.data(), act.norm2_out.data(), rstd2_p, B, N_tot,
+                                         D, 1e-6f, cur_amax);
+        gemm_linear_fwd_fp8_with_amax(ctx_, act.norm2_out.data(), cur_amax, nxt_amax,
+                                      p.w_gate_up->data.data(), nullptr, act.gate_up.data(), rows,
+                                      2 * cfg_.d_ffn, D, wcache);
+
+        next_fp8_slots(cur_amax, nxt_amax);
+        swiglu_fwd(ctx_, act.gate_up.data(), act.swiglu_out.data(), rows, cfg_.d_ffn, cur_amax);
+        gemm_linear_fwd_fp8_with_amax(ctx_, act.swiglu_out.data(), cur_amax, nxt_amax,
+                                      p.w_down->data.data(), nullptr, act.ffn_out.data(), rows, D,
+                                      cfg_.d_ffn, wcache);
+    } else {
+        gated_residual_rmsnorm_adaln_fwd(ctx_, x_res, act.proj_out.data(), adaln_mod,
+                                         p.adaln_tbl->data.data(), 6, 2, p.norm2_w->data.data(),
+                                         adaln_mod, p.adaln_tbl->data.data(), 6, 3, 4,
+                                         act.x_mid.data(), act.norm2_out.data(), rstd2_p, B, N_tot,
+                                         D);
+        gemm_linear_fwd(ctx_, act.norm2_out.data(), p.w_gate_up->data.data(), nullptr,
+                        act.gate_up.data(), rows, 2 * cfg_.d_ffn, D, cfg_.precision, wcache);
+        swiglu_fwd(ctx_, act.gate_up.data(), act.swiglu_out.data(), rows, cfg_.d_ffn);
+        gemm_linear_fwd(ctx_, act.swiglu_out.data(), p.w_down->data.data(), nullptr,
+                        act.ffn_out.data(), rows, D, cfg_.d_ffn, cfg_.precision, wcache);
+    }
     if (!skip_final_residual && x_out != nullptr) {
         gated_residual_fwd(ctx_, act.x_mid.data(), act.ffn_out.data(), adaln_mod,
                            p.adaln_tbl->data.data(), 6, 5, x_out, B, N_tot, D);
@@ -797,26 +957,79 @@ void UDiTModel::convnext_block_fwd(const ConvNeXtBlockParams& p, const bf16* x_i
     const size_t elems = static_cast<size_t>(rows) * C;
     const int wcache = use_weight_cache_ ? 1 : 0;
 
+    const bool fuse_mxfp8 = (!save_act && cfg_.precision == PrecisionMode::MXFP8_SM120F &&
+                             ctx_.is_blackwell_sm120() && (rows % 128 == 0) && (C % 128 == 0) &&
+                             (C_mid % 128 == 0) && (C <= 2048));
+    const bool fuse_fp8 = (!save_act && cfg_.precision == PrecisionMode::FP8_DYNAMIC &&
+                           (rows % 16 == 0) && (C % 16 == 0) && (C_mid % 16 == 0) && (C <= 2048));
+
     if (save_act) {
         act.x_in.copy_from_device(x_in, elems, ctx_.stream);
+        act.rstd.resize(rows, ctx_.stream);
     }
     act.dw_out.resize(elems, ctx_.stream);
-    act.rstd.resize(rows, ctx_.stream);
-    act.mod_out.resize(elems, ctx_.stream);
+    if (!fuse_mxfp8) {
+        act.mod_out.resize(elems, ctx_.stream);
+        act.act_out.resize(static_cast<size_t>(rows) * C_mid, ctx_.stream);
+    }
     act.pw1_out.resize(static_cast<size_t>(rows) * C_mid, ctx_.stream);
-    act.act_out.resize(static_cast<size_t>(rows) * C_mid, ctx_.stream);
     act.pw2_out.resize(elems, ctx_.stream);
 
     depthwise_conv7x7_nhwc_fwd(ctx_, x_in, p.dw_w->data.data(), act.dw_out.data(), B, H_16, W_16,
                                C);
-    rmsnorm_adaln_fwd(ctx_, act.dw_out.data(), p.norm_w->data.data(), adaln_conv,
-                      p.adaln_tbl->data.data(), 3, 0, 1, act.mod_out.data(), act.rstd.data(), B, T,
-                      C);
-    gemm_linear_fwd(ctx_, act.mod_out.data(), p.pw1_w->data.data(), p.pw1_b->data.data(),
-                    act.pw1_out.data(), rows, C_mid, C, cfg_.precision, wcache);
-    gelu_fwd(ctx_, act.pw1_out.data(), act.act_out.data(), static_cast<size_t>(rows) * C_mid);
-    gemm_linear_fwd(ctx_, act.act_out.data(), p.pw2_w->data.data(), p.pw2_b->data.data(),
-                    act.pw2_out.data(), rows, C, C_mid, cfg_.precision, wcache);
+
+    if (fuse_mxfp8) {
+        size_t q1_bytes = static_cast<size_t>(rows) * C;
+        size_t sf1_bytes = static_cast<size_t>(rows) * (C >> 5);
+        ctx_.ensure_fp8_scratch(16, q1_bytes, 16, sf1_bytes);
+        auto* q1 = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+        rmsnorm_adaln_mxfp8_fwd(ctx_, act.dw_out.data(), p.norm_w->data.data(), adaln_conv,
+                                p.adaln_tbl->data.data(), 3, 0, 1, q1, ctx_.sf_buf_b, B, T, C);
+        gemm_linear_fwd_mxfp8_prequant(ctx_, q1, ctx_.sf_buf_b, p.pw1_w->data.data(),
+                                       p.pw1_b->data.data(), act.pw1_out.data(), rows, C_mid, C,
+                                       wcache);
+
+        size_t q2_bytes = static_cast<size_t>(rows) * C_mid;
+        size_t sf2_bytes = static_cast<size_t>(rows) * (C_mid >> 5);
+        ctx_.ensure_fp8_scratch(16, q2_bytes, 16, sf2_bytes);
+        auto* q2 = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
+        gelu_mxfp8_fwd(ctx_, act.pw1_out.data(), q2, ctx_.sf_buf_b, rows, C_mid);
+        gemm_linear_fwd_mxfp8_prequant(ctx_, q2, ctx_.sf_buf_b, p.pw2_w->data.data(),
+                                       p.pw2_b->data.data(), act.pw2_out.data(), rows, C, C_mid,
+                                       wcache);
+    } else if (fuse_fp8) {
+        int cur = ctx_.fp8_amax_toggle;
+        int nxt = cur ^ 1;
+        ctx_.fp8_amax_toggle = nxt;
+        float* cur_amax = ctx_.scalar_scales + 96 + cur;
+        float* nxt_amax = ctx_.scalar_scales + 96 + nxt;
+        rmsnorm_adaln_fwd(ctx_, act.dw_out.data(), p.norm_w->data.data(), adaln_conv,
+                          p.adaln_tbl->data.data(), 3, 0, 1, act.mod_out.data(), nullptr, B, T, C,
+                          1e-6f, cur_amax);
+        gemm_linear_fwd_fp8_with_amax(ctx_, act.mod_out.data(), cur_amax, nxt_amax,
+                                      p.pw1_w->data.data(), p.pw1_b->data.data(),
+                                      act.pw1_out.data(), rows, C_mid, C, wcache);
+
+        cur = ctx_.fp8_amax_toggle;
+        nxt = cur ^ 1;
+        ctx_.fp8_amax_toggle = nxt;
+        cur_amax = ctx_.scalar_scales + 96 + cur;
+        nxt_amax = ctx_.scalar_scales + 96 + nxt;
+        gelu_fwd(ctx_, act.pw1_out.data(), act.act_out.data(), static_cast<size_t>(rows) * C_mid,
+                 cur_amax);
+        gemm_linear_fwd_fp8_with_amax(ctx_, act.act_out.data(), cur_amax, nxt_amax,
+                                      p.pw2_w->data.data(), p.pw2_b->data.data(),
+                                      act.pw2_out.data(), rows, C, C_mid, wcache);
+    } else {
+        rmsnorm_adaln_fwd(ctx_, act.dw_out.data(), p.norm_w->data.data(), adaln_conv,
+                          p.adaln_tbl->data.data(), 3, 0, 1, act.mod_out.data(),
+                          save_act ? act.rstd.data() : nullptr, B, T, C);
+        gemm_linear_fwd(ctx_, act.mod_out.data(), p.pw1_w->data.data(), p.pw1_b->data.data(),
+                        act.pw1_out.data(), rows, C_mid, C, cfg_.precision, wcache);
+        gelu_fwd(ctx_, act.pw1_out.data(), act.act_out.data(), static_cast<size_t>(rows) * C_mid);
+        gemm_linear_fwd(ctx_, act.act_out.data(), p.pw2_w->data.data(), p.pw2_b->data.data(),
+                        act.pw2_out.data(), rows, C, C_mid, cfg_.precision, wcache);
+    }
     if (x_out != nullptr) {
         gated_residual_fwd(ctx_, x_in, act.pw2_out.data(), adaln_conv, p.adaln_tbl->data.data(), 3,
                            2, x_out, B, T, C);
@@ -858,6 +1071,86 @@ void UDiTModel::convnext_block_bwd(const ConvNeXtBlockParams& p, const bf16* dx_
     add_inplace_bf16(ctx_, dx_in, ws_cb_dpw2_.data(), elems);
 }
 
+void UDiTModel::prepare_text_cache(const bf16* txt_hidden, const uint8_t* text_mask, int B, int L,
+                                   int H, int W, ForwardOutputs& out) {
+    if (H % 32 != 0 || W % 32 != 0) {
+        throw std::invalid_argument("H and W must be multiples of 32px");
+    }
+    if (L <= 0 || L > cfg_.max_text_len) {
+        throw std::invalid_argument("L must be in [1, max_text_len]");
+    }
+
+    const int D = cfg_.d_model;
+    const int H_32 = H / 32;
+    const int W_32 = W / 32;
+    const int N_tot = L + H_32 * W_32;
+    const int wcache = use_weight_cache_ ? 1 : 0;
+
+    const void* prev_txt_proj = act_txt_proj_.data();
+    const void* prev_pool_emb = act_pool_emb_.data();
+    const void* prev_rope_txt = rope_cos_sin_txt_.data();
+    const void* prev_rope_dit = rope_cos_sin_dit_.data();
+    const void* prev_c_pool = out.c_pool.data();
+
+    act_txt_norm_.resize(static_cast<size_t>(B) * L * cfg_.d_txt, ctx_.stream);
+    act_txt_proj_.resize(static_cast<size_t>(B) * L * D, ctx_.stream);
+    rmsnorm_fwd(ctx_, txt_hidden, txt_proj_norm_->data.data(), act_txt_norm_.data(), nullptr,
+                B * L, cfg_.d_txt);
+    gemm_linear_fwd(ctx_, act_txt_norm_.data(), txt_proj_w_->data.data(), txt_proj_b_->data.data(),
+                    act_txt_proj_.data(), B * L, D, cfg_.d_txt, PrecisionMode::BF16_BASE, wcache);
+
+    act_pool_norm_.resize(static_cast<size_t>(B) * L * D, ctx_.stream);
+    act_pool_logits_.resize(static_cast<size_t>(B) * L * cfg_.n_heads, ctx_.stream);
+    act_pool_weights_.resize(static_cast<size_t>(B) * cfg_.n_heads * L, ctx_.stream);
+    act_pool_weighted_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+    act_c_pool_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+
+    rmsnorm_fwd(ctx_, act_txt_proj_.data(), txt_pool_norm_->data.data(), act_pool_norm_.data(),
+                nullptr, B * L, D);
+    gemm_linear_fwd(ctx_, act_pool_norm_.data(), txt_pool_score_w_->data.data(), nullptr,
+                    act_pool_logits_.data(), B * L, cfg_.n_heads, D, PrecisionMode::BF16_BASE,
+                    wcache);
+    masked_attn_pool_fwd(ctx_, act_pool_norm_.data(), act_pool_logits_.data(), text_mask,
+                         act_pool_weighted_.data(), act_pool_weights_.data(), B, L, cfg_.n_heads,
+                         cfg_.d_head);
+    gemm_linear_fwd(ctx_, act_pool_weighted_.data(), txt_pool_out_w_->data.data(),
+                    txt_pool_out_b_->data.data(), act_c_pool_.data(), B, D, D,
+                    PrecisionMode::BF16_BASE, wcache);
+
+    act_pool_silu_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+    act_pool_emb_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+    silu_fwd(ctx_, act_c_pool_.data(), act_pool_silu_.data(), static_cast<size_t>(B) * D);
+    gemm_linear_fwd(ctx_, act_pool_silu_.data(), pool_fc_w_->data.data(), pool_fc_b_->data.data(),
+                    act_pool_emb_.data(), B, D, D, PrecisionMode::BF16_BASE, wcache);
+
+    out.c_pool.copy_from_device(act_c_pool_.data(), static_cast<size_t>(B) * D, ctx_.stream);
+
+    rope_l_valid_.resize(static_cast<size_t>(B), ctx_.stream);
+    rope_cos_sin_txt_.resize(static_cast<size_t>(B) * L * 64, ctx_.stream);
+    prepare_3d_mrope_cache(ctx_, text_mask, B, L, 0, 0, cfg_.rope_scaling, cfg_.rope_base_grid,
+                           cfg_.rope_theta, true, rope_cos_sin_txt_.data(), rope_l_valid_.data());
+
+    rope_cos_sin_dit_.resize(static_cast<size_t>(B) * N_tot * 64, ctx_.stream);
+    prepare_3d_mrope_cache(ctx_, text_mask, B, L, H_32, W_32, cfg_.rope_scaling,
+                           cfg_.rope_base_grid, cfg_.rope_theta, false, rope_cos_sin_dit_.data(),
+                           rope_l_valid_.data());
+
+    txt_cache_valid_ = true;
+    txt_cache_ptr_ = txt_hidden;
+    txt_cache_mask_ptr_ = text_mask;
+    txt_cache_B_ = B;
+    txt_cache_L_ = L;
+    rope_dit_cache_valid_ = true;
+    rope_dit_cache_H32_ = H_32;
+    rope_dit_cache_W32_ = W_32;
+
+    if (prev_txt_proj != act_txt_proj_.data() || prev_pool_emb != act_pool_emb_.data() ||
+        prev_rope_txt != rope_cos_sin_txt_.data() || prev_rope_dit != rope_cos_sin_dit_.data() ||
+        prev_c_pool != out.c_pool.data()) {
+        ++model_graph_epoch_;
+    }
+}
+
 void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hidden,
                         const uint8_t* text_mask, int B, int L, int H, int W, ForwardOutputs& out,
                         bool save_for_backward, bool run_repa, bool run_distill, bool run_disc,
@@ -867,6 +1160,10 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
     }
     if (L <= 0 || L > cfg_.max_text_len) {
         throw std::invalid_argument("L must be in [1, max_text_len]");
+    }
+
+    if (save_for_backward || B != cached_B_ || L != cached_L_ || H != cached_H_ || W != cached_W_) {
+        ++model_graph_epoch_;
     }
 
     cached_B_ = B;
@@ -902,6 +1199,7 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
                           txt_cache_B_ == B && txt_cache_L_ == L);
     if (save_for_backward || !reuse_text_cache) {
         txt_cache_valid_ = false;
+        rope_dit_cache_valid_ = false;
     }
 
     if (!txt_cache_hit) {
@@ -933,6 +1231,14 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
                         txt_pool_out_b_->data.data(), act_c_pool_.data(), B, D, D,
                         PrecisionMode::BF16_BASE, wcache);
 
+        // Precompute timestep-invariant MLP_pool(c_pool) once per prompt
+        act_pool_silu_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+        act_pool_emb_.resize(static_cast<size_t>(B) * D, ctx_.stream);
+        silu_fwd(ctx_, act_c_pool_.data(), act_pool_silu_.data(), static_cast<size_t>(B) * D);
+        gemm_linear_fwd(ctx_, act_pool_silu_.data(), pool_fc_w_->data.data(),
+                        pool_fc_b_->data.data(), act_pool_emb_.data(), B, D, D,
+                        PrecisionMode::BF16_BASE, wcache);
+
         rope_l_valid_.resize(static_cast<size_t>(B), ctx_.stream);
         rope_cos_sin_txt_.resize(static_cast<size_t>(B) * L * 64, ctx_.stream);
         prepare_3d_mrope_cache(ctx_, text_mask, B, L, 0, 0, cfg_.rope_scaling, cfg_.rope_base_grid,
@@ -947,27 +1253,27 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
             txt_cache_L_ = L;
         }
     }
-    out.c_pool.copy_from_device(act_c_pool_.data(), static_cast<size_t>(B) * D, ctx_.stream);
+    if (!txt_cache_hit || out.c_pool.size() != static_cast<size_t>(B) * D) {
+        out.c_pool.copy_from_device(act_c_pool_.data(), static_cast<size_t>(B) * D, ctx_.stream);
+    }
 
     // Global Conditioning: e = MLP_t(Sinusoidal256(t)) + MLP_pool(c_pool)
+    // Reset ping-pong FP8 amax slots deterministically on GPU inside sinusoidal_timestep_kernel
+    ctx_.fp8_amax_toggle = 0;
     act_t_sin_.resize(static_cast<size_t>(B) * cfg_.time_sin_dim, ctx_.stream);
     act_t_fc1_.resize(static_cast<size_t>(B) * D, ctx_.stream);
     act_t_silu_.resize(static_cast<size_t>(B) * D, ctx_.stream);
     act_t_emb_.resize(static_cast<size_t>(B) * D, ctx_.stream);
-    sinusoidal_timestep_256_fwd(ctx_, t_dev, act_t_sin_.data(), B, cfg_.time_sin_dim);
+    sinusoidal_timestep_256_fwd(ctx_, t_dev, act_t_sin_.data(), B, cfg_.time_sin_dim,
+                                ctx_.scalar_scales + 96);
     gemm_linear_fwd(ctx_, act_t_sin_.data(), time_fc1_w_->data.data(), time_fc1_b_->data.data(),
                     act_t_fc1_.data(), B, D, cfg_.time_sin_dim, PrecisionMode::BF16_BASE, wcache);
     silu_fwd(ctx_, act_t_fc1_.data(), act_t_silu_.data(), static_cast<size_t>(B) * D);
     gemm_linear_fwd(ctx_, act_t_silu_.data(), time_fc2_w_->data.data(), time_fc2_b_->data.data(),
                     act_t_emb_.data(), B, D, D, PrecisionMode::BF16_BASE, wcache);
 
-    act_pool_silu_.resize(static_cast<size_t>(B) * D, ctx_.stream);
-    act_pool_emb_.resize(static_cast<size_t>(B) * D, ctx_.stream);
     act_e_.resize(static_cast<size_t>(B) * D, ctx_.stream);
     act_e_silu_.resize(static_cast<size_t>(B) * D, ctx_.stream);
-    silu_fwd(ctx_, act_c_pool_.data(), act_pool_silu_.data(), static_cast<size_t>(B) * D);
-    gemm_linear_fwd(ctx_, act_pool_silu_.data(), pool_fc_w_->data.data(), pool_fc_b_->data.data(),
-                    act_pool_emb_.data(), B, D, D, PrecisionMode::BF16_BASE, wcache);
     add_bf16(ctx_, act_t_emb_.data(), act_pool_emb_.data(), act_e_.data(),
              static_cast<size_t>(B) * D);
     silu_fwd(ctx_, act_e_.data(), act_e_silu_.data(), static_cast<size_t>(B) * D);
@@ -1092,12 +1398,21 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
     concat_seq_fwd(ctx_, act_txt_refined_.data(), act_h_img_in_.data(), act_z0_.data(), B, L, N_img,
                    D);
 
-    // Precompute 3D-mRoPE cos/sin table ONCE for all Core DiT blocks
-    rope_l_valid_.resize(static_cast<size_t>(B), ctx_.stream);
-    rope_cos_sin_dit_.resize(static_cast<size_t>(B) * N_tot * 64, ctx_.stream);
-    prepare_3d_mrope_cache(ctx_, text_mask, B, L, H_32, W_32, cfg_.rope_scaling,
-                           cfg_.rope_base_grid, cfg_.rope_theta, false, rope_cos_sin_dit_.data(),
-                           rope_l_valid_.data());
+    // Precompute 3D-mRoPE cos/sin table ONCE per prompt + resolution for all Core DiT blocks
+    bool dit_rope_hit = (txt_cache_hit && rope_dit_cache_valid_ && rope_dit_cache_H32_ == H_32 &&
+                         rope_dit_cache_W32_ == W_32);
+    if (!dit_rope_hit) {
+        rope_l_valid_.resize(static_cast<size_t>(B), ctx_.stream);
+        rope_cos_sin_dit_.resize(static_cast<size_t>(B) * N_tot * 64, ctx_.stream);
+        prepare_3d_mrope_cache(ctx_, text_mask, B, L, H_32, W_32, cfg_.rope_scaling,
+                               cfg_.rope_base_grid, cfg_.rope_theta, false,
+                               rope_cos_sin_dit_.data(), rope_l_valid_.data());
+        if (!save_for_backward && txt_cache_valid_) {
+            rope_dit_cache_valid_ = true;
+            rope_dit_cache_H32_ = H_32;
+            rope_dit_cache_W32_ = W_32;
+        }
+    }
 
     // Build execution schedule
     dit_schedule_.clear();
@@ -1146,32 +1461,46 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
             (rec.loop_iter >= 0) ? act_adaln_dit_loop_[rec.loop_iter].data() : act_adaln_dit_.data();
 
         const bf16* z_block_in = z_cur;
+        const bf16* fused_uskip_skip = nullptr;
+        const bf16* fused_uskip_gate = nullptr;
+        bf16* fused_uskip_out = nullptr;
         if (rec.uskip_src_idx >= 0) {
-            uskip_add_fwd(ctx_, z_cur, act_uskip_saved_[rec.uskip_src_idx].data(),
-                          uskip_gates_[rec.uskip_src_idx]->data.data(), ws_dit_in_.data(), B, L,
-                          N_img, D, cfg_.uskip_visual_only);
-            z_block_in = ws_dit_in_.data();
+            if (!save_for_backward) {
+                fused_uskip_skip = act_uskip_saved_[rec.uskip_src_idx].data();
+                fused_uskip_gate = uskip_gates_[rec.uskip_src_idx]->data.data();
+                fused_uskip_out = ws_dit_in_.data();
+            } else {
+                uskip_add_fwd(ctx_, z_cur, act_uskip_saved_[rec.uskip_src_idx].data(),
+                              uskip_gates_[rec.uskip_src_idx]->data.data(), ws_dit_in_.data(), B, L,
+                              N_img, D, cfg_.uskip_visual_only);
+                z_block_in = ws_dit_in_.data();
+            }
         }
 
         if (save_for_backward && cfg_.grad_checkpoint_dit) {
             act_dit_inputs_[s].copy_from_device(z_block_in, z_elems, ctx_.stream);
         }
 
-        bf16* z_nxt = (s == dit_schedule_.size() - 1)
-                          ? act_z_final_.data()
-                          : ((s % 2 == 0) ? ws_dit_a_.data() : ws_dit_b_.data());
+        // Zero-copy U-Skip: encoder blocks write directly into act_uskip_saved_[block_idx]
+        bool need_uskip_save =
+            (rec.block_idx < half && (!cfg_.looped_dit_v11 || rec.block_idx < cfg_.loop_start_block));
+        bf16* z_nxt = nullptr;
+        if (s == dit_schedule_.size() - 1) {
+            z_nxt = act_z_final_.data();
+        } else if (need_uskip_save) {
+            act_uskip_saved_[rec.block_idx].resize(z_elems, ctx_.stream);
+            z_nxt = act_uskip_saved_[rec.block_idx].data();
+        } else {
+            z_nxt = (s % 2 == 0) ? ws_dit_a_.data() : ws_dit_b_.data();
+        }
 
         bool store_full = save_for_backward && !cfg_.grad_checkpoint_dit;
         TransformerBlockAct& act_slot = store_full ? act_dit_full_[s] : act_dit_scratch_;
         transformer_block_fwd(dit_blocks_[rec.block_idx], z_block_in, mod_ptr, text_mask, z_nxt,
                               act_slot, B, L, H_32, W_32, false, store_full,
-                              rope_cos_sin_dit_.data(), false);
+                              rope_cos_sin_dit_.data(), false, fused_uskip_skip, fused_uskip_gate,
+                              fused_uskip_out);
         z_cur = z_nxt;
-
-        // Save encoder U-skip state (skip unused inner slots when looped_dit_v11 is enabled)
-        if (rec.block_idx < half && (!cfg_.looped_dit_v11 || rec.block_idx < cfg_.loop_start_block)) {
-            act_uskip_saved_[rec.block_idx].copy_from_device(z_cur, z_elems, ctx_.stream);
-        }
 
         // REPA tap after block 9 (final pass if looped)
         bool is_repa_step = (rec.block_idx == cfg_.repa_tap_block) &&
@@ -1234,7 +1563,7 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
     concat_channels_nhwc_fwd(ctx_, act_up_shuf_.data(), act_h_enc64_.data(), act_skip_cat_.data(),
                              spatial16, C, C);
     rmsnorm_fwd(ctx_, act_skip_cat_.data(), skip_norm_w_->data.data(), act_skip_norm_.data(),
-                act_skip_rstd_.data(), spatial16, 2 * C);
+                save_for_backward ? act_skip_rstd_.data() : nullptr, spatial16, 2 * C);
     gemm_linear_fwd(ctx_, act_skip_norm_.data(), skip_conv_w_->data.data(),
                     skip_conv_b_->data.data(), act_skip_out_.data(), spatial16, C, 2 * C,
                     cfg_.precision, wcache);
@@ -1299,7 +1628,7 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
 
     rmsnorm_adaln_fwd(ctx_, act_dec_out_.data(), out_norm_w_->data.data(), act_adaln_conv_.data(),
                       out_adaln_tbl_->data.data(), 3, 0, 1, act_out_mod_.data(),
-                      act_out_rstd_.data(), B, H_16 * W_16, C);
+                      save_for_backward ? act_out_rstd_.data() : nullptr, B, H_16 * W_16, C);
     im2col_3x3_nhwc(ctx_, act_out_mod_.data(), act_out_col_.data(), B, H_16, W_16, C);
     gemm_linear_fwd(ctx_, act_out_col_.data(), out_conv_w_->data.data(), out_conv_b_->data.data(),
                     act_out_conv_.data(), spatial16, C_patch, C * 9, PrecisionMode::BF16_BASE,
@@ -1795,6 +2124,8 @@ float UDiTModel::optimizer_step(int step_idx, float inv_accum_scale, bool sync_m
     }
 
     txt_cache_valid_ = false;
+    rope_dit_cache_valid_ = false;
+    ++model_graph_epoch_;
     if (sync_metrics) {
         ctx_.sync();
         return std::sqrt(ctx_.h_pinned_scalars[7]) * inv_accum_scale;
@@ -1914,6 +2245,7 @@ void UDiTModel::load_checkpoint(const std::string& path) {
 
     ema_steps_since_update_ = 0;
     txt_cache_valid_ = false;
+    rope_dit_cache_valid_ = false;
     evict_weight_cache();
     ctx_.sync();
 }

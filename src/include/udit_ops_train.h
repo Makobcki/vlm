@@ -108,6 +108,7 @@ private:
 class UDiTTrainer {
 public:
     explicit UDiTTrainer(UDiTModel& model);
+    ~UDiTTrainer();
 
     /**
      * @brief Stage 1 (256px warmup) & Stage 2 (512px pretrain): L_RF + lambda_repa * L_REPA.
@@ -141,6 +142,42 @@ public:
                          DeviceBuffer<bf16>& latent_out, const bf16* init_noise_opt = nullptr);
 
 private:
+    struct SampleGraphKey {
+        int B = 0;
+        int L = 0;
+        int H = 0;
+        int W = 0;
+        bool use_cfg = false;
+        bool has_mask = false;
+        uint32_t cfg_scale_bits = 0;
+        int precision = 0;
+        bool looped = false;
+        uint64_t model_epoch = 0;
+        uint64_t ctx_alloc_epoch = 0;
+        const void* latent_ptr = nullptr;
+        const void* step_v_pred_ptr = nullptr;
+        const void* mask_ptr = nullptr;
+        const void* t_buf_ptr = nullptr;
+        const void* cfg_x_ptr = nullptr;
+        const void* cfg_v_comb_ptr = nullptr;
+        const void* d_t_sched_ptr = nullptr;
+        const void* d_dt_sched_ptr = nullptr;
+        const void* d_graph_step_ptr = nullptr;
+
+        bool operator==(const SampleGraphKey& o) const {
+            return B == o.B && L == o.L && H == o.H && W == o.W && use_cfg == o.use_cfg &&
+                   has_mask == o.has_mask && cfg_scale_bits == o.cfg_scale_bits &&
+                   precision == o.precision && looped == o.looped &&
+                   model_epoch == o.model_epoch && ctx_alloc_epoch == o.ctx_alloc_epoch &&
+                   latent_ptr == o.latent_ptr && step_v_pred_ptr == o.step_v_pred_ptr &&
+                   mask_ptr == o.mask_ptr && t_buf_ptr == o.t_buf_ptr &&
+                   cfg_x_ptr == o.cfg_x_ptr && cfg_v_comb_ptr == o.cfg_v_comb_ptr &&
+                   d_t_sched_ptr == o.d_t_sched_ptr && d_dt_sched_ptr == o.d_dt_sched_ptr &&
+                   d_graph_step_ptr == o.d_graph_step_ptr;
+        }
+    };
+
+    void invalidate_sample_graph();
     void fill_gaussian_bf16(DeviceBuffer<bf16>& buf, size_t count);
 
     UDiTModel& model_;
@@ -155,9 +192,15 @@ private:
     DeviceBuffer<bf16> dfeat0_buf_;
     DeviceBuffer<bf16> dfeat1_buf_;
     DeviceBuffer<uint8_t> dropped_mask_buf_;
+    DeviceBuffer<uint8_t> sample_mask_buf_;
     DeviceBuffer<bf16> cfg_x_buf_, cfg_txt_buf_, cfg_v_comb_;
     DeviceBuffer<uint8_t> cfg_mask_buf_;
     DeviceBuffer<float> cfg_t_buf_;
+    DeviceBuffer<float> d_t_sched_, d_dt_sched_;
+    DeviceBuffer<int> d_graph_step_;
+    cudaGraphExec_t sample_graph_exec_ = nullptr;
+    SampleGraphKey sample_graph_key_{};
+    bool sample_graph_valid_ = false;
     DeviceBuffer<bf16> dmd_z_roll_, dmd_x0_hat_, dmd_dx0_hat_, dmd_dlogit_, dmd_zero_dv_;
     DeviceBuffer<bf16> dmd_dx_t_gan_, dmd_dv_gan_, dmd_dfake_v_, dmd_dlogit_fake_;
     DeviceBuffer<bf16> dmd_x_t_real_, dmd_v_dummy_, dmd_dlogit_real_;

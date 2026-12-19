@@ -99,11 +99,13 @@ __global__ void reduce_amax_bf16_kernel(const bf16* __restrict__ x, size_t n,
 template <typename Fp8T, bool ALIGNED>
 __global__ void quantize_bf16_to_fp8_kernel(const bf16* __restrict__ x, Fp8T* __restrict__ out,
                                             size_t n, const float* __restrict__ amax_ptr,
-                                            float* __restrict__ scale_out, float fp8_max) {
+                                            float* __restrict__ scale_out, float fp8_max,
+                                            float* __restrict__ next_amax_zero = nullptr) {
     float a = amax_ptr[0];
     float scale = (a > 1e-12f) ? fmaxf(a / fp8_max, 1e-12f) : 1.0f;
-    if (scale_out != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
-        scale_out[0] = scale;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        if (scale_out != nullptr) scale_out[0] = scale;
+        if (next_amax_zero != nullptr) next_amax_zero[0] = 0.0f;
     }
     float inv_scale = 1.0f / scale;
 
@@ -1089,8 +1091,11 @@ inline void launch_quantize_mxfp8_swizzled(CudaContext& ctx, const bf16* src, fp
     }
 }
 
-void compute_amax_bf16(CudaContext& ctx, const bf16* src, size_t n, float* amax_slot) {
-    UDIT_CUDA_CHECK(cudaMemsetAsync(amax_slot, 0, sizeof(float), ctx.stream));
+void compute_amax_bf16(CudaContext& ctx, const bf16* src, size_t n, float* amax_slot,
+                       bool zero_first = true) {
+    if (zero_first) {
+        UDIT_CUDA_CHECK(cudaMemsetAsync(amax_slot, 0, sizeof(float), ctx.stream));
+    }
     if (is_aligned_bytes(src, 16)) {
         size_t n_vec = (n + 7ULL) >> 3;
         int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 512ULL));
@@ -1105,25 +1110,28 @@ void compute_amax_bf16(CudaContext& ctx, const bf16* src, size_t n, float* amax_
 
 template <typename Fp8T>
 void quantize_tensor_from_amax(CudaContext& ctx, const bf16* src, Fp8T* dst, size_t n,
-                               const float* amax_slot, float* scale_slot, float fp8_max) {
+                               const float* amax_slot, float* scale_slot, float fp8_max,
+                               float* next_amax_zero = nullptr) {
     bool aligned = is_aligned_bytes(src, 16) && is_aligned_bytes(dst, 8);
     if (aligned) {
         size_t work = (n >> 3) + (n & 7ULL);
         int q_blocks = std::max(1, static_cast<int>(ceil_div(work, 256ULL)));
-        quantize_bf16_to_fp8_kernel<Fp8T, true>
-            <<<q_blocks, 256, 0, ctx.stream>>>(src, dst, n, amax_slot, scale_slot, fp8_max);
+        quantize_bf16_to_fp8_kernel<Fp8T, true><<<q_blocks, 256, 0, ctx.stream>>>(
+            src, dst, n, amax_slot, scale_slot, fp8_max, next_amax_zero);
     } else {
         int q_blocks = std::max(1, static_cast<int>(ceil_div(n, 256ULL)));
-        quantize_bf16_to_fp8_kernel<Fp8T, false>
-            <<<q_blocks, 256, 0, ctx.stream>>>(src, dst, n, amax_slot, scale_slot, fp8_max);
+        quantize_bf16_to_fp8_kernel<Fp8T, false><<<q_blocks, 256, 0, ctx.stream>>>(
+            src, dst, n, amax_slot, scale_slot, fp8_max, next_amax_zero);
     }
 }
 
 template <typename Fp8T>
 void quantize_tensor_dynamic(CudaContext& ctx, const bf16* src, Fp8T* dst, size_t n,
-                             float* amax_slot, float* scale_slot, float fp8_max) {
-    compute_amax_bf16(ctx, src, n, amax_slot);
-    quantize_tensor_from_amax<Fp8T>(ctx, src, dst, n, amax_slot, scale_slot, fp8_max);
+                             float* amax_slot, float* scale_slot, float fp8_max,
+                             bool zero_first = true, float* next_amax_zero = nullptr) {
+    compute_amax_bf16(ctx, src, n, amax_slot, zero_first);
+    quantize_tensor_from_amax<Fp8T>(ctx, src, dst, n, amax_slot, scale_slot, fp8_max,
+                                    next_amax_zero);
 }
 
 template <typename Fp8T>
@@ -1329,6 +1337,7 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
                 launch_quantize_mxfp8_swizzled(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8),
                                                cw.sf_w, N, K);
                 ctx.mxfp8_weight_cache[W] = cw;
+                ++ctx.alloc_epoch;
                 it = ctx.mxfp8_weight_cache.find(W);
             }
             w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
@@ -1375,6 +1384,7 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
                                                   bytes_w, ctx.scalar_scales + 0, cw.scale_w,
                                                   448.0f);
                 ctx.fp8_weight_cache[W] = cw;
+                ++ctx.alloc_epoch;
                 it = ctx.fp8_weight_cache.find(W);
             }
             w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
@@ -1390,12 +1400,18 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
         }
 
         auto* x_fp8 = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_b);
-        quantize_tensor_dynamic<fp8_e4m3>(ctx, X, x_fp8, bytes_x, ctx.scalar_scales + 2,
-                                          ctx.scalar_scales + 3, 448.0f);
+        int cur_slot = ctx.fp8_amax_toggle;
+        int nxt_slot = cur_slot ^ 1;
+        ctx.fp8_amax_toggle = nxt_slot;
+        float* amax_x = ctx.scalar_scales + 96 + cur_slot;
+        float* next_amax = ctx.scalar_scales + 96 + nxt_slot;
+        float* scale_x = ctx.scalar_scales + 98 + cur_slot;
+        quantize_tensor_dynamic<fp8_e4m3>(ctx, X, x_fp8, bytes_x, amax_x, scale_x, 448.0f,
+                                          /*zero_first=*/false, /*next_amax_zero=*/next_amax);
 
         done = cublaslt_fp8_tn_matmul(ctx, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, N, M, K, w_fp8, K,
-                                      x_fp8, K, scale_w, ctx.scalar_scales + 3, Y, N, false,
-                                      bias_opt, &bias_applied);
+                                      x_fp8, K, scale_w, scale_x, Y, N, false, bias_opt,
+                                      &bias_applied);
     }
 
     // 3. Base BF16 Tensor Cores (FP32 accumulation)
@@ -1404,6 +1420,118 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
                              bias_opt, &bias_applied);
     }
 
+    if (bias_opt != nullptr && !bias_applied) {
+        launch_add_bias_row_major(ctx, Y, bias_opt, M, N);
+    }
+}
+
+void gemm_linear_fwd_mxfp8_prequant(CudaContext& ctx, const fp8_e4m3* X_fp8, const uint8_t* sf_X,
+                                    const bf16* W, const bf16* bias_opt, bf16* Y, int M, int N,
+                                    int K, int weight_cache_override) {
+    bool use_cache =
+        (weight_cache_override >= 0) ? (weight_cache_override != 0) : ctx.enable_weight_cache;
+    size_t bytes_w = static_cast<size_t>(N) * K;
+    size_t sf_w_bytes = static_cast<size_t>(N) * (K >> 5);
+
+    const fp8_e4m3* w_fp8 = nullptr;
+    const uint8_t* sf_w = nullptr;
+
+    if (use_cache) {
+        auto it = ctx.mxfp8_weight_cache.find(W);
+        if (it == ctx.mxfp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
+            if (it != ctx.mxfp8_weight_cache.end()) {
+                if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
+                if (it->second.sf_w) cudaFreeAsync(it->second.sf_w, ctx.stream);
+            }
+            Mxfp8CachedWeight cw{};
+            cw.N = N;
+            cw.K = K;
+            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
+                                            ctx.stream));
+            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.sf_w, ((sf_w_bytes + 255ULL) / 256ULL) * 256ULL,
+                                            ctx.stream));
+            launch_quantize_mxfp8_swizzled(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8), cw.sf_w,
+                                           N, K);
+            ctx.mxfp8_weight_cache[W] = cw;
+            ++ctx.alloc_epoch;
+            it = ctx.mxfp8_weight_cache.find(W);
+        }
+        w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
+        sf_w = it->second.sf_w;
+    } else {
+        ctx.ensure_fp8_scratch(bytes_w, 16, sf_w_bytes, 16);
+        auto* w_tmp = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_a);
+        launch_quantize_mxfp8_swizzled(ctx, W, w_tmp, ctx.sf_buf_a, N, K);
+        w_fp8 = w_tmp;
+        sf_w = ctx.sf_buf_a;
+    }
+
+    bool bias_applied = false;
+    bool done = cublaslt_mxfp8_tn_matmul_ex(ctx, N, M, K, w_fp8, K, X_fp8, K, sf_w, sf_X, nullptr,
+                                            Y, N, 0.0f, bias_opt, &bias_applied);
+    if (!done) {
+        throw std::runtime_error("gemm_linear_fwd_mxfp8_prequant: cuBLASLt MXFP8 GEMM failed");
+    }
+    if (bias_opt != nullptr && !bias_applied) {
+        launch_add_bias_row_major(ctx, Y, bias_opt, M, N);
+    }
+}
+
+void gemm_linear_fwd_fp8_with_amax(CudaContext& ctx, const bf16* X, const float* amax_x_slot,
+                                   float* next_amax_zero_opt, const bf16* W, const bf16* bias_opt,
+                                   bf16* Y, int M, int N, int K, int weight_cache_override) {
+    bool use_cache =
+        (weight_cache_override >= 0) ? (weight_cache_override != 0) : ctx.enable_weight_cache;
+    size_t bytes_w = static_cast<size_t>(N) * K;
+    size_t bytes_x = static_cast<size_t>(M) * K;
+
+    const fp8_e4m3* w_fp8 = nullptr;
+    const float* scale_w = nullptr;
+
+    if (use_cache) {
+        auto it = ctx.fp8_weight_cache.find(W);
+        if (it == ctx.fp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
+            if (it != ctx.fp8_weight_cache.end()) {
+                if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
+                if (it->second.scale_w) cudaFreeAsync(it->second.scale_w, ctx.stream);
+            }
+            Fp8CachedWeight cw{};
+            cw.N = N;
+            cw.K = K;
+            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
+                                            ctx.stream));
+            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.scale_w, sizeof(float), ctx.stream));
+            quantize_tensor_dynamic<fp8_e4m3>(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8),
+                                              bytes_w, ctx.scalar_scales + 0, cw.scale_w, 448.0f);
+            ctx.fp8_weight_cache[W] = cw;
+            ++ctx.alloc_epoch;
+            it = ctx.fp8_weight_cache.find(W);
+        }
+        w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
+        scale_w = it->second.scale_w;
+        ctx.ensure_fp8_scratch(16, bytes_x);
+    } else {
+        ctx.ensure_fp8_scratch(bytes_w, bytes_x);
+        auto* w_tmp = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_a);
+        quantize_tensor_dynamic<fp8_e4m3>(ctx, W, w_tmp, bytes_w, ctx.scalar_scales + 0,
+                                          ctx.scalar_scales + 1, 448.0f);
+        w_fp8 = w_tmp;
+        scale_w = ctx.scalar_scales + 1;
+    }
+
+    auto* x_fp8 = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_b);
+    float* scale_x = ctx.scalar_scales + 98;
+    quantize_tensor_from_amax<fp8_e4m3>(ctx, X, x_fp8, bytes_x, amax_x_slot, scale_x, 448.0f,
+                                        next_amax_zero_opt);
+
+    bool bias_applied = false;
+    bool done = cublaslt_fp8_tn_matmul(ctx, CUDA_R_8F_E4M3, CUDA_R_8F_E4M3, N, M, K, w_fp8, K,
+                                       x_fp8, K, scale_w, scale_x, Y, N, false, bias_opt,
+                                       &bias_applied);
+    if (!done) {
+        cublaslt_bf16_matmul(ctx, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, 1.0f, W, K, X, K, 0.0f, Y, N,
+                             bias_opt, &bias_applied);
+    }
     if (bias_opt != nullptr && !bias_applied) {
         launch_add_bias_row_major(ctx, Y, bias_opt, M, N);
     }

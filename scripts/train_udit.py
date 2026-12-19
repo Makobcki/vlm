@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""8GB VRAM Trainer for U-DiT-0.4B (Token Masking + REPA-64 + BF16 Muon + Dual CPU EMA).
+
+Usage:
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run python scripts/train_udit.py \
+        --config configs/train/stage1_512_mask75_8gb.yaml \
+        --lan-url http://192.168.1.50:8080
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import yaml
+from torch.utils.data import DataLoader
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from udit_train.checkpointing import (  # noqa: E402
+    AsyncCloudBackup,
+    find_latest_checkpoint,
+    load_training_checkpoint,
+    save_training_checkpoint,
+)
+from udit_train.ema import DualCPUEMA  # noqa: E402
+from udit_train.lan_dataset import FP8BatchIterableDataset, dequantize_batch_on_gpu  # noqa: E402
+from udit_train.model import (  # noqa: E402
+    UDiTConfig,
+    UDiTModel,
+    compute_masked_repa_loss,
+    compute_weighted_rf_loss,
+)
+from udit_train.optimizers import HybridOptimizer  # noqa: E402
+from udit_train.schedules import (  # noqa: E402
+    LinearSchedule,
+    WSDSchedule,
+    sample_stratified_logit_normal_t,
+)
+from udit_train.validator import run_validation_step  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+def _apply_cfg_dropout(
+    text_emb: torch.Tensor,
+    text_mask: torch.Tensor,
+    null_emb_gpu: torch.Tensor,
+    drop_prob: float,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replace selected samples' text embeddings with precomputed `null_text_emb` for CFG."""
+    if drop_prob <= 0.0:
+        return text_emb, text_mask
+    bs, seq_len, d_txt = text_emb.shape
+    drop = torch.rand(bs, device=text_emb.device, generator=generator) < drop_prob
+    if not bool(drop.any().item()):
+        return text_emb, text_mask
+
+    l_null = int(null_emb_gpu.shape[0])
+    target_l = max(seq_len, l_null)
+    if target_l > seq_len:
+        new_emb = torch.zeros((bs, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
+        new_emb[:, :seq_len, :] = text_emb
+        new_mask = torch.zeros((bs, target_l), device=text_mask.device, dtype=text_mask.dtype)
+        new_mask[:, :seq_len] = text_mask
+    else:
+        new_emb = text_emb.clone()
+        new_mask = text_mask.clone()
+
+    null_padded = torch.zeros((target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
+    null_padded[:l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
+    null_mask = torch.zeros((target_l,), device=text_mask.device, dtype=text_mask.dtype)
+    null_mask[:l_null] = 1
+
+    drop_idxs = drop.nonzero(as_tuple=False).squeeze(-1)
+    new_emb[drop_idxs] = null_padded.unsqueeze(0)
+    new_mask[drop_idxs] = null_mask.unsqueeze(0)
+    return new_emb, new_mask
+
+
+def _load_null_emb(path: str | Path | None, d_txt: int, device: torch.device) -> torch.Tensor:
+    p = Path(path) if path else None
+    if p is not None and p.is_file():
+        data = torch.load(p, map_location="cpu", weights_only=False)
+        emb = data["emb"] if isinstance(data, dict) else data
+        return emb.to(device=device, dtype=torch.bfloat16).contiguous()
+    logger.warning("null_text_emb.pt not found at %s; using single zero vector for CFG dropout.", p)
+    return torch.zeros((1, d_txt), device=device, dtype=torch.bfloat16)
+
+
+def _load_yaml_config(path: Path) -> dict[str, Any]:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected dict in YAML config {path}")
+    return raw
+
+
+def _build_udit_config(cfg: dict[str, Any]) -> UDiTConfig:
+    mcfg = cfg.get("model", {})
+    if mcfg.get("micro_test", False):
+        uc = UDiTConfig.micro_test()
+    else:
+        uc = UDiTConfig()
+    for key in (
+        "latent_channels",
+        "d_txt",
+        "c_conv",
+        "conv_expansion",
+        "n_enc_conv",
+        "n_dec_conv",
+        "d_model",
+        "n_heads",
+        "d_head",
+        "d_ffn",
+        "n_dit_blocks",
+        "n_text_refiner",
+        "time_sin_dim",
+        "d_dino",
+        "repa_tap_block",
+        "enable_repa",
+        "uskip_visual_only",
+        "rope_base_grid",
+        "rope_theta",
+        "rope_scaling",
+        "grad_checkpointing",
+    ):
+        if key in mcfg:
+            setattr(uc, key, mcfg[key])
+    uc.validate()
+    return uc
+
+
+def _parse_hw(text: str) -> tuple[int, int]:
+    parts = text.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"Expected HxW format, got {text!r}")
+    return int(parts[0]), int(parts[1])
+
+
+def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Execute the full U-DiT-0.4B training loop and return final summary metrics."""
+    data_cfg = cfg.get("data", {})
+    train_cfg = cfg.get("train", {})
+    opt_cfg = cfg.get("optimizer", {})
+    ema_cfg = cfg.get("ema", {})
+    ckpt_cfg = cfg.get("checkpoint", {})
+    val_cfg = cfg.get("validation", {})
+
+    # CLI overrides
+    source = args.source or str(data_cfg.get("source", "lan"))
+    lan_url = args.lan_url or str(data_cfg.get("lan_url", "http://127.0.0.1:8080"))
+    resolution = int(args.res or data_cfg.get("resolution", 512))
+    micro_bs = int(args.micro_batch_size or train_cfg.get("micro_batch_size", 4))
+    grad_accum = int(args.grad_accum_steps or train_cfg.get("grad_accum_steps", 64))
+    max_steps = args.max_steps if args.max_steps is not None else int(train_cfg.get("max_steps", 0))
+    compile_model = (
+        bool(args.compile)
+        if args.compile is not None
+        else bool(cfg.get("model", {}).get("compile_model", False))
+    )
+    if args.grad_checkpointing:
+        cfg.setdefault("model", {})["grad_checkpointing"] = args.grad_checkpointing
+    if args.mask_ratio is not None:
+        train_cfg["mask_ratio_start"] = float(args.mask_ratio)
+        train_cfg["mask_ratio_end"] = float(args.mask_ratio)
+
+    device = torch.device(
+        args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    seed = int(train_cfg.get("seed", 42))
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.cuda.reset_peak_memory_stats()
+
+    # Build canonical U-DiT-0.4B in BF16 (~0.78 GB VRAM)
+    model_cfg = _build_udit_config(cfg)
+    raw_model = UDiTModel(model_cfg).to(device=device, dtype=torch.bfloat16)
+    budget = raw_model.audit_parameter_budget()
+    logger.info(
+        "U-DiT-0.4B ready on %s | backbone=%d (muon=%d, adamw=%d, mask_tok=%d, repa=%d) | "
+        "grad_ckpt=%s | zero_init=%s",
+        device,
+        budget["backbone_total"],
+        budget["muon_params"],
+        budget["adamw_backbone_params"],
+        budget["mask_token"],
+        budget["aux_repa"],
+        model_cfg.grad_checkpointing,
+        raw_model.verify_zero_init(),
+    )
+
+    model: torch.nn.Module = raw_model
+    if compile_model and device.type == "cuda":
+        torch._dynamo.config.cache_size_limit = max(
+            64, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+        )
+        model = torch.compile(raw_model, dynamic=False)
+        logger.info("Enabled torch.compile(dynamic=False) with cache_size_limit=64")
+
+    # Hybrid optimizer (BF16 Muon + SR, AdamW8bit or StochasticBF16AdamW fallback)
+    fp32_master = bool(opt_cfg.get("fp32_master_weights", False))
+    optimizer = HybridOptimizer(
+        raw_model,
+        muon_lr=float(opt_cfg.get("muon_lr", 1e-3)),
+        muon_momentum=float(opt_cfg.get("muon_momentum", 0.95)),
+        muon_ns_steps=int(opt_cfg.get("muon_ns_steps", 5)),
+        adamw_lr=float(opt_cfg.get("adamw_lr", 1e-4)),
+        adamw_betas=(
+            float(opt_cfg.get("adamw_beta1", 0.9)),
+            float(opt_cfg.get("adamw_beta2", 0.95)),
+        ),
+        weight_decay=float(opt_cfg.get("weight_decay", 0.01)),
+        fp32_master_weights=fp32_master,
+        grad_clip_norm=float(opt_cfg.get("grad_clip_norm", 1.0)),
+        use_8bit_adamw=bool(opt_cfg.get("use_8bit_adamw", True)),
+    )
+    logger.info(
+        "Optimizer ready: BF16Muon (fp32_master=%s) + %s",
+        fp32_master,
+        optimizer.adamw_backend,
+    )
+
+    # Dual CPU EMA (0.999 & 0.9997, 0 GB VRAM)
+    ema = DualCPUEMA(
+        raw_model,
+        decays=(float(ema_cfg.get("decay_fast", 0.999)), float(ema_cfg.get("decay_slow", 0.9997))),
+        update_every=int(ema_cfg.get("update_every", 10)),
+        dtype=torch.float32,
+    )
+
+    # WSD LR schedule + linear schedules for REPA weight & mask_ratio
+    wsd_cfg = opt_cfg.get("wsd", {})
+    wsd = WSDSchedule(
+        warmup_steps=int(wsd_cfg.get("warmup_steps", 2000)),
+        decay_steps=int(wsd_cfg.get("decay_steps", 0)),
+        decay_start_step=wsd_cfg.get("decay_start_step"),
+        min_lr_ratio=float(wsd_cfg.get("min_lr_ratio", 0.0)),
+    )
+
+    mask_start = float(train_cfg.get("mask_ratio_start", train_cfg.get("mask_ratio", 0.0)))
+    mask_end = float(train_cfg.get("mask_ratio_end", mask_start))
+    mask_steps = int(train_cfg.get("mask_decay_steps", max_steps or 100000))
+    mask_sched = LinearSchedule(mask_start, mask_end, mask_steps)
+
+    repa_start = float(train_cfg.get("repa_weight_start", train_cfg.get("repa_weight", 0.0)))
+    repa_end = float(train_cfg.get("repa_weight_end", repa_start))
+    repa_steps = int(train_cfg.get("repa_decay_steps", max_steps or 100000))
+    repa_sched = LinearSchedule(repa_start, repa_end, repa_steps)
+
+    mask_loss_weight = float(train_cfg.get("mask_loss_weight", 0.1))
+    shift_alpha = float(train_cfg.get("alpha", 2.0))
+    cfg_dropout = float(train_cfg.get("cfg_dropout", 0.10))
+    log_every = max(1, int(args.log_every or train_cfg.get("log_every", 10)))
+
+    # Resume or --init-from
+    ckpt_dir = Path(args.ckpt_dir or ckpt_cfg.get("dir", "outputs/checkpoints"))
+    step = 0
+    seen_images = 0
+    if args.init_from:
+        load_training_checkpoint(
+            args.init_from, raw_model, optimizer=None, ema=ema, wsd=None, init_from_only=True
+        )
+    elif args.resume:
+        resume_path = (
+            find_latest_checkpoint(ckpt_dir) if args.resume == "auto" else Path(args.resume)
+        )
+        if resume_path is not None and resume_path.is_file():
+            resumed = load_training_checkpoint(
+                resume_path, raw_model, optimizer=optimizer, ema=ema, wsd=wsd
+            )
+            step = int(resumed["step"])
+            seen_images = int(resumed["seen_images"])
+        else:
+            logger.info("No checkpoint found for --resume=%s; starting from step 0.", args.resume)
+
+    if args.decay_steps is not None and args.decay_steps > 0:
+        wsd.start_decay(at_step=step, decay_steps=int(args.decay_steps))
+        logger.info("Activated WSD linear decay at step=%d over %d steps.", step, args.decay_steps)
+
+    # Precomputed empty prompt embedding (no Qwen3.5 in training RAM/VRAM!)
+    null_emb_path = args.null_emb or data_cfg.get(
+        "null_text_emb", "pipeline_state/null_text_emb.pt"
+    )
+    null_emb_gpu = _load_null_emb(null_emb_path, model_cfg.d_txt, device)
+
+    # Streaming dataset (with background prefetch thread)
+    syn_hw = _parse_hw(args.synthetic_hw) if args.synthetic_hw else (resolution, resolution)
+    syn_has_dino = (resolution < 1024) if args.synthetic_no_dino is False else False
+    dataset = FP8BatchIterableDataset(
+        source=source,
+        micro_batch_size=micro_bs,
+        resolution=resolution,
+        lan_url=lan_url,
+        local_tar_dir=args.local_tar_dir or data_cfg.get("local_tar_dir"),
+        remote=args.remote or str(data_cfg.get("remote", "gdrive:udit_fp8_dataset")),
+        pipeline_config=args.pipeline_config,
+        prefetch_batches=int(data_cfg.get("prefetch_batches", 6)),
+        pin_memory=(device.type == "cuda"),
+        seed=seed + step,
+        synthetic_hw=syn_hw,
+        synthetic_has_dino=syn_has_dino and bool(model_cfg.enable_repa),
+        synthetic_text_len=int(data_cfg.get("synthetic_text_len", 32)),
+    )
+    loader = DataLoader(dataset, batch_size=None, num_workers=0)
+    data_iter = iter(loader)
+
+    # Optional async cloud backup
+    cloud_enabled = (not args.no_cloud) and bool(ckpt_cfg.get("cloud_backup_enabled", False))
+    cloud_backup = AsyncCloudBackup(args.pipeline_config, enabled=cloud_enabled)
+
+    save_every_steps = int(ckpt_cfg.get("save_every_steps", 500))
+    save_every_sec = float(ckpt_cfg.get("save_every_minutes", 60)) * 60.0
+    backup_every_sec = float(ckpt_cfg.get("cloud_backup_every_hours", 8.0)) * 3600.0
+    keep_last_k = int(ckpt_cfg.get("keep_last_k", 3))
+
+    val_every_steps = int(val_cfg.get("every_steps", 1000))
+    val_every_sec = float(val_cfg.get("every_hours", 8.0)) * 3600.0
+    val_output_dir = Path(args.val_dir or val_cfg.get("output_dir", "outputs/val"))
+    val_prompts_path = val_cfg.get("prompts_path", "pipeline_state/val_prompts.pt")
+    val_steps_nfe = int(args.val_nfe or val_cfg.get("nfe_steps", 25))
+    val_cfg_scale = float(val_cfg.get("cfg_scale", 4.5))
+    val_max_prompts = args.val_max_prompts or val_cfg.get("max_prompts")
+
+    last_save_t = time.monotonic()
+    last_backup_t = time.monotonic()
+    last_val_t = time.monotonic()
+    step_metrics_history: list[dict[str, Any]] = []
+    val_results: list[dict[str, Any]] = []
+
+    raw_model.train()
+    optimizer.zero_grad(set_to_none=True)
+
+    try:
+        while True:
+            if max_steps > 0 and step >= max_steps:
+                break
+
+            t_step_0 = time.perf_counter()
+            cur_step = step + 1
+            cur_mask_ratio = mask_sched.value(step)
+            cur_repa_w = repa_sched.value(step)
+
+            sum_rf = 0.0
+            sum_repa = 0.0
+            sum_total = 0.0
+            repa_count = 0
+            imgs_this_step = 0
+            last_hw: tuple[int, int] = (resolution, resolution)
+
+            for _micro in range(grad_accum):
+                raw_batch = next(data_iter)
+                batch = dequantize_batch_on_gpu(raw_batch, device=device, dtype=torch.bfloat16)
+                x0 = batch["latent"]
+                dino = batch["dino"]
+                txt = batch["text_emb"]
+                txt_mask = batch["text_mask"]
+                has_dino = bool(batch["has_dino"]) and dino is not None
+                last_hw = batch["bucket_hw"]
+
+                bs = int(x0.shape[0])
+                imgs_this_step += bs
+
+                # 10% CFG dropout using precomputed empty-string embedding
+                txt, txt_mask = _apply_cfg_dropout(txt, txt_mask, null_emb_gpu, cfg_dropout)
+
+                # Stratified Logit-Normal t + resolution-dependent shift alpha
+                t = sample_stratified_logit_normal_t(bs, shift_alpha=shift_alpha, device=device)
+                eps = torch.randn_like(x0)
+                t_b = t.view(bs, 1, 1, 1)
+                x_t = ((1.0 - t_b) * x0.float() + t_b * eps.float()).to(torch.bfloat16)
+                v_target = (eps.float() - x0.float()).to(torch.bfloat16)
+
+                run_repa = has_dino and model_cfg.enable_repa and cur_repa_w > 0.0
+                out = model(
+                    x_t,
+                    t,
+                    txt,
+                    txt_mask,
+                    mask_ratio=cur_mask_ratio,
+                    run_repa=run_repa,
+                )
+
+                rf_loss = compute_weighted_rf_loss(
+                    out.v_pred,
+                    v_target,
+                    out.vis_mask_32,
+                    mask_loss_weight=mask_loss_weight,
+                )
+                if run_repa and out.repa_pred is not None and dino is not None:
+                    repa_loss = compute_masked_repa_loss(out.repa_pred, dino, out.visible_indices)
+                    total_loss = rf_loss + cur_repa_w * repa_loss
+                    sum_repa += float(repa_loss.item())
+                    repa_count += 1
+                else:
+                    total_loss = rf_loss
+
+                (total_loss / float(grad_accum)).backward()
+
+                sum_rf += float(rf_loss.item())
+                sum_total += float(total_loss.item())
+
+            gn_muon, gn_adamw = optimizer.clip_grad_norm()
+            lr_scale = wsd.lr_scale(step)
+            lr_muon, lr_adamw = optimizer.set_lr_scale(lr_scale)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+            step = cur_step
+            seen_images += imgs_this_step
+            ema.maybe_update(raw_model, step)
+
+            dt = max(1e-6, time.perf_counter() - t_step_0)
+            avg_rf = sum_rf / float(grad_accum)
+            avg_repa = (sum_repa / float(repa_count)) if repa_count > 0 else 0.0
+            avg_total = sum_total / float(grad_accum)
+            vram_gb = (
+                float(torch.cuda.memory_allocated() / (1024**3)) if device.type == "cuda" else 0.0
+            )
+            peak_gb = (
+                float(torch.cuda.max_memory_allocated() / (1024**3))
+                if device.type == "cuda"
+                else 0.0
+            )
+
+            rec = {
+                "step": step,
+                "seen_images": seen_images,
+                "rf_loss": avg_rf,
+                "repa_loss": avg_repa if repa_count > 0 else None,
+                "total_loss": avg_total,
+                "gnorm_muon": gn_muon,
+                "gnorm_adamw": gn_adamw,
+                "lr_muon": lr_muon,
+                "lr_adamw": lr_adamw,
+                "mask_ratio": cur_mask_ratio,
+                "lambda_repa": cur_repa_w,
+                "bucket_hw": list(last_hw),
+                "img_s": imgs_this_step / dt,
+                "vram_gb": vram_gb,
+                "peak_vram_gb": peak_gb,
+            }
+            step_metrics_history.append(rec)
+
+            if step == 1 or step % log_every == 0 or (max_steps > 0 and step == max_steps):
+                repa_str = f"{avg_repa:.4f}" if repa_count > 0 else "n/a"
+                logger.info(
+                    "step=%d seen=%d | total=%.4f rf=%.4f repa=%s | gn_m=%.3f gn_a=%.3f | "
+                    "lr_m=%.2e lr_a=%.2e | mask=%.2f repa_w=%.2f | %dx%d | %.1f img/s | "
+                    "vram=%.2fG peak=%.2fG",
+                    step,
+                    seen_images,
+                    avg_total,
+                    avg_rf,
+                    repa_str,
+                    gn_muon,
+                    gn_adamw,
+                    lr_muon,
+                    lr_adamw,
+                    cur_mask_ratio,
+                    cur_repa_w,
+                    last_hw[0],
+                    last_hw[1],
+                    rec["img_s"],
+                    vram_gb,
+                    peak_gb,
+                )
+
+            now = time.monotonic()
+
+            # Trigger validation render (on schedule or explicit --val-at-step for smoke test)
+            do_val = (
+                (args.val_at_step is not None and step == int(args.val_at_step))
+                or (val_every_steps > 0 and step % val_every_steps == 0)
+                or (val_every_sec > 0 and (now - last_val_t) >= val_every_sec)
+            )
+            if do_val and not args.skip_val:
+                val_res = run_validation_step(
+                    raw_model,
+                    optimizer,
+                    ema,
+                    step=step,
+                    output_dir=val_output_dir,
+                    val_prompts_path=val_prompts_path,
+                    null_emb_path=null_emb_path,
+                    manifest_path=val_cfg.get(
+                        "manifest_path", "pipeline_state/models_manifest.json"
+                    ),
+                    resolution=resolution,
+                    shift_alpha=shift_alpha,
+                    cfg_scale=val_cfg_scale,
+                    nfe_steps=val_steps_nfe,
+                    seed=int(val_cfg.get("seed", 1234)),
+                    max_prompts=val_max_prompts,
+                    device=device,
+                    decode_vae=True,
+                    cloud_backup=cloud_backup if cloud_enabled else None,
+                )
+                val_results.append(val_res)
+                last_val_t = time.monotonic()
+                logger.info("Validation done: %s", json.dumps(val_res))
+
+            # Periodic atomic checkpoint save & cloud backup
+            do_save = not args.no_save and (
+                (save_every_steps > 0 and step % save_every_steps == 0)
+                or (save_every_sec > 0 and (now - last_save_t) >= save_every_sec)
+            )
+            if do_save:
+                full_p, ema_p = save_training_checkpoint(
+                    ckpt_dir,
+                    raw_model,
+                    optimizer,
+                    ema,
+                    wsd,
+                    step=step,
+                    seen_images=seen_images,
+                    config=cfg,
+                    keep_last_k=keep_last_k,
+                )
+                last_save_t = time.monotonic()
+                if cloud_enabled and (now - last_backup_t) >= backup_every_sec:
+                    cloud_backup.submit(full_p, f"checkpoints/{full_p.name}")
+                    if ema_p is not None:
+                        cloud_backup.submit(ema_p, f"checkpoints/{ema_p.name}")
+                    last_backup_t = time.monotonic()
+    finally:
+        cloud_backup.close()
+
+    return {
+        "steps_completed": step,
+        "seen_images": seen_images,
+        "first_step": step_metrics_history[0] if step_metrics_history else None,
+        "last_step": step_metrics_history[-1] if step_metrics_history else None,
+        "max_peak_vram_gb": max((r["peak_vram_gb"] for r in step_metrics_history), default=0.0),
+        "val_results": val_results,
+        "adamw_backend": optimizer.adamw_backend,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for `scripts/train_udit.py`."""
+    p = argparse.ArgumentParser(description="8GB VRAM Trainer for U-DiT-0.4B (Single-Stream)")
+    p.add_argument("--config", type=Path, required=True, help="Stage YAML config path.")
+    p.add_argument("--pipeline-config", type=Path, default=Path("config.yaml"))
+    p.add_argument(
+        "--source",
+        choices=("lan", "local_tar", "gdrive_api", "synthetic"),
+        default=None,
+    )
+    p.add_argument("--lan-url", default=None, help="LAN RAM server URL (e.g. http://IP:8080).")
+    p.add_argument("--local-tar-dir", type=Path, default=None)
+    p.add_argument("--remote", default=None)
+    p.add_argument("--res", type=int, choices=(512, 1024), default=None)
+    p.add_argument("--micro-batch-size", type=int, default=None)
+    p.add_argument("--grad-accum-steps", type=int, default=None)
+    p.add_argument("--mask-ratio", type=float, default=None)
+    p.add_argument("--grad-checkpointing", choices=("full", "dit_only", "none"), default=None)
+    p.add_argument("--max-steps", type=int, default=None)
+    p.add_argument("--decay-steps", type=int, default=None, help="Trigger WSD linear decay now.")
+    p.add_argument("--resume", default=None, help="Path to checkpoint or 'auto'.")
+    p.add_argument("--init-from", type=Path, default=None, help="Load model+EMA weights only.")
+    p.add_argument("--ckpt-dir", type=Path, default=None)
+    p.add_argument("--val-dir", type=Path, default=None)
+    p.add_argument("--null-emb", type=Path, default=None)
+    p.add_argument("--val-at-step", type=int, default=None)
+    p.add_argument("--val-max-prompts", type=int, default=None)
+    p.add_argument("--val-nfe", type=int, default=None)
+    p.add_argument("--skip-val", action="store_true")
+    p.add_argument("--no-save", action="store_true")
+    p.add_argument("--no-cloud", action="store_true")
+    p.add_argument("--compile", dest="compile", action="store_true", default=None)
+    p.add_argument("--no-compile", dest="compile", action="store_false")
+    p.add_argument("--synthetic-hw", default=None, help="Override synthetic HxW (e.g. 512x512).")
+    p.add_argument("--synthetic-no-dino", action="store_true")
+    p.add_argument("--log-every", type=int, default=None)
+    p.add_argument("--device", default=None)
+    p.add_argument("--summary-json", type=Path, default=None)
+    return p
+
+
+def main() -> int:
+    """CLI entrypoint for `scripts/train_udit.py`."""
+    args = build_arg_parser().parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    cfg = _load_yaml_config(args.config)
+    summary = train(cfg, args)
+    if args.summary_json is not None:
+        args.summary_json.parent.mkdir(parents=True, exist_ok=True)
+        args.summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logger.info("Training finished: %s", json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

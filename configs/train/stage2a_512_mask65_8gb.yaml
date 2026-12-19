@@ -1,0 +1,75 @@
+# Stage 2a: Core 512px pretraining (Token Masking 65%, REPA 0.5 -> 0.25, RTX 5060 Ti 8 GB)
+
+model:
+  d_dino: 64
+  repa_tap_block: 9
+  enable_repa: true
+  uskip_visual_only: true
+  rope_base_grid: 16
+  rope_scaling: "ntk"
+  grad_checkpointing: "full"
+  compile_model: false
+
+data:
+  source: "lan"
+  lan_url: "http://127.0.0.1:8080"
+  resolution: 512
+  remote: "gdrive:udit_fp8_dataset"
+  prefetch_batches: 6
+  null_text_emb: "pipeline_state/null_text_emb.pt"
+
+train:
+  seed: 42
+  micro_batch_size: 4
+  grad_accum_steps: 64  # global batch size = 256
+  max_steps: 0          # run indefinitely until transitioning to Stage 2b
+  alpha: 2.0
+  mask_ratio: 0.65
+  mask_ratio_start: 0.65
+  mask_ratio_end: 0.65
+  mask_loss_weight: 0.1
+  repa_weight_start: 0.5
+  repa_weight_end: 0.25
+  repa_decay_steps: 100000
+  cfg_dropout: 0.10
+  log_every: 10
+
+optimizer:
+  fp32_master_weights: false
+  use_8bit_adamw: true
+  muon_lr: 1.0e-3
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  adamw_lr: 1.0e-4
+  adamw_beta1: 0.9
+  adamw_beta2: 0.95
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  wsd:
+    warmup_steps: 1000
+    decay_steps: 0
+    decay_start_step: null
+    min_lr_ratio: 0.0
+
+ema:
+  decay_fast: 0.999
+  decay_slow: 0.9997
+  update_every: 10
+
+checkpoint:
+  dir: "outputs/checkpoints/stage2a_512_mask65"
+  save_every_steps: 500
+  save_every_minutes: 60
+  keep_last_k: 3
+  cloud_backup_enabled: true
+  cloud_backup_every_hours: 8.0
+
+validation:
+  output_dir: "outputs/val/stage2a_512_mask65"
+  prompts_path: "pipeline_state/val_prompts.pt"
+  manifest_path: "pipeline_state/models_manifest.json"
+  every_steps: 1000
+  every_hours: 8.0
+  nfe_steps: 25
+  cfg_scale: 4.5
+  seed: 1234

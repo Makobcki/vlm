@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -306,6 +307,10 @@ class _BaseUploader:
         raise NotImplementedError
 
     def deletefile(self, remote_path: str) -> None:
+        raise NotImplementedError
+
+    def list_remote_files(self, remote_dir: str, suffix: str = "") -> list[dict[str, Any]]:
+        """List files inside a remote directory, optionally filtered by filename suffix."""
         raise NotImplementedError
 
     def push_remote_state(self, state_db: PipelineStateDB) -> bool:
@@ -617,6 +622,36 @@ class RcloneRcatUploader(_BaseUploader):
             return
         cmd = build_rclone_deletefile_cmd(remote_path, dry_run=self.dry_run)
         self._run_with_retries(cmd, f"rclone deletefile {remote_path}", text=True)
+
+    def list_remote_files(self, remote_dir: str, suffix: str = "") -> list[dict[str, Any]]:
+        """List files inside `remote_dir` via `rclone lsjson --files-only`."""
+        if self.local_only:
+            return []
+        cmd = build_rclone_lsjson_cmd(remote_dir, with_hash=False)
+        proc = self._run_with_retries(cmd, f"rclone lsjson {remote_dir}", text=True)
+        entries = json.loads(proc.stdout or "[]")
+        if not isinstance(entries, list):
+            raise RuntimeError(
+                f"Unexpected rclone lsjson payload for {remote_dir}: {type(entries).__name__}"
+            )
+        results: list[dict[str, Any]] = []
+        base = remote_dir.rstrip("/")
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("IsDir"):
+                continue
+            name = str(entry.get("Name") or entry.get("Path") or "")
+            if not name or (suffix and not name.endswith(suffix)):
+                continue
+            full = f"{base}{name}" if base.endswith(":") else f"{base}/{name}"
+            results.append(
+                {
+                    "name": name,
+                    "size": int(entry.get("Size", 0) or 0),
+                    "remote_path": full,
+                }
+            )
+        results.sort(key=lambda item: item["name"])
+        return results
 
     def push_remote_state(self, state_db: PipelineStateDB) -> bool:
         """Create a consistent SQLite snapshot and atomically rotate it on remote storage.
@@ -1941,6 +1976,133 @@ class GDriveAPIUploader(_BaseUploader):
         files = self._list_files_in_folder(parent_id, filename, exclude_folders=True)
         for entry in files:
             self._delete_file_by_id(str(entry["id"]), label=remote_path)
+
+    def list_remote_files(self, remote_dir: str, suffix: str = "") -> list[dict[str, Any]]:
+        """List all non-trashed files in `remote_dir` via paginated Drive API v3 `files.list`."""
+        if self.local_only:
+            return []
+        rel = extract_remote_relpath(remote_dir)
+        parts = [seg for seg in rel.split("/") if seg]
+        parent_id = self._resolve_folder(parts, create=False, retry_403=True)
+        if parent_id is None:
+            return []
+
+        query = (
+            f"'{_escape_drive_query_value(parent_id)}' in parents "
+            f"and mimeType!='{GDRIVE_FOLDER_MIME}' and trashed=false"
+        )
+        results: list[dict[str, Any]] = []
+        base = remote_dir.rstrip("/")
+        page_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "q": query,
+                "fields": "nextPageToken,files(id,name,size,md5Checksum,modifiedTime)",
+                "pageSize": 1000,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            resp = self._request_with_retries(
+                "GET",
+                f"{GDRIVE_API_BASE}/files",
+                op_label=f"Drive list_remote_files {remote_dir}",
+                params=params,
+                expected_statuses=frozenset({200}),
+                retry_403=True,
+            )
+            try:
+                payload = resp.json()
+            finally:
+                self._close_response(resp)
+            if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+                raise RuntimeError(
+                    f"Unexpected Drive API files.list payload for {remote_dir}: {payload!r}"
+                )
+            for entry in payload["files"]:
+                name = str(entry.get("name") or "")
+                if not name or (suffix and not name.endswith(suffix)):
+                    continue
+                full = f"{base}{name}" if base.endswith(":") else f"{base}/{name}"
+                results.append(
+                    {
+                        "id": str(entry.get("id") or ""),
+                        "name": name,
+                        "size": int(entry.get("size", 0) or 0),
+                        "remote_path": full,
+                    }
+                )
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        results.sort(key=lambda item: item["name"])
+        return results
+
+    @contextlib.contextmanager
+    def open_remote_stream(self, remote_path: str) -> Any:
+        """Yield a buffered file-like stream reading `GET /files/{id}?alt=media` zero-disk."""
+        if self.local_only:
+            raise RuntimeError(f"Cannot stream {remote_path} in local_only mode.")
+
+        meta = self._resolve_existing_file(remote_path, retry_403=True)
+        if meta is None:
+            raise FileNotFoundError(f"Remote file not found on Google Drive: {remote_path}")
+        file_id = str(meta["id"])
+
+        session = self._get_session()
+        self._ensure_valid_credentials(session)
+        resp = session.request(
+            "GET",
+            f"{GDRIVE_API_BASE}/files/{file_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+            stream=True,
+            timeout=self.timeout_sec,
+        )
+        status = int(resp.status_code)
+        if status != 200:
+            snippet = _response_text_snippet(resp)
+            self._close_response(resp)
+            if status == 401:
+                self._force_refresh_credentials(session)
+            raise RuntimeError(
+                f"Drive open_remote_stream failed with HTTP {status} for {remote_path}: {snippet}"
+            )
+
+        class _ChunkedRawReader(io.RawIOBase):
+            def __init__(self, chunk_iter: Any) -> None:
+                self._iter = iter(chunk_iter)
+                self._buf = bytearray()
+
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, b: Any) -> int:
+                view = memoryview(b).cast("B")
+                need = len(view)
+                if need == 0:
+                    return 0
+                while len(self._buf) == 0:
+                    try:
+                        chunk = next(self._iter)
+                    except StopIteration:
+                        return 0
+                    if chunk:
+                        self._buf.extend(chunk)
+                take = min(need, len(self._buf))
+                view[:take] = self._buf[:take]
+                del self._buf[:take]
+                return take
+
+        raw_reader = _ChunkedRawReader(resp.iter_content(chunk_size=_STREAM_IO_CHUNK_SIZE))
+        buffered = io.BufferedReader(raw_reader, buffer_size=_STREAM_IO_CHUNK_SIZE)
+        try:
+            yield buffered
+        finally:
+            try:
+                buffered.close()
+            finally:
+                self._close_response(resp)
 
     def push_remote_state(self, state_db: PipelineStateDB) -> bool:
         """Atomically back up `state.db` to Drive (`state.db.tmp` -> rotate `.bak` -> `state.db`).

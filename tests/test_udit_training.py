@@ -1,0 +1,568 @@
+"""Unit and loopback integration tests for the 8GB U-DiT-0.4B trainer and LAN RAM server."""
+
+from __future__ import annotations
+
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import requests
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from fp8_pipeline.fp8 import quantize_fp8_e4m3fn  # noqa: E402
+from fp8_pipeline.packing import EncodedSample, pack_samples_to_bytesio  # noqa: E402
+from ram_server import RAMShardServer  # noqa: E402
+from udit_train.checkpointing import (  # noqa: E402
+    find_latest_checkpoint,
+    load_training_checkpoint,
+    save_training_checkpoint,
+)
+from udit_train.ema import DualCPUEMA  # noqa: E402
+from udit_train.lan_dataset import (  # noqa: E402
+    FP8BatchIterableDataset,
+    dequantize_batch_on_gpu,
+)
+from udit_train.model import (  # noqa: E402
+    UDiTConfig,
+    UDiTModel,
+    compute_3d_mrope_cos_sin,
+    compute_masked_repa_loss,
+    compute_weighted_rf_loss,
+)
+from udit_train.optimizers import (  # noqa: E402
+    BF16Muon,
+    HybridOptimizer,
+    stochastic_round_fp32_to_bf16,
+)
+from udit_train.schedules import (  # noqa: E402
+    WSDSchedule,
+    sample_stratified_logit_normal_t,
+    shift_timesteps,
+)
+from udit_train.wire import BucketShufflePool, CompactFP8Sample  # noqa: E402
+
+
+def test_canonical_udit_04b_budget_and_zero_init() -> None:
+    """Verify canonical PyTorch U-DiT-0.4B matches exact 390,220,416 backbone & zero-init."""
+    with torch.device("meta"):
+        model_meta = UDiTModel(UDiTConfig())
+    budget = model_meta.audit_parameter_budget()
+
+    assert budget["stem_and_out"] == 1_181_824
+    assert budget["down_up_skip"] == 4_723_200
+    assert budget["convnext_enc_dec"] == 34_029_568
+    assert budget["core_dit"] == 313_803_776
+    assert budget["text_branch"] == 26_255_360
+    assert budget["conditioning"] == 10_226_688
+    assert budget["backbone_total"] == 390_220_416
+    assert budget["muon_params"] == 373_817_344
+    assert budget["adamw_backbone_params"] == 16_403_072
+    assert budget["mask_token"] == 1_024
+    assert budget["aux_repa"] > 0
+
+    micro = UDiTModel(UDiTConfig.micro_test())
+    assert micro.verify_zero_init()
+
+
+def test_token_masking_mrope_uskip_rf_and_repa_nonsquare_640x416() -> None:
+    """Verify Token Masking, 3D-mRoPE coordinate preservation, U-Skips, RF & REPA on 640x416."""
+    torch.manual_seed(7)
+    cfg = UDiTConfig.micro_test()
+    cfg.rope_base_grid = 16
+    model = UDiTModel(cfg)
+    model.train()
+
+    bs = 2
+    h, w = 640, 416
+    h8, w8 = h // 8, w // 8
+    h16, w16 = h // 16, w // 16
+    h32, w32 = h // 32, w // 32
+    n_img = h32 * w32  # 20 * 13 = 260
+    seq_len = 12
+
+    x_t = torch.randn(bs, 32, h8, w8)
+    t = torch.rand(bs)
+    txt = torch.randn(bs, seq_len, cfg.d_txt)
+    txt_mask = torch.ones(bs, seq_len, dtype=torch.uint8)
+    txt_mask[0, 9:] = 0  # ragged right-padding
+
+    # 1. Backward compatibility when mask_ratio == 0.0
+    out_full = model(x_t, t, txt, txt_mask, mask_ratio=0.0, run_repa=True)
+    assert out_full.v_pred.shape == (bs, 32, h8, w8)
+    assert out_full.vis_mask_32.shape == (bs, h32, w32)
+    assert bool(out_full.vis_mask_32.all().item())
+    assert out_full.visible_indices is None
+    assert out_full.repa_pred is not None
+    assert out_full.repa_pred.shape == (bs, n_img, 2, 2, cfg.d_dino)
+
+    # mask_token receives NO gradient when unmasked
+    out_full.v_pred.pow(2).mean().backward()
+    assert model.mask_token.grad is None
+    model.zero_grad(set_to_none=True)
+
+    # 2. Token masking (mask_ratio=0.75) on non-square 640x416
+    gen = torch.Generator().manual_seed(123)
+    out_m = model(x_t, t, txt, txt_mask, mask_ratio=0.75, run_repa=True, mask_generator=gen)
+    expected_n_vis = max(1, int(round(n_img * 0.25)))
+    assert out_m.visible_indices is not None
+    assert out_m.visible_indices.shape == (bs, expected_n_vis)
+    assert out_m.vis_mask_32.shape == (bs, h32, w32)
+    assert out_m.vis_mask_32.sum(dim=(1, 2)).tolist() == [expected_n_vis, expected_n_vis]
+    assert out_m.repa_pred is not None
+    assert out_m.repa_pred.shape == (bs, expected_n_vis, 2, 2, cfg.d_dino)
+    # Different independent permutations across batch samples
+    assert not torch.equal(out_m.visible_indices[0], out_m.visible_indices[1])
+
+    # 3. Exact 3D-mRoPE coordinate preservation for visible tokens vs unmasked grid slice
+    cos_full, sin_full = compute_3d_mrope_cos_sin(
+        txt_mask, bs, seq_len, h32, w32, rope_scaling="ntk", base_grid=16, device=x_t.device
+    )
+    cos_mask, sin_mask = compute_3d_mrope_cos_sin(
+        txt_mask,
+        bs,
+        seq_len,
+        h32,
+        w32,
+        rope_scaling="ntk",
+        base_grid=16,
+        visible_indices=out_m.visible_indices,
+        device=x_t.device,
+    )
+    assert torch.allclose(cos_mask[:, :, :seq_len, :], cos_full[:, :, :seq_len, :], atol=1e-6)
+    assert torch.allclose(sin_mask[:, :, :seq_len, :], sin_full[:, :, :seq_len, :], atol=1e-6)
+    for bi in range(bs):
+        v_pos = seq_len + out_m.visible_indices[bi]
+        assert torch.allclose(cos_mask[bi, 0, seq_len:, :], cos_full[bi, 0, v_pos, :], atol=1e-6)
+        assert torch.allclose(sin_mask[bi, 0, seq_len:, :], sin_full[bi, 0, v_pos, :], atol=1e-6)
+
+    # 4. Weighted RF loss (1.0 visible, 0.1 masked) exact numerical formula
+    pred_dummy = torch.zeros(bs, 32, h8, w8)
+    tgt_dummy = torch.ones(bs, 32, h8, w8)
+    # Make masked cells have error 2.0 (sq_err = 4.0) and visible cells error 1.0 (sq_err = 1.0)
+    mask_8 = out_m.vis_mask_32.repeat_interleave(4, dim=1).repeat_interleave(4, dim=2).unsqueeze(1)
+    tgt_dummy = torch.where(mask_8, torch.ones_like(tgt_dummy), torch.full_like(tgt_dummy, 2.0))
+    rf_val = compute_weighted_rf_loss(pred_dummy, tgt_dummy, out_m.vis_mask_32, 0.1)
+    n_vis_cells = int(mask_8.sum().item())
+    n_msk_cells = int((~mask_8).sum().item())
+    expected_rf = (1.0 * 1.0 * n_vis_cells + 0.1 * 4.0 * n_msk_cells) / (
+        1.0 * n_vis_cells + 0.1 * n_msk_cells
+    )
+    assert rf_val.item() == pytest.approx(expected_rf, rel=1e-5)
+
+    # 5. Masked REPA-64 2x2 patch correspondence + invariance to masked DINO patches
+    dino_target = torch.randn(bs, h16, w16, cfg.d_dino)
+    repa_loss_a = compute_masked_repa_loss(out_m.repa_pred, dino_target, out_m.visible_indices)
+    # Mutate ONLY masked 2x2 DINO patches -> loss must remain bit-identical
+    dino_mutated = dino_target.clone()
+    for bi in range(bs):
+        for iy in range(h32):
+            for ix in range(w32):
+                if not bool(out_m.vis_mask_32[bi, iy, ix].item()):
+                    dino_mutated[bi, 2 * iy : 2 * iy + 2, 2 * ix : 2 * ix + 2, :] += 100.0
+    repa_loss_b = compute_masked_repa_loss(out_m.repa_pred, dino_mutated, out_m.visible_indices)
+    assert repa_loss_a.item() == pytest.approx(repa_loss_b.item(), abs=1e-6)
+
+    # Perfect match -> 0.0; negated -> 2.0
+    exact_patches = (
+        dino_target.view(bs, h32, 2, w32, 2, cfg.d_dino)
+        .permute(0, 1, 3, 2, 4, 5)
+        .reshape(bs, n_img, 2, 2, cfg.d_dino)
+    )
+    gather_i = out_m.visible_indices.view(bs, expected_n_vis, 1, 1, 1).expand(
+        bs, expected_n_vis, 2, 2, cfg.d_dino
+    )
+    exact_vis = torch.gather(exact_patches, dim=1, index=gather_i)
+    assert compute_masked_repa_loss(exact_vis, dino_target, out_m.visible_indices).item() == (
+        pytest.approx(0.0, abs=1e-5)
+    )
+    assert compute_masked_repa_loss(-exact_vis, dino_target, out_m.visible_indices).item() == (
+        pytest.approx(2.0, abs=1e-5)
+    )
+
+    # 6. Backward flows through mask_token and uskip_gates
+    loss = (
+        compute_weighted_rf_loss(
+            out_m.v_pred, torch.randn_like(out_m.v_pred), out_m.vis_mask_32, 0.1
+        )
+        + 0.5 * repa_loss_a
+    )
+    loss.backward()
+    assert model.repa_head is not None
+    assert model.repa_head.fc2.weight.grad is not None
+    assert model.repa_head.fc2.weight.grad.abs().sum().item() > 0.0
+    # After step 0 (when out_conv is non-zero), gradients flow into mask_token and all uskip_gates
+    with torch.no_grad():
+        model.out_conv.weight.normal_(0.0, 0.02)
+    model.zero_grad(set_to_none=True)
+    out_m2 = model(x_t, t, txt, txt_mask, mask_ratio=0.75, run_repa=True)
+    out_m2.v_pred.pow(2).mean().backward()
+    assert model.mask_token.grad is not None and model.mask_token.grad.abs().sum().item() > 0.0
+    for g in model.uskip_gates:
+        assert g.grad is not None and g.grad.abs().sum().item() > 0.0
+
+
+def test_bf16_stochastic_rounding_statistics_and_muon() -> None:
+    """1000 updates of +-1e-5 to BF16 1.0 must drift ~+-1e-2 (naive BF16 gives exact 0.0)."""
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    n = 4096
+    delta = 1e-5
+    steps = 1000
+
+    # Baseline naive BF16 addition stalls completely
+    naive = torch.ones(n, dtype=torch.bfloat16)
+    for _ in range(steps):
+        naive = (naive.float() + delta).to(torch.bfloat16)
+    assert (naive.float() - 1.0).abs().max().item() == 0.0
+
+    # Stochastic rounding tracks true cumulative shift ~+0.01 and ~-0.01
+    pos = torch.ones(n, dtype=torch.bfloat16)
+    neg = torch.ones(n, dtype=torch.bfloat16)
+    for _ in range(steps):
+        pos = stochastic_round_fp32_to_bf16(pos.float() + delta, generator=gen)
+        neg = stochastic_round_fp32_to_bf16(neg.float() - delta, generator=gen)
+
+    pos_shift = float((pos.float() - 1.0).mean().item())
+    neg_shift = float((neg.float() - 1.0).mean().item())
+    assert 0.008 <= pos_shift <= 0.012, f"Unexpected positive SR shift: {pos_shift}"
+    assert -0.012 <= neg_shift <= -0.008, f"Unexpected negative SR shift: {neg_shift}"
+
+    # BF16Muon works in both fp32_master_weights=False (8GB) and True (Colab) modes
+    for fp32_master in (False, True):
+        torch.manual_seed(42)
+        w = torch.nn.Parameter(torch.randn(192, 64, dtype=torch.bfloat16))
+        w_init = w.detach().float().clone()
+        opt = BF16Muon(
+            [{"params": [w], "weight_decay": 0.01, "muon_num_slices": 3}],
+            lr=1e-3,
+            momentum=0.95,
+            ns_steps=5,
+            fp32_master_weights=fp32_master,
+        )
+        for _ in range(5):
+            w.grad = torch.randn_like(w) * 0.1
+            opt.step()
+        state = opt.state[w]
+        if fp32_master:
+            assert state["momentum_buffer"].dtype == torch.float32
+            assert "master_param" in state
+        else:
+            assert state["momentum_buffer"].dtype == torch.bfloat16
+            assert "master_param" not in state
+        assert (w.detach().float() - w_init).abs().mean().item() > 1e-5
+
+
+def test_dual_cpu_ema_wsd_and_atomic_checkpoint_resume(tmp_path: Path) -> None:
+    """Verify DualCPUEMA, WSD schedule, stratified t shift, and atomic save/resume/init-from."""
+    # 1. WSD schedule: warmup -> stable -> linear decay
+    wsd = WSDSchedule(warmup_steps=10, decay_steps=0, decay_start_step=None, min_lr_ratio=0.1)
+    assert wsd.lr_scale(0) == pytest.approx(0.1)
+    assert wsd.lr_scale(9) == pytest.approx(1.0)
+    assert wsd.lr_scale(5000) == pytest.approx(1.0)
+    wsd.start_decay(at_step=100, decay_steps=100)
+    assert wsd.lr_scale(100) == pytest.approx(1.0)
+    assert wsd.lr_scale(150) == pytest.approx(0.55)
+    assert wsd.lr_scale(200) == pytest.approx(0.1)
+    assert wsd.lr_scale(300) == pytest.approx(0.1)
+
+    # Stratified logit-normal shifted sampling
+    t_s = sample_stratified_logit_normal_t(16, shift_alpha=2.0)
+    assert t_s.shape == (16,) and bool(((t_s > 0.0) & (t_s < 1.0)).all().item())
+    assert float(shift_timesteps(torch.tensor(0.5), 2.0).item()) == pytest.approx(2.0 / 3.0)
+
+    # 2. DualCPUEMA update cadence and exact weight swap roundtrip
+    model = UDiTModel(UDiTConfig.micro_test()).to(dtype=torch.bfloat16)
+    ema = DualCPUEMA(
+        model, decays=(0.999, 0.9997), update_every=3, dtype=torch.float32, use_warmup=False
+    )
+
+    assert ema.maybe_update(model, step=1) is True  # always updates step 1
+    assert ema.maybe_update(model, step=2) is False
+    assert ema.maybe_update(model, step=3) is False
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.05)
+    assert ema.maybe_update(model, step=4) is True
+
+    # fast EMA tracks closer to live weights than slow EMA
+    ref_name = "stem_conv.weight"
+    live_before = dict(model.named_parameters())[ref_name].detach().clone()
+    diff_fast = (ema.fast[ref_name] - live_before.float()).abs().mean().item()
+    diff_slow = (ema.slow[ref_name] - live_before.float()).abs().mean().item()
+    assert diff_fast < diff_slow
+
+    with ema.swap_to_model(model, which="fast"):
+        swapped = dict(model.named_parameters())[ref_name].detach().clone()
+        assert torch.allclose(swapped.float(), ema.fast[ref_name], atol=1e-2)
+    live_after = dict(model.named_parameters())[ref_name].detach().clone()
+    assert torch.equal(live_before, live_after)
+
+    # 3. Atomic save, rotation (keep_last_k=2), full resume, and --init-from
+    opt = HybridOptimizer(model, fp32_master_weights=False, use_8bit_adamw=False)
+    ckpt_dir = tmp_path / "ckpts"
+    for s in (10, 20, 30):
+        save_training_checkpoint(
+            ckpt_dir,
+            model,
+            opt,
+            ema,
+            wsd,
+            step=s,
+            seen_images=s * 4,
+            config={"test": True},
+            keep_last_k=2,
+        )
+    kept = sorted(p.name for p in ckpt_dir.glob("ckpt_step_*.pt"))
+    assert kept == ["ckpt_step_000020.pt", "ckpt_step_000030.pt"]
+    kept_ema = sorted(p.name for p in ckpt_dir.glob("ema_step_*.pt"))
+    assert kept_ema == ["ema_step_000020.pt", "ema_step_000030.pt"]
+
+    latest = find_latest_checkpoint(ckpt_dir)
+    assert latest is not None and latest.name == "ckpt_step_000030.pt"
+
+    model2 = UDiTModel(UDiTConfig.micro_test()).to(dtype=torch.bfloat16)
+    opt2 = HybridOptimizer(model2, fp32_master_weights=False, use_8bit_adamw=False)
+    ema2 = DualCPUEMA(model2, decays=(0.999, 0.9997), update_every=3)
+    wsd2 = WSDSchedule()
+    state = load_training_checkpoint(latest, model2, optimizer=opt2, ema=ema2, wsd=wsd2)
+    assert state["step"] == 30
+    assert state["seen_images"] == 120
+    assert wsd2.decay_start_step == 100
+    assert torch.equal(
+        dict(model.named_parameters())[ref_name], dict(model2.named_parameters())[ref_name]
+    )
+
+    model3 = UDiTModel(UDiTConfig.micro_test()).to(dtype=torch.bfloat16)
+    ema3 = DualCPUEMA(model3)
+    init_state = load_training_checkpoint(latest, model3, ema=ema3, init_from_only=True)
+    assert init_state["step"] == 0 and init_state["seen_images"] == 0
+
+
+def _write_synthetic_fp8_tar(out_path: Path, buckets: list[tuple[int, int]], per_bucket: int):
+    samples: list[EncodedSample] = []
+    idx = 0
+    for bh, bw in buckets:
+        h8, w8 = bh // 8, bw // 8
+        h16, w16 = bh // 16, bw // 16
+        for _ in range(per_bucket):
+            l_real = 4 + (idx % 9)  # varying text length for dynamic padding test
+            lat = torch.randn((32, h8, w8), dtype=torch.float32)
+            dino = torch.randn((h16, w16, 64), dtype=torch.float32)
+            txt = torch.randn((l_real, 1024), dtype=torch.float32)
+            samples.append(
+                EncodedSample(
+                    sample_uid=f"uid_{idx}",
+                    sample_key=f"k_{idx}",
+                    orig_id=f"orig_{idx}",
+                    source="synthetic",
+                    pool="base",
+                    resolution_tier=512,
+                    bucket_hw=(bh, bw),
+                    rating="g",
+                    year=2025,
+                    quality_tag="masterpiece",
+                    original_caption=f"cap {idx}",
+                    formatted_caption=f"cap {idx}",
+                    caption_len=l_real,
+                    latent=quantize_fp8_e4m3fn(lat),
+                    dino_pca=quantize_fp8_e4m3fn(dino),
+                    text_emb=quantize_fp8_e4m3fn(txt),
+                )
+            )
+            idx += 1
+
+    packed = pack_samples_to_bytesio(
+        samples=samples,
+        shard_name=out_path.name,
+        pool="base",
+        resolution_tier=512,
+        shuffle_seed=42,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(packed.tar_buffer.getvalue())
+    packed.tar_buffer.close()
+
+
+def test_ram_server_loopback_and_backpressure(tmp_path: Path) -> None:
+    """Loopback integration test: RAMShardServer -> FP8BatchIterableDataset(source='lan')."""
+    shard_dir = tmp_path / "shards_512"
+    _write_synthetic_fp8_tar(
+        shard_dir / "shard_000.tar",
+        buckets=[(512, 512), (640, 416)],
+        per_bucket=6,
+    )
+
+    # 1. Verify RAMShardServer HTTP /health, 503 warmup, homogeneous buckets & FP8 roundtrip
+    server = RAMShardServer(
+        source="local_dir",
+        local_dir=tmp_path,
+        resolution=512,
+        host="127.0.0.1",
+        port=0,
+        max_ram_gb=0.25,
+        min_warmup_samples=100,  # forces warmup until pool finishes? -> test 503 explicitly below
+        bwlimit=None,
+        seed=7,
+    )
+    server.start(background=True)
+    try:
+        # Before warmup finishes, /batch must return 503 Retry-After: 1
+        r_warm = requests.get(f"{server.url}/batch?bs=2&res=512", timeout=3.0)
+        assert r_warm.status_code == 503
+        assert r_warm.headers.get("Retry-After") == "1"
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            h = requests.get(f"{server.url}/health", timeout=3.0).json()
+            if h["buffered_samples"] >= 12:
+                break
+            time.sleep(0.05)
+
+        assert h["buffered_samples"] >= 12
+        assert "512x512" in h["buckets_ready"] and "640x416" in h["buckets_ready"]
+        assert "ram_used_gb" in h and "download_mbps" in h and "served_batches" in h
+
+        # Wrong resolution returns 400
+        r_bad = requests.get(f"{server.url}/batch?bs=2&res=1024", timeout=3.0)
+        assert r_bad.status_code == 400
+
+        # Complete warmup and pull micro-batches via LANDataset
+        server.pool.mark_warmed_up()
+        ds = FP8BatchIterableDataset(
+            source="lan",
+            micro_batch_size=3,
+            resolution=512,
+            lan_url=server.url,
+            prefetch_batches=2,
+            pin_memory=False,
+        )
+        it = iter(ds)
+        for _ in range(4):
+            raw_b = next(it)
+            bh, bw = raw_b["bucket_hw"]
+            assert (bh, bw) in ((512, 512), (640, 416))
+            assert raw_b["latent_u8"].dtype == torch.uint8
+            assert raw_b["latent_u8"].shape == (3, 32, bh // 8, bw // 8)
+            assert raw_b["dino_u8"].shape == (3, bh // 16, bw // 16, 64)
+            assert raw_b["text_mask"].shape == (3, raw_b["text_u8"].shape[1])
+            assert raw_b["text_mask"].sum(dim=1).tolist() == raw_b["text_lengths"]
+
+            gpu_b = dequantize_batch_on_gpu(raw_b, device="cpu", dtype=torch.bfloat16)
+            assert gpu_b["latent"].dtype == torch.bfloat16
+            assert torch.isfinite(gpu_b["latent"]).all()
+            assert gpu_b["dino"] is not None and torch.isfinite(gpu_b["dino"]).all()
+
+        h_after = requests.get(f"{server.url}/health", timeout=3.0).json()
+        assert h_after["served_batches"] >= 4
+    finally:
+        server.stop()
+
+    # 2. Verify hard RAM backpressure blocks producer until consumer pops
+    tiny_pool = BucketShufflePool(max_ram_gb=1e-6, min_warmup_samples=1)  # ~1073 bytes cap
+
+    def _mk_sample(i: int) -> CompactFP8Sample:
+        return CompactFP8Sample(
+            latent_bytes=b"\x00" * 1024,
+            latent_shape=(32, 4, 8),
+            latent_scale=1.0,
+            dino_bytes=None,
+            dino_shape=None,
+            dino_scale=None,
+            text_bytes=b"\x00" * 16,
+            text_len=1,
+            text_dim=16,
+            text_scale=1.0,
+            bucket_hw=(64, 64),
+            has_dino=False,
+            orig_id=str(i),
+            source="t",
+            rating="g",
+            quality_tag="m",
+        )
+
+    assert tiny_pool.put(_mk_sample(0)) is True
+    inserted_second = threading.Event()
+
+    def _blocked_put() -> None:
+        if tiny_pool.put(_mk_sample(1)):
+            inserted_second.set()
+
+    t_prod = threading.Thread(target=_blocked_put, daemon=True)
+    t_prod.start()
+    time.sleep(0.15)
+    assert not inserted_second.is_set(), "Producer was not blocked by max_ram_gb backpressure!"
+
+    popped = tiny_pool.pop_batch(1, random.Random(0))
+    assert popped is not None and len(popped) == 1
+    assert inserted_second.wait(timeout=2.0), "Producer did not unblock after consumer pop!"
+    t_prod.join(timeout=2.0)
+    tiny_pool.close()
+
+
+def test_gdrive_uploader_list_and_stream_mock() -> None:
+    """Verify GDriveAPIUploader.list_remote_files and open_remote_stream against a fake session."""
+    from fp8_pipeline.config import load_config
+    from fp8_pipeline.uploader import GDriveAPIUploader
+
+    cfg = load_config(ROOT / "config.yaml")
+
+    class _FakeResp:
+        def __init__(
+            self, status_code: int, payload: Any = None, chunks: list[bytes] | None = None
+        ):
+            self.status_code = status_code
+            self._payload = payload
+            self._chunks = chunks or []
+            self.headers: dict[str, str] = {}
+            self.text = ""
+
+        def json(self) -> Any:
+            return self._payload
+
+        def iter_content(self, chunk_size: int = 1024):
+            yield from self._chunks
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSession:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResp:
+            params = kwargs.get("params") or {}
+            q = str(params.get("q", ""))
+            if params.get("alt") == "media":
+                return _FakeResp(200, chunks=[b"hello ", b"stream"])
+            if "mimeType='application/vnd.google-apps.folder'" in q:
+                return _FakeResp(
+                    200, payload={"files": [{"id": "fld_1", "name": "x", "modifiedTime": "1"}]}
+                )
+            if "name='s0.tar'" in q:
+                return _FakeResp(
+                    200,
+                    payload={
+                        "files": [
+                            {"id": "file_0", "name": "s0.tar", "size": "12", "modifiedTime": "1"}
+                        ]
+                    },
+                )
+            return _FakeResp(
+                200,
+                payload={
+                    "files": [
+                        {"id": "file_1", "name": "b.tar", "size": "100", "modifiedTime": "1"},
+                        {"id": "file_0", "name": "a.tar", "size": "50", "modifiedTime": "1"},
+                        {"id": "file_x", "name": "notes.txt", "size": "5", "modifiedTime": "1"},
+                    ]
+                },
+            )
+
+    uploader = GDriveAPIUploader(cfg, session_factory=_FakeSession)
+    listed = uploader.list_remote_files("gdrive:udit_fp8_dataset/shards_512", suffix=".tar")
+    assert [f["name"] for f in listed] == ["a.tar", "b.tar"]
+    with uploader.open_remote_stream("gdrive:udit_fp8_dataset/shards_512/s0.tar") as fh:
+        assert fh.read() == b"hello stream"

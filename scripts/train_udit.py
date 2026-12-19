@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -57,33 +59,33 @@ def _apply_cfg_dropout(
     drop_prob: float,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Replace selected samples' text embeddings with precomputed `null_text_emb` for CFG."""
+    """Replace selected samples' text embeddings with precomputed `null_text_emb` for CFG.
+
+    Executed branchlessly on-device (no `.item()` CPU-GPU sync).
+    """
     if drop_prob <= 0.0:
         return text_emb, text_mask
     bs, seq_len, d_txt = text_emb.shape
     drop = torch.rand(bs, device=text_emb.device, generator=generator) < drop_prob
-    if not bool(drop.any().item()):
-        return text_emb, text_mask
 
     l_null = int(null_emb_gpu.shape[0])
     target_l = max(seq_len, l_null)
     if target_l > seq_len:
-        new_emb = torch.zeros((bs, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
-        new_emb[:, :seq_len, :] = text_emb
-        new_mask = torch.zeros((bs, target_l), device=text_mask.device, dtype=text_mask.dtype)
-        new_mask[:, :seq_len] = text_mask
+        base_emb = torch.zeros((bs, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
+        base_emb[:, :seq_len, :] = text_emb
+        base_mask = torch.zeros((bs, target_l), device=text_mask.device, dtype=text_mask.dtype)
+        base_mask[:, :seq_len] = text_mask
     else:
-        new_emb = text_emb.clone()
-        new_mask = text_mask.clone()
+        base_emb = text_emb
+        base_mask = text_mask
 
-    null_padded = torch.zeros((target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
-    null_padded[:l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
-    null_mask = torch.zeros((target_l,), device=text_mask.device, dtype=text_mask.dtype)
-    null_mask[:l_null] = 1
+    null_padded = torch.zeros((1, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
+    null_padded[0, :l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
+    null_mask = torch.zeros((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
+    null_mask[0, :l_null] = 1
 
-    drop_idxs = drop.nonzero(as_tuple=False).squeeze(-1)
-    new_emb[drop_idxs] = null_padded.unsqueeze(0)
-    new_mask[drop_idxs] = null_mask.unsqueeze(0)
+    new_emb = torch.where(drop.view(bs, 1, 1), null_padded, base_emb)
+    new_mask = torch.where(drop.view(bs, 1), null_mask, base_mask)
     return new_emb, new_mask
 
 
@@ -206,8 +208,8 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         torch._dynamo.config.cache_size_limit = max(
             64, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
         )
-        model = torch.compile(raw_model, dynamic=False)
-        logger.info("Enabled torch.compile(dynamic=False) with cache_size_limit=64")
+        raw_model.compile_blocks(dynamic=True)
+        logger.info("Enabled regional block torch.compile(dynamic=True) with cache_size_limit=64")
 
     # Hybrid optimizer (BF16 Muon + SR, AdamW8bit or StochasticBF16AdamW fallback)
     fp32_master = bool(opt_cfg.get("fp32_master_weights", False))
@@ -295,7 +297,9 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     )
     null_emb_gpu = _load_null_emb(null_emb_path, model_cfg.d_txt, device)
 
-    # Streaming dataset (with background prefetch thread)
+    # Streaming dataset (with background prefetch thread & interruptible LAN wait)
+    stop_event = threading.Event()
+    lan_wait_timeout_sec = float(data_cfg.get("lan_wait_timeout_sec", 600.0))
     syn_hw = _parse_hw(args.synthetic_hw) if args.synthetic_hw else (resolution, resolution)
     syn_has_dino = (resolution < 1024) if args.synthetic_no_dino is False else False
     dataset = FP8BatchIterableDataset(
@@ -308,6 +312,8 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         pipeline_config=args.pipeline_config,
         prefetch_batches=int(data_cfg.get("prefetch_batches", 6)),
         pin_memory=(device.type == "cuda"),
+        lan_wait_timeout_sec=lan_wait_timeout_sec,
+        external_stop_event=stop_event,
         seed=seed + step,
         synthetic_hw=syn_hw,
         synthetic_has_dino=syn_has_dino and bool(model_cfg.enable_repa),
@@ -321,9 +327,25 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     cloud_backup = AsyncCloudBackup(args.pipeline_config, enabled=cloud_enabled)
 
     save_every_steps = int(ckpt_cfg.get("save_every_steps", 500))
-    save_every_sec = float(ckpt_cfg.get("save_every_minutes", 60)) * 60.0
-    backup_every_sec = float(ckpt_cfg.get("cloud_backup_every_hours", 8.0)) * 3600.0
+    save_every_minutes = float(ckpt_cfg.get("save_every_minutes", 30.0))
+    save_every_sec = save_every_minutes * 60.0
+    if "cloud_backup_every_minutes" in ckpt_cfg:
+        cloud_backup_every_minutes = float(ckpt_cfg["cloud_backup_every_minutes"])
+    else:
+        cloud_backup_every_minutes = float(ckpt_cfg.get("cloud_backup_every_hours", 8.0)) * 60.0
+    backup_every_sec = cloud_backup_every_minutes * 60.0
     keep_last_k = int(ckpt_cfg.get("keep_last_k", 3))
+
+    logger.info(
+        "Checkpointing: dir=%s | save_every_steps=%d | save_every_minutes=%.1f | "
+        "cloud_backup_every_minutes=%.1f (enabled=%s) | keep_last_k=%d | save_on_interrupt=True",
+        ckpt_dir.resolve(),
+        save_every_steps,
+        save_every_minutes,
+        cloud_backup_every_minutes,
+        cloud_enabled,
+        keep_last_k,
+    )
 
     val_every_steps = int(val_cfg.get("every_steps", 1000))
     val_every_sec = float(val_cfg.get("every_hours", 8.0)) * 3600.0
@@ -336,15 +358,90 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     last_save_t = time.monotonic()
     last_backup_t = time.monotonic()
     last_val_t = time.monotonic()
+    last_saved_step = step
     step_metrics_history: list[dict[str, Any]] = []
     val_results: list[dict[str, Any]] = []
+
+    # Graceful SIGINT / SIGTERM handling (first signal aborts accum cleanly & saves; second exits).
+    stop_requested = False
+    saving_checkpoint = False
+    interrupt_count = 0
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = None
+    prev_sigterm = None
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested, interrupt_count
+        interrupt_count += 1
+        if interrupt_count >= 2:
+            logger.warning("Second interrupt received (sig=%d) — forcing immediate exit.", signum)
+            raise KeyboardInterrupt
+        stop_requested = True
+        stop_event.set()
+        if saving_checkpoint:
+            logger.warning(
+                "Interrupt received (sig=%d) during active checkpoint write — "
+                "finishing atomic os.replace before exiting...",
+                signum,
+            )
+        else:
+            logger.warning(
+                "Interrupt received — aborting current accumulation and saving checkpoint..."
+            )
+
+    def _save_and_log_checkpoint(reason: str, trigger_cloud: bool = False) -> None:
+        nonlocal last_saved_step, last_save_t, last_backup_t, saving_checkpoint
+        t_save_0 = time.perf_counter()
+        saving_checkpoint = True
+        try:
+            full_p, ema_p = save_training_checkpoint(
+                ckpt_dir,
+                raw_model,
+                optimizer,
+                ema,
+                wsd,
+                step=step,
+                seen_images=seen_images,
+                config=cfg,
+                keep_last_k=keep_last_k,
+            )
+        finally:
+            saving_checkpoint = False
+        save_elapsed = time.perf_counter() - t_save_0
+        last_saved_step = step
+        last_save_t = time.monotonic()
+        logger.info(
+            "Checkpoint saved (%s): path=%s step=%d seen=%d elapsed=%.2fs",
+            reason,
+            full_p.resolve(),
+            step,
+            seen_images,
+            save_elapsed,
+        )
+        if trigger_cloud and cloud_enabled:
+            t_cloud = time.perf_counter()
+            cloud_backup.submit(full_p, f"checkpoints/{full_p.name}")
+            if ema_p is not None:
+                cloud_backup.submit(ema_p, f"checkpoints/{ema_p.name}")
+            last_backup_t = time.monotonic()
+            logger.info(
+                "Cloud backup queued: path=%s step=%d seen=%d elapsed=%.2fs",
+                full_p.resolve(),
+                step,
+                seen_images,
+                time.perf_counter() - t_cloud,
+            )
+
+    if in_main_thread:
+        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
 
     raw_model.train()
     optimizer.zero_grad(set_to_none=True)
 
     try:
         while True:
-            if max_steps > 0 and step >= max_steps:
+            if stop_requested or (max_steps > 0 and step >= max_steps):
                 break
 
             t_step_0 = time.perf_counter()
@@ -352,15 +449,29 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             cur_mask_ratio = mask_sched.value(step)
             cur_repa_w = repa_sched.value(step)
 
-            sum_rf = 0.0
-            sum_repa = 0.0
-            sum_total = 0.0
+            sum_rf_t = torch.zeros((), device=device, dtype=torch.float32)
+            sum_repa_t = torch.zeros((), device=device, dtype=torch.float32)
+            sum_total_t = torch.zeros((), device=device, dtype=torch.float32)
             repa_count = 0
             imgs_this_step = 0
             last_hw: tuple[int, int] = (resolution, resolution)
+            aborted_accum = False
 
             for _micro in range(grad_accum):
-                raw_batch = next(data_iter)
+                if stop_requested:
+                    aborted_accum = True
+                    break
+                try:
+                    raw_batch = next(data_iter)
+                except StopIteration:
+                    if stop_requested:
+                        aborted_accum = True
+                        break
+                    raise
+                if stop_requested:
+                    aborted_accum = True
+                    break
+
                 batch = dequantize_batch_on_gpu(raw_batch, device=device, dtype=torch.bfloat16)
                 x0 = batch["latent"]
                 dino = batch["dino"]
@@ -401,15 +512,24 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 if run_repa and out.repa_pred is not None and dino is not None:
                     repa_loss = compute_masked_repa_loss(out.repa_pred, dino, out.visible_indices)
                     total_loss = rf_loss + cur_repa_w * repa_loss
-                    sum_repa += float(repa_loss.item())
+                    sum_repa_t.add_(repa_loss.detach())
                     repa_count += 1
                 else:
                     total_loss = rf_loss
 
                 (total_loss / float(grad_accum)).backward()
 
-                sum_rf += float(rf_loss.item())
-                sum_total += float(total_loss.item())
+                sum_rf_t.add_(rf_loss.detach())
+                sum_total_t.add_(total_loss.detach())
+
+                if stop_requested:
+                    aborted_accum = True
+                    break
+
+            if aborted_accum:
+                # Never step optimizer on partial gradients after an interrupt.
+                optimizer.zero_grad(set_to_none=True)
+                break
 
             gn_muon, gn_adamw = optimizer.clip_grad_norm()
             lr_scale = wsd.lr_scale(step)
@@ -421,6 +541,10 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             seen_images += imgs_this_step
             ema.maybe_update(raw_model, step)
 
+            # Read accumulated loss scalars once per step (not per micro-batch) before timing.
+            sum_rf = float(sum_rf_t.item())
+            sum_repa = float(sum_repa_t.item())
+            sum_total = float(sum_total_t.item())
             dt = max(1e-6, time.perf_counter() - t_step_0)
             avg_rf = sum_rf / float(grad_accum)
             avg_repa = (sum_repa / float(repa_count)) if repa_count > 0 else 0.0
@@ -481,11 +605,15 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
 
             # Trigger validation render (on schedule or explicit --val-at-step for smoke test)
             do_val = (
-                (args.val_at_step is not None and step == int(args.val_at_step))
-                or (val_every_steps > 0 and step % val_every_steps == 0)
-                or (val_every_sec > 0 and (now - last_val_t) >= val_every_sec)
+                not stop_requested
+                and not args.skip_val
+                and (
+                    (args.val_at_step is not None and step == int(args.val_at_step))
+                    or (val_every_steps > 0 and step % val_every_steps == 0)
+                    or (val_every_sec > 0 and (now - last_val_t) >= val_every_sec)
+                )
             )
-            if do_val and not args.skip_val:
+            if do_val:
                 val_res = run_validation_step(
                     raw_model,
                     optimizer,
@@ -511,35 +639,35 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 last_val_t = time.monotonic()
                 logger.info("Validation done: %s", json.dumps(val_res))
 
-            # Periodic atomic checkpoint save & cloud backup
-            do_save = not args.no_save and (
-                (save_every_steps > 0 and step % save_every_steps == 0)
-                or (save_every_sec > 0 and (now - last_save_t) >= save_every_sec)
-            )
-            if do_save:
-                full_p, ema_p = save_training_checkpoint(
-                    ckpt_dir,
-                    raw_model,
-                    optimizer,
-                    ema,
-                    wsd,
-                    step=step,
-                    seen_images=seen_images,
-                    config=cfg,
-                    keep_last_k=keep_last_k,
+            # Periodic atomic checkpoint save (step cadence OR timer, whichever arrives first)
+            due_step = save_every_steps > 0 and step % save_every_steps == 0
+            due_timer = save_every_sec > 0 and (now - last_save_t) >= save_every_sec
+            if not args.no_save and (due_step or due_timer):
+                reason = (
+                    "step+timer" if (due_step and due_timer) else ("step" if due_step else "timer")
                 )
-                last_save_t = time.monotonic()
-                if cloud_enabled and (now - last_backup_t) >= backup_every_sec:
-                    cloud_backup.submit(full_p, f"checkpoints/{full_p.name}")
-                    if ema_p is not None:
-                        cloud_backup.submit(ema_p, f"checkpoints/{ema_p.name}")
-                    last_backup_t = time.monotonic()
+                trigger_cloud = cloud_enabled and (now - last_backup_t) >= backup_every_sec
+                _save_and_log_checkpoint(reason, trigger_cloud=trigger_cloud)
+
+            if stop_requested:
+                break
+
+        if stop_requested and not args.no_save and step > last_saved_step:
+            _save_and_log_checkpoint("interrupt", trigger_cloud=False)
     finally:
+        stop_event.set()
+        if in_main_thread:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
         cloud_backup.close()
 
     return {
         "steps_completed": step,
         "seen_images": seen_images,
+        "last_saved_step": last_saved_step,
+        "interrupted": stop_requested,
         "first_step": step_metrics_history[0] if step_metrics_history else None,
         "last_step": step_metrics_history[-1] if step_metrics_history else None,
         "max_peak_vram_gb": max((r["peak_vram_gb"] for r in step_metrics_history), default=0.0),
@@ -565,7 +693,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--micro-batch-size", type=int, default=None)
     p.add_argument("--grad-accum-steps", type=int, default=None)
     p.add_argument("--mask-ratio", type=float, default=None)
-    p.add_argument("--grad-checkpointing", choices=("full", "dit_only", "none"), default=None)
+    p.add_argument(
+        "--grad-checkpointing",
+        choices=("full", "dit_only", "conv_only", "conv_half", "none"),
+        default=None,
+    )
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--decay-steps", type=int, default=None, help="Trigger WSD linear decay now.")
     p.add_argument("--resume", default=None, help="Path to checkpoint or 'auto'.")

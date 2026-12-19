@@ -566,3 +566,418 @@ def test_gdrive_uploader_list_and_stream_mock() -> None:
     assert [f["name"] for f in listed] == ["a.tar", "b.tar"]
     with uploader.open_remote_stream("gdrive:udit_fp8_dataset/shards_512/s0.tar") as fh:
         assert fh.read() == b"hello stream"
+
+
+def _make_tiny_compact_sample(idx: int, hw: tuple[int, int] = (64, 64)) -> CompactFP8Sample:
+    return CompactFP8Sample(
+        latent_bytes=b"\x00" * 512,
+        latent_shape=(32, 4, 4),
+        latent_scale=1.0,
+        dino_bytes=None,
+        dino_shape=None,
+        dino_scale=None,
+        text_bytes=b"\x00" * 16,
+        text_len=1,
+        text_dim=16,
+        text_scale=1.0,
+        bucket_hw=hw,
+        has_dino=False,
+        orig_id=f"s_{idx}",
+        source="test",
+        rating="g",
+        quality_tag="m",
+    )
+
+
+def test_bucket_shuffle_pool_reuse_factor_and_ram_accounting() -> None:
+    """Verify reuse_factor=2 serves each sample twice, no in-batch dupes, frees on 2nd use."""
+    pool = BucketShufflePool(
+        max_ram_gb=0.05, min_warmup_samples=8, reuse_factor=2, cooldown_batches=3
+    )
+    n_unique = 12
+    samples = [_make_tiny_compact_sample(i) for i in range(n_unique)]
+    single_size = samples[0].nbytes
+    for s in samples:
+        assert pool.put(s) is True
+
+    st0 = pool.stats()
+    assert st0["reuse_factor"] == 2
+    assert st0["unique_buffered_samples"] == n_unique
+    assert pool._ram_bytes == n_unique * single_size
+
+    rng = random.Random(123)
+    seen_counts: dict[str, int] = {}
+    prev_ids: set[str] = set()
+    # 12 unique samples * 2 uses = 24 pops = 6 batches of size 4
+    for step in range(6):
+        batch = pool.pop_batch(4, rng)
+        assert batch is not None and len(batch) == 4
+        ids = [s.orig_id for s in batch]
+        assert len(set(ids)) == 4, "Duplicate sample inside the same micro-batch!"
+        if step < 3:
+            # First pass draws fresh unique samples; cooldown prevents immediate repeat
+            assert prev_ids.isdisjoint(ids)
+            assert pool._ram_bytes == n_unique * single_size
+            assert pool.stats()["unique_buffered_samples"] == n_unique
+        prev_ids = set(ids)
+        for oid in ids:
+            seen_counts[oid] = seen_counts.get(oid, 0) + 1
+        evicted_so_far = sum(1 for c in seen_counts.values() if c == 2)
+        assert pool._ram_bytes == (n_unique - evicted_so_far) * single_size
+        assert pool.stats()["unique_buffered_samples"] == n_unique - evicted_so_far
+
+    assert len(seen_counts) == n_unique
+    assert all(cnt == 2 for cnt in seen_counts.values())
+    assert pool._ram_bytes == 0
+    assert pool.stats()["unique_buffered_samples"] == 0
+    assert pool.pop_batch(4, rng) is None
+    pool.close()
+
+
+def test_ram_server_resumable_state_and_live_refresh(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify --state-file skips completed shards, live refresh splices new tars & /health/log."""
+    import json
+
+    shard_dir = tmp_path / "shards_512"
+    _write_synthetic_fp8_tar(shard_dir / "shard_a.tar", buckets=[(512, 512)], per_bucket=2)
+    _write_synthetic_fp8_tar(shard_dir / "shard_b.tar", buckets=[(512, 512)], per_bucket=2)
+
+    state_file = tmp_path / "ram_state.json"
+    state_file.write_text(
+        json.dumps({"epoch": 3, "completed_shards": ["shard_a.tar"], "res": 512}),
+        encoding="utf-8",
+    )
+
+    caplog.set_level("INFO")
+    server = RAMShardServer(
+        source="local_dir",
+        local_dir=tmp_path,
+        resolution=512,
+        host="0.0.0.0",
+        port=0,
+        max_ram_gb=0.25,
+        min_warmup_samples=1,
+        reuse_factor=2,
+        state_file=state_file,
+        refresh_shards_sec=0.0,
+        max_net_mbps=9.5,
+        seed=11,
+    )
+    # 1. Verify state-file resume skips shard_a and queues only shard_b in epoch 3
+    assert server.refresh_shards_once() == 1
+    assert [Path(p).name for p in server._shard_queue] == ["shard_b.tar"]
+
+    # 2. Verify live refresh splices newly arrived shard_c right into active epoch 3 queue
+    _write_synthetic_fp8_tar(shard_dir / "shard_c.tar", buckets=[(512, 512)], per_bucket=2)
+    assert server.refresh_shards_once() == 1
+    assert sorted(Path(p).name for p in server._shard_queue) == ["shard_b.tar", "shard_c.tar"]
+    # Re-running refresh does not duplicate already queued/completed shards
+    assert server.refresh_shards_once() == 0
+
+    # 3. Start HTTP server with a tiny RAM cap so producer pauses cleanly after filling epoch 3
+    server.pool.max_ram_bytes = 1
+    server.start(background=True)
+    try:
+        # Log must print actual bind host (0.0.0.0), not 127.0.0.1
+        assert f"http://0.0.0.0:{server.port}" in caplog.text
+        h = requests.get(f"{server.url}/health", timeout=3.0).json()
+        assert h["epoch"] == 3
+        assert h["reuse_factor"] == 2
+        assert "unique_buffered_samples" in h
+        assert "completed_shards_in_epoch" in h
+        assert "queued_shards_remaining" in h
+        assert "target_download_mb_s" in h
+        assert "served_mb_s" in h
+        assert h["completed_shards_in_epoch"] >= 1
+    finally:
+        server.stop()
+
+    # 4. Also verify real producer execution persists completed_shards atomically to state_file
+    state_file_2 = tmp_path / "ram_state_2.json"
+    state_file_2.write_text(
+        json.dumps({"epoch": 7, "completed_shards": ["shard_a.tar", "shard_b.tar"], "res": 512}),
+        encoding="utf-8",
+    )
+    server2 = RAMShardServer(
+        source="local_dir",
+        local_dir=tmp_path,
+        resolution=512,
+        host="127.0.0.1",
+        port=0,
+        max_ram_gb=0.25,
+        min_warmup_samples=1,
+        reuse_factor=1,
+        state_file=state_file_2,
+        refresh_shards_sec=0.0,
+        seed=13,
+    )
+    server2.start(background=True)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if server2._shards_read >= 1:
+                break
+            time.sleep(0.02)
+        assert server2._shards_read >= 1
+        saved = json.loads(state_file_2.read_text(encoding="utf-8"))
+        assert saved["res"] == 512
+        assert saved["epoch"] >= 7
+        assert "shard_c.tar" in saved["completed_shards"] or saved["epoch"] > 7
+    finally:
+        server2.stop()
+
+
+def test_adaptive_stream_pacer_curve() -> None:
+    """Verify AdaptiveStreamPacer across all 4 fill zones, clamping, and unlimited mode."""
+    from ram_server import AdaptiveStreamPacer
+
+    pacer = AdaptiveStreamPacer(max_net_mbps=9.5, pace_low_fill=0.65, pace_high_fill=0.95)
+    # Zone 1: fill < 0.65 -> full max_net_mbps
+    assert pacer.compute_target_mb_s(0.0, 2.0) == pytest.approx(9.5)
+    assert pacer.compute_target_mb_s(0.64, 2.0) == pytest.approx(9.5)
+
+    # Zone 2: 0.65 <= fill <= 0.88 -> linear interp to clamp(served * 1.1, 1.0, max_net_mbps)
+    # With served = 4.0 -> mid_target = 4.4
+    assert pacer.compute_target_mb_s(0.65, 4.0) == pytest.approx(9.5)
+    assert pacer.compute_target_mb_s(0.88, 4.0) == pytest.approx(4.4)
+    mid_pt = 0.5 * (0.65 + 0.88)
+    assert pacer.compute_target_mb_s(mid_pt, 4.0) == pytest.approx(0.5 * (9.5 + 4.4))
+
+    # Clamp lower bound 1.0 when served is tiny, upper bound max_net_mbps when served is huge
+    assert pacer.compute_target_mb_s(0.88, 0.1) == pytest.approx(1.0)
+    assert pacer.compute_target_mb_s(0.88, 20.0) == pytest.approx(9.5)
+
+    # Zone 3: 0.88 < fill < 0.95 -> linear decay down to 0.5 MiB/s
+    val_high = pacer.compute_target_mb_s(0.9499, 4.0)
+    assert 0.5 <= val_high < 0.6
+    mid_hi = 0.5 * (0.88 + 0.95)
+    assert pacer.compute_target_mb_s(mid_hi, 4.0) == pytest.approx(0.5 * (4.4 + 0.5))
+
+    # Zone 4: fill >= 0.95 -> pause (0.0)
+    assert pacer.compute_target_mb_s(0.95, 4.0) == 0.0
+    assert pacer.compute_target_mb_s(1.0, 4.0) == 0.0
+
+    # Unlimited mode when max_net_mbps == 0
+    unlim = AdaptiveStreamPacer(max_net_mbps=0.0)
+    assert unlim.compute_target_mb_s(0.99, 1.0) == 0.0
+    assert unlim.acquire(1024 * 1024) is True
+
+
+def test_lan_dataset_resilient_backoff_503_and_connection_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify FP8BatchIterableDataset survives ConnectionRefused + 503 and times out cleanly."""
+    from udit_train.wire import pack_fp8_batch_frame
+
+    sample = _make_tiny_compact_sample(0, hw=(64, 64))
+    good_frame = pack_fp8_batch_frame([sample])
+
+    class _MockResp:
+        def __init__(self, status_code: int, content: bytes = b"", text: str = "") -> None:
+            self.status_code = status_code
+            self.content = content
+            self.text = text
+            self.headers: dict[str, str] = {"Retry-After": "1"}
+
+    calls = 0
+
+    def _flaky_get(self: Any, url: str, **kwargs: Any) -> _MockResp:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionRefusedError("server restarting")
+        if calls == 2:
+            return _MockResp(503, text="warming up")
+        return _MockResp(200, content=good_frame)
+
+    monkeypatch.setattr(requests.Session, "get", _flaky_get)
+    ds = FP8BatchIterableDataset(
+        source="lan",
+        micro_batch_size=1,
+        resolution=64,
+        lan_url="http://127.0.0.1:9",
+        lan_wait_timeout_sec=30.0,
+        pin_memory=False,
+        _lan_backoff_steps=(0.01, 0.02, 0.05),
+        _lan_log_interval_sec=0.1,
+    )
+    gen = iter(ds)
+    try:
+        batch = next(gen)
+    finally:
+        gen.close()
+    assert calls >= 3
+    assert batch["orig_ids"] == ["s_0"]
+
+    # Verify TimeoutError is raised once lan_wait_timeout_sec expires
+    fake_t = [0.0]
+
+    def _always_503(self: Any, url: str, **kwargs: Any) -> _MockResp:
+        fake_t[0] += 5.0
+        return _MockResp(503, text="still down")
+
+    monkeypatch.setattr(requests.Session, "get", _always_503)
+    ds_timeout = FP8BatchIterableDataset(
+        source="lan",
+        micro_batch_size=1,
+        resolution=64,
+        lan_url="http://127.0.0.1:9",
+        lan_wait_timeout_sec=10.0,
+        pin_memory=False,
+        _lan_backoff_steps=(0.01,),
+        _clock_fn=lambda: fake_t[0],
+    )
+    gen_t = iter(ds_timeout)
+    try:
+        with pytest.raises(TimeoutError, match="Timed out waiting for LAN server"):
+            next(gen_t)
+    finally:
+        gen_t.close()
+
+
+def test_train_udit_timer_checkpoint_and_sigint_mid_accum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify save_every_minutes trigger, clean SIGINT mid-grad_accum, and exact resume."""
+    import os
+    import signal
+
+    import train_udit
+
+    ckpt_dir = tmp_path / "ckpts"
+    cfg: dict[str, Any] = {
+        "model": {
+            "micro_test": True,
+            "d_txt": 1024,
+            "d_dino": 64,
+            "enable_repa": True,
+            "grad_checkpointing": "none",
+            "compile_model": False,
+        },
+        "data": {
+            "source": "synthetic",
+            "resolution": 128,
+            "prefetch_batches": 2,
+            "synthetic_text_len": 8,
+        },
+        "train": {
+            "seed": 123,
+            "micro_batch_size": 2,
+            "grad_accum_steps": 4,
+            "max_steps": 2,
+            "alpha": 2.0,
+            "mask_ratio_start": 0.5,
+            "mask_ratio_end": 0.5,
+            "repa_weight_start": 0.5,
+            "repa_weight_end": 0.5,
+            "cfg_dropout": 0.0,
+            "log_every": 1,
+        },
+        "optimizer": {
+            "fp32_master_weights": False,
+            "use_8bit_adamw": False,
+            "muon_lr": 1e-3,
+            "adamw_lr": 1e-4,
+        },
+        "ema": {"update_every": 1},
+        "checkpoint": {
+            "dir": str(ckpt_dir),
+            "save_every_steps": 9999,
+            "save_every_minutes": 1e-6,  # triggers immediately on step 1
+            "keep_last_k": 3,
+            "cloud_backup_enabled": False,
+        },
+        "validation": {"every_steps": 0, "every_hours": 0},
+    }
+
+    caplog.set_level("INFO")
+    args = train_udit.build_arg_parser().parse_args(
+        ["--config", "unused.yaml", "--device", "cpu", "--skip-val", "--no-cloud"]
+    )
+    summary_timer = train_udit.train(cfg, args)
+    assert summary_timer["steps_completed"] == 2
+    assert summary_timer["last_saved_step"] == 2
+    assert "save_on_interrupt=True" in caplog.text
+    assert "Checkpoint saved (timer)" in caplog.text
+    assert (ckpt_dir / "ckpt_step_000001.pt").is_file()
+    assert (ckpt_dir / "ckpt_step_000002.pt").is_file()
+
+    # Now test SIGINT mid-grad_accum on step 2 (micro-batch 2 of 4)
+    ckpt_dir_int = tmp_path / "ckpts_int"
+    cfg["checkpoint"]["dir"] = str(ckpt_dir_int)
+    cfg["checkpoint"]["save_every_minutes"] = 999.0  # only interrupt should save
+    cfg["train"]["max_steps"] = 5
+
+    orig_dequant = train_udit.dequantize_batch_on_gpu
+    orig_opt_step = train_udit.HybridOptimizer.step
+    call_counter = {"dequant": 0, "opt_step": 0}
+    step1_muon_params: list[torch.Tensor] = []
+
+    def _wrapped_opt_step(self_opt: Any) -> Any:
+        res = orig_opt_step(self_opt)
+        call_counter["opt_step"] += 1
+        if call_counter["opt_step"] == 1:
+            # Capture exact model weights after step 1 completes
+            step1_muon_params.clear()
+            for group in self_opt.muon.param_groups:
+                for p in group["params"]:
+                    step1_muon_params.append(p.detach().clone())
+        return res
+
+    def _wrapped_dequant(batch: dict[str, Any], device: Any, dtype: Any) -> dict[str, Any]:
+        call_counter["dequant"] += 1
+        if call_counter["dequant"] == 6:  # step 2, micro-batch 2 of 4
+            os.kill(os.getpid(), signal.SIGINT)
+        return orig_dequant(batch, device=device, dtype=dtype)
+
+    monkeypatch.setattr(train_udit, "dequantize_batch_on_gpu", _wrapped_dequant)
+    monkeypatch.setattr(train_udit.HybridOptimizer, "step", _wrapped_opt_step)
+
+    args_int = train_udit.build_arg_parser().parse_args(
+        ["--config", "unused.yaml", "--device", "cpu", "--skip-val", "--no-cloud"]
+    )
+    summary_int = train_udit.train(cfg, args_int)
+    assert summary_int["interrupted"] is True
+    assert summary_int["steps_completed"] == 1
+    assert summary_int["last_saved_step"] == 1
+    assert call_counter["opt_step"] == 1  # step 2 MUST NOT have called optimizer.step()
+    assert "Interrupt received — aborting current accumulation and saving checkpoint..." in (
+        caplog.text
+    )
+    assert "Checkpoint saved (interrupt)" in caplog.text
+
+    saved_ckpt = find_latest_checkpoint(ckpt_dir_int)
+    assert saved_ckpt is not None and saved_ckpt.name == "ckpt_step_000001.pt"
+    ckpt_data = torch.load(saved_ckpt, map_location="cpu", weights_only=False)
+    assert ckpt_data["step"] == 1
+    # Verify saved weights match exact post-step-1 weights (no partial step-2 corruption)
+    saved_model = UDiTModel(train_udit._build_udit_config(cfg)).to(dtype=torch.bfloat16)
+    saved_model.load_state_dict(ckpt_data["model"])
+    saved_opt = HybridOptimizer(saved_model, fp32_master_weights=False, use_8bit_adamw=False)
+    saved_muon_params = [p for g in saved_opt.muon.param_groups for p in g["params"]]
+    assert len(saved_muon_params) == len(step1_muon_params)
+    for p_saved, p_step1 in zip(saved_muon_params, step1_muon_params, strict=True):
+        assert torch.equal(p_saved, p_step1)
+
+    # Resume with --resume auto -> continues cleanly from step 2 and finishes at max_steps=3
+    monkeypatch.setattr(train_udit, "dequantize_batch_on_gpu", orig_dequant)
+    monkeypatch.setattr(train_udit.HybridOptimizer, "step", orig_opt_step)
+    cfg["train"]["max_steps"] = 3
+    args_res = train_udit.build_arg_parser().parse_args(
+        [
+            "--config",
+            "unused.yaml",
+            "--device",
+            "cpu",
+            "--skip-val",
+            "--no-cloud",
+            "--resume",
+            "auto",
+        ]
+    )
+    summary_res = train_udit.train(cfg, args_res)
+    assert summary_res["interrupted"] is False
+    assert summary_res["steps_completed"] == 3
+    assert summary_res["seen_images"] == 3 * 2 * 4

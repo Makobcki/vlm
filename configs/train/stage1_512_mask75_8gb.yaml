@@ -7,8 +7,8 @@ model:
   uskip_visual_only: true
   rope_base_grid: 16
   rope_scaling: "ntk"
-  grad_checkpointing: "full"
-  compile_model: false
+  grad_checkpointing: "conv_only"
+  compile_model: true
 
 data:
   source: "lan"
@@ -20,8 +20,8 @@ data:
 
 train:
   seed: 42
-  micro_batch_size: 4
-  grad_accum_steps: 64  # global batch size = 256
+  micro_batch_size: 8
+  grad_accum_steps: 32  # global batch size = 256
   max_steps: 0          # 0 = run indefinitely until stopped / moved to Stage 2a
   alpha: 2.0
   mask_ratio: 0.75
@@ -59,7 +59,7 @@ ema:
 checkpoint:
   dir: "outputs/checkpoints/stage1_512_mask75"
   save_every_steps: 500
-  save_every_minutes: 60
+  save_every_minutes: 30
   keep_last_k: 3
   cloud_backup_enabled: true
   cloud_backup_every_hours: 8.0

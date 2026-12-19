@@ -1730,6 +1730,22 @@ def stream_booru_tar_source(
         return
 
     # Non-Danbooru booru source (e.g. Yandere2026)
+    already_done = (
+        state_db.get_source_counts(pool).get(source_name, 0) if state_db is not None else 0
+    )
+    require_1024 = pool == "golden" and bool(
+        cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("dual_encode_512", True)
+    )
+    remaining_quota = max(0, int(target_count) - already_done) if int(target_count) > 0 else None
+    if remaining_quota is not None and remaining_quota <= 0:
+        logger.info(
+            "Source %s already reached target_count=%d (committed=%d); skipping.",
+            source_name,
+            target_count,
+            already_done,
+        )
+        return
+
     meta_local = Path(
         hf_hub_download(
             repo_id=repo_id,
@@ -1748,7 +1764,7 @@ def stream_booru_tar_source(
         min_short_side=min_short_side,
         priority_years=priority_years,
         min_percentile=min_percentile,
-        target_count=target_count,
+        target_count=None,
         seed=seed,
     )
     del all_records
@@ -1762,31 +1778,46 @@ def stream_booru_tar_source(
     rng = random.Random(seed)
     bucket_keys = sorted(by_bucket_other.keys())
     rng.shuffle(bucket_keys)
+    yielded_other = 0
 
     for bucket in bucket_keys:
+        if stop_event is not None and stop_event.is_set():
+            return
         tar_rel = tar_pattern.format(bucket=bucket)
         if tar_rel in completed:
             logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
             continue
         wanted_map = by_bucket_other[bucket]
+        quota_reached = False
         try:
-            yield from _stream_booru_bucket_archive(
-                repo_id=repo_id,
-                tar_rel=tar_rel,
-                bucket=bucket,
-                wanted_map=wanted_map,
-                source_name=source_name,
-                pool=pool,
-                cfg=cfg,
-                min_short_side=min_short_side,
-                max_text_len_512=max_text_len_512,
-                max_text_len_1024=max_text_len_1024,
-                tok_counter=tok_counter,
-                seed=seed,
-                stats_out=stats_out,
-                defer_formatting=defer_formatting,
-                defer_decode=defer_decode,
-            )
+            with contextlib.closing(
+                _stream_booru_bucket_archive(
+                    repo_id=repo_id,
+                    tar_rel=tar_rel,
+                    bucket=bucket,
+                    wanted_map=wanted_map,
+                    source_name=source_name,
+                    pool=pool,
+                    cfg=cfg,
+                    min_short_side=min_short_side,
+                    max_text_len_512=max_text_len_512,
+                    max_text_len_1024=max_text_len_1024,
+                    tok_counter=tok_counter,
+                    seed=seed,
+                    stats_out=stats_out,
+                    defer_formatting=defer_formatting,
+                    defer_decode=defer_decode,
+                    state_db=state_db,
+                    require_1024=require_1024,
+                    stop_event=stop_event,
+                )
+            ) as bucket_gen:
+                for sample in bucket_gen:
+                    yield sample
+                    yielded_other += 1
+                    if remaining_quota is not None and yielded_other >= remaining_quota:
+                        quota_reached = True
+                        break
         except Exception as exc:
             logger.warning(
                 "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
@@ -1796,8 +1827,22 @@ def stream_booru_tar_source(
                 exc,
             )
             continue
+        if quota_reached or (stop_event is not None and stop_event.is_set()):
+            return
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
+
+
+_JSON_CAPTION_KEYS = (
+    "prompt",
+    "caption",
+    "text",
+    "caption_gemini-2.5-flash-lite",
+    "caption_original",
+    "caption_internvl-3-8b",
+    "caption_sharegpt4v-7b",
+    "caption_florence-2-large",
+)
 
 
 def _extract_caption_from_parts(parts: dict[str, bytes]) -> str:
@@ -1806,17 +1851,28 @@ def _extract_caption_from_parts(parts: dict[str, bytes]) -> str:
     if ".json" in parts:
         try:
             meta_j = json.loads(parts[".json"].decode("utf-8", errors="ignore"))
-            return str(
-                meta_j.get("prompt") or meta_j.get("caption") or meta_j.get("text") or ""
-            ).strip()
+            if isinstance(meta_j, dict):
+                for key in _JSON_CAPTION_KEYS:
+                    val = meta_j.get(key)
+                    if val is not None:
+                        text = str(val).strip()
+                        if text:
+                            return text
+            return ""
         except Exception:
             return ""
     return ""
 
 
+def _match_any_glob(path: str, patterns: str | list[str] | tuple[str, ...]) -> bool:
+    if isinstance(patterns, str):
+        return fnmatch.fnmatch(path, patterns)
+    return any(fnmatch.fnmatch(path, pat) for pat in patterns)
+
+
 def stream_hf_webdataset_tar_source(
     repo_id: str,
-    tar_glob: str,
+    tar_glob: str | list[str] | tuple[str, ...],
     source_name: str,
     pool: str,
     cfg: PipelineConfig,
@@ -1829,12 +1885,34 @@ def stream_hf_webdataset_tar_source(
     seed: int = 42,
     defer_formatting: bool = False,
     defer_decode: bool = False,
+    target_count: int | None = None,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[RawStreamSample]:
     """Zero-disk forward streaming (`tarfile mode='r|'`) of WebDataset `.tar` shards from HF Hub.
 
     Pairs adjacent WebDataset members sharing the same sample stem in RAM (emitting as soon as
     the key changes so memory stays O(1) per sample, never buffering an entire archive!).
     """
+    already_done = (
+        state_db.get_source_counts(pool).get(source_name, 0) if state_db is not None else 0
+    )
+    require_1024 = pool == "golden" and bool(
+        cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("dual_encode_512", True)
+    )
+    remaining_quota = (
+        max(0, int(target_count) - already_done)
+        if target_count is not None and int(target_count) > 0
+        else None
+    )
+    if remaining_quota is not None and remaining_quota <= 0:
+        logger.info(
+            "Source %s already reached target_count=%d (committed=%d); skipping.",
+            source_name,
+            target_count,
+            already_done,
+        )
+        return
+
     api = HfApi(token=cfg.env.hf_token)
     try:
         files = _retry_http_op(
@@ -1851,7 +1929,7 @@ def stream_hf_webdataset_tar_source(
             source_name,
         )
         return
-    tar_files = [f for f in files if fnmatch.fnmatch(f, tar_glob) and f.endswith(".tar")]
+    tar_files = [f for f in files if _match_any_glob(f, tar_glob) and f.endswith(".tar")]
     rng = random.Random(seed)
     rng.shuffle(tar_files)
 
@@ -1866,6 +1944,13 @@ def stream_hf_webdataset_tar_source(
             return None
         caption = _extract_caption_from_parts(parts)
         if not caption:
+            return None
+
+        orig_id = f"{Path(tar_rel).stem}_{key.replace('/', '_')}"
+        sample_uid = f"{pool}:{source_name}:{orig_id}"
+        if state_db is not None and state_db.is_sample_complete(
+            sample_uid, require_1024=require_1024
+        ):
             return None
 
         if defer_decode:
@@ -1922,9 +2007,8 @@ def stream_hf_webdataset_tar_source(
             )
             fn_512 = None
             fn_1024 = None
-        orig_id = f"{Path(tar_rel).stem}_{key.replace('/', '_')}"
         return RawStreamSample(
-            sample_uid=f"{pool}:{source_name}:{orig_id}",
+            sample_uid=sample_uid,
             orig_id=orig_id,
             source=source_name,
             pool=pool,
@@ -1942,10 +2026,15 @@ def stream_hf_webdataset_tar_source(
             format_fn_1024=fn_1024,
         )
 
+    yielded_total = 0
     for tar_rel in tar_files:
+        if stop_event is not None and stop_event.is_set():
+            return
         if tar_rel in completed:
             continue
         pending: dict[str, dict[str, bytes]] = {}
+        quota_reached = False
+        stopped_early = False
         try:
             with open_hf_resumable_stream(
                 repo_id=repo_id,
@@ -1959,6 +2048,9 @@ def stream_hf_webdataset_tar_source(
                     bufsize=max(65_536, int(cfg.http_stream.chunk_size_bytes)),
                 ) as tf:
                     for member in tf:
+                        if stop_event is not None and stop_event.is_set():
+                            stopped_early = True
+                            break
                         if not member.isfile():
                             continue
                         p = Path(member.name)
@@ -1981,13 +2073,25 @@ def stream_hf_webdataset_tar_source(
                             sample = _maybe_yield_group(tar_rel, key, parts)
                             if sample is not None:
                                 yield sample
+                                yielded_total += 1
+                                if remaining_quota is not None and yielded_total >= remaining_quota:
+                                    quota_reached = True
+                                    break
 
-            # Drain any trailing unpaired entries cleanly
-            for key in list(pending.keys()):
-                parts = pending.pop(key)
-                sample = _maybe_yield_group(tar_rel, key, parts)
-                if sample is not None:
-                    yield sample
+            if not quota_reached and not stopped_early:
+                # Drain any trailing unpaired entries cleanly
+                for key in list(pending.keys()):
+                    if stop_event is not None and stop_event.is_set():
+                        stopped_early = True
+                        break
+                    parts = pending.pop(key)
+                    sample = _maybe_yield_group(tar_rel, key, parts)
+                    if sample is not None:
+                        yield sample
+                        yielded_total += 1
+                        if remaining_quota is not None and yielded_total >= remaining_quota:
+                            quota_reached = True
+                            break
         except Exception as exc:
             logger.warning(
                 "Skipping failed WebDataset archive %s/%s (%s: %s); archive left uncommitted.",
@@ -1998,6 +2102,8 @@ def stream_hf_webdataset_tar_source(
             )
             continue
 
+        if quota_reached or stopped_early:
+            return
         if on_archive_finished is not None:
             on_archive_finished(pool, source_name, tar_rel)
 
@@ -2018,12 +2124,34 @@ def stream_hf_parquet_image_source(
     defer_formatting: bool = False,
     defer_decode: bool = False,
     *,
+    target_count: int | None = None,
+    stop_event: threading.Event | None = None,
     batch_size: int = 256,
     fs_override: Any | None = None,
     pq_files_override: list[str] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Iterator[RawStreamSample]:
     """Stream remote HF Parquet image-caption shards in bounded batches with retries (zero disk)."""
+    already_done = (
+        state_db.get_source_counts(pool).get(source_name, 0) if state_db is not None else 0
+    )
+    require_1024 = pool == "golden" and bool(
+        cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("dual_encode_512", True)
+    )
+    remaining_quota = (
+        max(0, int(target_count) - already_done)
+        if target_count is not None and int(target_count) > 0
+        else None
+    )
+    if remaining_quota is not None and remaining_quota <= 0:
+        logger.info(
+            "Source %s already reached target_count=%d (committed=%d); skipping.",
+            source_name,
+            target_count,
+            already_done,
+        )
+        return
+
     if pq_files_override is not None:
         pq_files = list(pq_files_override)
     else:
@@ -2053,14 +2181,19 @@ def stream_hf_parquet_image_source(
     fs = fs_override if fs_override is not None else HfFileSystem(token=cfg.env.hf_token)
     max_retries = max(0, int(cfg.http_stream.max_retries))
     iter_bs = max(1, int(batch_size))
+    yielded_total = 0
 
     for pq_rel in pq_files:
+        if stop_event is not None and stop_event.is_set():
+            return
         if pq_rel in completed:
             continue
         hf_path = f"datasets/{repo_id}/{pq_rel}"
         resume_row_idx = 0
         attempt = 0
         shard_completed = False
+        quota_reached = False
+        stopped_early = False
 
         while True:
             try:
@@ -2078,6 +2211,9 @@ def stream_hf_parquet_image_source(
                     read_cols = ["image", cap_col] + ([id_col] if id_col else [])
                     row_idx = 0
                     for batch in pf.iter_batches(batch_size=iter_bs, columns=read_cols):
+                        if stop_event is not None and stop_event.is_set():
+                            stopped_early = True
+                            break
                         batch_rows = batch.num_rows
                         if row_idx + batch_rows <= resume_row_idx:
                             row_idx += batch_rows
@@ -2091,6 +2227,9 @@ def stream_hf_parquet_image_source(
                         for img_cell, cap_val, raw_id in zip(
                             img_list, cap_list, id_list, strict=True
                         ):
+                            if stop_event is not None and stop_event.is_set():
+                                stopped_early = True
+                                break
                             row_idx += 1
                             if row_idx <= resume_row_idx:
                                 continue
@@ -2104,6 +2243,17 @@ def stream_hf_parquet_image_source(
                                 continue
                             caption = str(cap_val or "").strip()
                             if not caption:
+                                continue
+
+                            orig_id = (
+                                str(raw_id)
+                                if raw_id is not None
+                                else f"{Path(pq_rel).stem}_{row_idx}"
+                            )
+                            sample_uid = f"{pool}:{source_name}:{orig_id}"
+                            if state_db is not None and state_db.is_sample_complete(
+                                sample_uid, require_1024=require_1024
+                            ):
                                 continue
 
                             if defer_decode:
@@ -2124,11 +2274,6 @@ def stream_hf_parquet_image_source(
                                 sample_w = check.width
                                 sample_h = check.height
 
-                            orig_id = (
-                                str(raw_id)
-                                if raw_id is not None
-                                else f"{Path(pq_rel).stem}_{row_idx}"
-                            )
                             if defer_formatting:
                                 fmt_512 = ""
                                 fmt_1024 = ""
@@ -2178,7 +2323,7 @@ def stream_hf_parquet_image_source(
                                 fn_512 = None
                                 fn_1024 = None
                             yield RawStreamSample(
-                                sample_uid=f"{pool}:{source_name}:{orig_id}",
+                                sample_uid=sample_uid,
                                 orig_id=orig_id,
                                 source=source_name,
                                 pool=pool,
@@ -2195,7 +2340,13 @@ def stream_hf_parquet_image_source(
                                 format_fn_512=fn_512,
                                 format_fn_1024=fn_1024,
                             )
-                shard_completed = True
+                            yielded_total += 1
+                            if remaining_quota is not None and yielded_total >= remaining_quota:
+                                quota_reached = True
+                                break
+                        if quota_reached or stopped_early:
+                            break
+                shard_completed = not quota_reached and not stopped_early
                 break
             except _TRANSIENT_STREAM_ERRORS as exc:
                 attempt += 1
@@ -2238,6 +2389,8 @@ def stream_hf_parquet_image_source(
                 )
                 break
 
+        if quota_reached or stopped_early:
+            return
         if shard_completed and on_archive_finished is not None:
             on_archive_finished(pool, source_name, pq_rel)
 
@@ -2304,6 +2457,94 @@ def generate_synthetic_stream(
         )
 
 
+def compute_pool_source_quotas(
+    pool: str,
+    cfg: PipelineConfig,
+    state_db: PipelineStateDB | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute per-source target, committed count, and remaining quota for `base` or `golden`.
+
+    Uses concrete `source_name` keys stored in `state_db.source_counters` (for example
+    `"typography:TextAtlas5M"`, `"anime_vlm:BLIP3o-Pretrain-JourneyDB"`) so resuming from a
+    smaller target (e.g. 2M -> 10M) computes exact `remaining = new_target - already_done`.
+    """
+    mix = cfg.raw["dataset_mix"]
+    committed = state_db.get_source_counts(pool) if state_db is not None else {}
+
+    def _entry(source_name: str, weight: float, total_target: int) -> dict[str, Any]:
+        target = int(round(total_target * weight))
+        done = int(committed.get(source_name, 0))
+        return {
+            "source_name": source_name,
+            "weight": float(weight),
+            "target": target,
+            "done": done,
+            "remaining": max(0, target - done),
+        }
+
+    quotas: dict[str, dict[str, Any]] = {}
+    if pool == "base":
+        pool_cfg = mix["base_pool"]
+        group_weights = cfg.base_pool_weights()
+        total_target = int(pool_cfg["total_samples"])
+        srcs = pool_cfg["sources"]
+
+        for single_key in ("danbooru2026", "yandere2026", "curated_danbooru_2026"):
+            if single_key in group_weights and single_key in srcs:
+                quotas[single_key] = _entry(single_key, group_weights[single_key], total_target)
+        for group_key in ("anime_vlm", "real_photo"):
+            if group_key in group_weights and group_key in srcs:
+                entries = list(srcs[group_key])
+                sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+                for entry in entries:
+                    src_key = f"{group_key}:{entry['repo_id'].split('/')[-1]}"
+                    w = group_weights[group_key] * float(entry.get("weight", 1.0)) / sub_total
+                    quotas[src_key] = _entry(src_key, w, total_target)
+        if "typography" in group_weights and "typography" in srcs:
+            quotas["typography"] = _entry(
+                "typography:TextAtlas5M", group_weights["typography"], total_target
+            )
+        return quotas
+
+    if pool == "golden":
+        pool_cfg = mix["golden_pool"]
+        raw_w = dict(pool_cfg["weights"])
+        total_w = sum(float(v) for v in raw_w.values())
+        group_weights = {k: float(v) / total_w for k, v in raw_w.items() if float(v) > 0}
+        total_target = int(pool_cfg["total_samples"])
+        srcs = pool_cfg["sources"]
+
+        for single_key in ("danbooru2026_top", "yandere2026", "curated_danbooru_2026"):
+            if single_key in group_weights and single_key in srcs:
+                quotas[single_key] = _entry(single_key, group_weights[single_key], total_target)
+        for group_key in ("highres_art", "highres_photo"):
+            if group_key in group_weights and group_key in srcs:
+                entries = list(srcs[group_key])
+                sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
+                for entry in entries:
+                    src_key = f"{group_key}:{entry['repo_id'].split('/')[-1]}"
+                    w = group_weights[group_key] * float(entry.get("weight", 1.0)) / sub_total
+                    quotas[src_key] = _entry(src_key, w, total_target)
+        return quotas
+
+    raise ValueError(f"Unknown pool '{pool}'; expected 'base' or 'golden'.")
+
+
+def _effective_stream_weights(quotas: dict[str, dict[str, Any]]) -> dict[str, float]:
+    """Use config weights on fresh runs; rebalance by remaining quota on resumed runs."""
+    has_progress = any(int(q["done"]) > 0 for q in quotas.values())
+    if not has_progress:
+        return {k: float(q["weight"]) for k, q in quotas.items() if float(q["weight"]) > 0}
+    total_rem = sum(int(q["remaining"]) for q in quotas.values())
+    if total_rem <= 0:
+        return {}
+    return {
+        k: float(q["remaining"]) / float(total_rem)
+        for k, q in quotas.items()
+        if int(q["remaining"]) > 0
+    }
+
+
 def build_pool_stream_iterators(
     pool: str,
     cfg: PipelineConfig,
@@ -2319,18 +2560,25 @@ def build_pool_stream_iterators(
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
     danbooru_workers = max(1, int(cfg.runtime.danbooru_stream_workers))
+    quotas = compute_pool_source_quotas(pool, cfg, state_db=state_db)
+    eff_weights = _effective_stream_weights(quotas)
+    has_progress = any(int(q["done"]) > 0 for q in quotas.values())
+    if quotas:
+        summary = ", ".join(
+            f"{q['source_name']}:{q['done']}/{q['target']} (rem={q['remaining']})"
+            for q in quotas.values()
+        )
+        logger.info("Pool %s source quotas (resumed=%s): %s", pool, has_progress, summary)
+
     if pool == "base":
         pool_cfg = mix["base_pool"]
-        group_weights = cfg.base_pool_weights()
         res = int(pool_cfg["resolution"])
         max_l512 = int(pool_cfg["max_text_len"])
         max_l1024 = max_l512
-        total_target = int(pool_cfg["total_samples"])
         srcs = pool_cfg["sources"]
 
         iters: dict[str, Iterator[RawStreamSample]] = {}
-        eff_weights: dict[str, float] = {}
-        if "danbooru2026" in group_weights:
+        if "danbooru2026" in eff_weights:
             dc = srcs["danbooru2026"]
             iters["danbooru2026"] = stream_booru_tar_source(
                 repo_id=dc["repo_id"],
@@ -2343,8 +2591,8 @@ def build_pool_stream_iterators(
                 max_text_len_512=max_l512,
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(dc.get("priority_years", [2018, 2026])),
-                min_percentile=0.0,
-                target_count=int(total_target * group_weights["danbooru2026"]),
+                min_percentile=float(dc.get("min_percentile", 0.0)),
+                target_count=int(quotas["danbooru2026"]["target"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
@@ -2355,12 +2603,55 @@ def build_pool_stream_iterators(
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
             )
-            eff_weights["danbooru2026"] = group_weights["danbooru2026"]
-        if "anime_vlm" in group_weights:
-            entries = list(srcs["anime_vlm"])
-            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
-            for idx, entry in enumerate(entries):
+        if "yandere2026" in eff_weights:
+            yc = srcs["yandere2026"]
+            iters["yandere2026"] = stream_booru_tar_source(
+                repo_id=yc["repo_id"],
+                metadata_file=yc["metadata_file"],
+                tar_pattern=yc["tar_pattern"],
+                source_name="yandere2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                priority_years=tuple(yc.get("priority_years", [2018, 2026])),
+                min_percentile=float(yc.get("min_percentile", 0.0)),
+                target_count=int(quotas["yandere2026"]["target"]),
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 1,
+                max_candidates=max_booru_candidates,
+                defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
+                stop_event=stop_event,
+            )
+        if "curated_danbooru_2026" in eff_weights:
+            cc = srcs["curated_danbooru_2026"]
+            iters["curated_danbooru_2026"] = stream_hf_parquet_image_source(
+                repo_id=cc["repo_id"],
+                parquet_glob=cc["parquet_glob"],
+                source_name="curated_danbooru_2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=res,
+                max_text_len_512=max_l512,
+                max_text_len_1024=max_l1024,
+                state_db=state_db,
+                on_archive_finished=on_archive_finished,
+                tokenizer=tokenizer,
+                seed=seed + 2,
+                defer_formatting=defer_formatting,
+                defer_decode=defer_decode,
+                target_count=int(quotas["curated_danbooru_2026"]["target"]),
+                stop_event=stop_event,
+            )
+        if "anime_vlm" in srcs:
+            for idx, entry in enumerate(list(srcs["anime_vlm"])):
                 src_key = f"anime_vlm:{entry['repo_id'].split('/')[-1]}"
+                if src_key not in eff_weights:
+                    continue
                 iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
@@ -2376,15 +2667,14 @@ def build_pool_stream_iterators(
                     seed=seed + idx,
                     defer_formatting=defer_formatting,
                     defer_decode=defer_decode,
+                    target_count=int(quotas[src_key]["target"]),
+                    stop_event=stop_event,
                 )
-                eff_weights[src_key] = (
-                    group_weights["anime_vlm"] * float(entry.get("weight", 1.0)) / sub_total
-                )
-        if "real_photo" in group_weights:
-            entries = list(srcs["real_photo"])
-            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
-            for idx, entry in enumerate(entries):
+        if "real_photo" in srcs:
+            for idx, entry in enumerate(list(srcs["real_photo"])):
                 src_key = f"real_photo:{entry['repo_id'].split('/')[-1]}"
+                if src_key not in eff_weights:
+                    continue
                 iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
@@ -2400,11 +2690,10 @@ def build_pool_stream_iterators(
                     seed=seed + 10 + idx,
                     defer_formatting=defer_formatting,
                     defer_decode=defer_decode,
+                    target_count=int(quotas[src_key]["target"]),
+                    stop_event=stop_event,
                 )
-                eff_weights[src_key] = (
-                    group_weights["real_photo"] * float(entry.get("weight", 1.0)) / sub_total
-                )
-        if "typography" in group_weights:
+        if "typography" in eff_weights:
             tc = srcs["typography"]
             iters["typography"] = stream_hf_parquet_image_source(
                 repo_id=tc["repo_id"],
@@ -2421,24 +2710,20 @@ def build_pool_stream_iterators(
                 seed=seed + 20,
                 defer_formatting=defer_formatting,
                 defer_decode=defer_decode,
+                target_count=int(quotas["typography"]["target"]),
+                stop_event=stop_event,
             )
-            eff_weights["typography"] = group_weights["typography"]
-        return iters, eff_weights
+        return iters, {k: eff_weights[k] for k in iters}
 
     if pool == "golden":
         pool_cfg = mix["golden_pool"]
-        raw_w = dict(pool_cfg["weights"])
-        total_w = sum(float(v) for v in raw_w.values())
-        group_weights = {k: float(v) / total_w for k, v in raw_w.items() if float(v) > 0}
         res = int(pool_cfg["resolution"])
         max_l1024 = int(pool_cfg["max_text_len"])
         max_l512 = int(pool_cfg.get("max_text_len_512", 64))
-        total_target = int(pool_cfg["total_samples"])
         srcs = pool_cfg["sources"]
 
         iters = {}
-        eff_weights = {}
-        if "danbooru2026_top" in group_weights:
+        if "danbooru2026_top" in eff_weights:
             dc = srcs["danbooru2026_top"]
             iters["danbooru2026_top"] = stream_booru_tar_source(
                 repo_id=dc["repo_id"],
@@ -2452,7 +2737,7 @@ def build_pool_stream_iterators(
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(dc.get("priority_years", [2020, 2026])),
                 min_percentile=float(dc.get("min_percentile", 0.85)),
-                target_count=int(total_target * group_weights["danbooru2026_top"]),
+                target_count=int(quotas["danbooru2026_top"]["target"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
@@ -2463,8 +2748,7 @@ def build_pool_stream_iterators(
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
             )
-            eff_weights["danbooru2026_top"] = group_weights["danbooru2026_top"]
-        if "yandere2026" in group_weights:
+        if "yandere2026" in eff_weights:
             yc = srcs["yandere2026"]
             iters["yandere2026"] = stream_booru_tar_source(
                 repo_id=yc["repo_id"],
@@ -2478,7 +2762,7 @@ def build_pool_stream_iterators(
                 max_text_len_1024=max_l1024,
                 priority_years=tuple(yc.get("priority_years", [2018, 2026])),
                 min_percentile=float(yc.get("min_percentile", 0.50)),
-                target_count=int(total_target * group_weights["yandere2026"]),
+                target_count=int(quotas["yandere2026"]["target"]),
                 state_db=state_db,
                 on_archive_finished=on_archive_finished,
                 tokenizer=tokenizer,
@@ -2486,9 +2770,9 @@ def build_pool_stream_iterators(
                 max_candidates=max_booru_candidates,
                 defer_formatting=defer_formatting,
                 defer_decode=defer_decode,
+                stop_event=stop_event,
             )
-            eff_weights["yandere2026"] = group_weights["yandere2026"]
-        if "curated_danbooru_2026" in group_weights:
+        if "curated_danbooru_2026" in eff_weights:
             cc = srcs["curated_danbooru_2026"]
             iters["curated_danbooru_2026"] = stream_hf_parquet_image_source(
                 repo_id=cc["repo_id"],
@@ -2505,13 +2789,14 @@ def build_pool_stream_iterators(
                 seed=seed + 102,
                 defer_formatting=defer_formatting,
                 defer_decode=defer_decode,
+                target_count=int(quotas["curated_danbooru_2026"]["target"]),
+                stop_event=stop_event,
             )
-            eff_weights["curated_danbooru_2026"] = group_weights["curated_danbooru_2026"]
-        if "highres_art" in group_weights:
-            entries = list(srcs["highres_art"])
-            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
-            for idx, entry in enumerate(entries):
+        if "highres_art" in srcs:
+            for idx, entry in enumerate(list(srcs["highres_art"])):
                 src_key = f"highres_art:{entry['repo_id'].split('/')[-1]}"
+                if src_key not in eff_weights:
+                    continue
                 iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
@@ -2527,15 +2812,14 @@ def build_pool_stream_iterators(
                     seed=seed + 110 + idx,
                     defer_formatting=defer_formatting,
                     defer_decode=defer_decode,
+                    target_count=int(quotas[src_key]["target"]),
+                    stop_event=stop_event,
                 )
-                eff_weights[src_key] = (
-                    group_weights["highres_art"] * float(entry.get("weight", 1.0)) / sub_total
-                )
-        if "highres_photo" in group_weights:
-            entries = list(srcs["highres_photo"])
-            sub_total = sum(float(e.get("weight", 1.0)) for e in entries) or float(len(entries))
-            for idx, entry in enumerate(entries):
+        if "highres_photo" in srcs:
+            for idx, entry in enumerate(list(srcs["highres_photo"])):
                 src_key = f"highres_photo:{entry['repo_id'].split('/')[-1]}"
+                if src_key not in eff_weights:
+                    continue
                 iters[src_key] = stream_hf_webdataset_tar_source(
                     repo_id=entry["repo_id"],
                     tar_glob=entry["tar_glob"],
@@ -2551,11 +2835,10 @@ def build_pool_stream_iterators(
                     seed=seed + 120 + idx,
                     defer_formatting=defer_formatting,
                     defer_decode=defer_decode,
+                    target_count=int(quotas[src_key]["target"]),
+                    stop_event=stop_event,
                 )
-                eff_weights[src_key] = (
-                    group_weights["highres_photo"] * float(entry.get("weight", 1.0)) / sub_total
-                )
-        return iters, eff_weights
+        return iters, {k: eff_weights[k] for k in iters}
 
     raise ValueError(f"Unknown pool '{pool}'; expected 'base' or 'golden'.")
 

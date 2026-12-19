@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -338,36 +339,64 @@ class _BaseUploader:
 
         self.cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Restore state.db (primary -> fallback state.db.bak)
+        # 1. Restore state.db (prefer state.db.gz -> .gz.bak, fallback legacy state.db -> .bak)
         local_db = self.cfg.state_db_path
         if force or not local_db.is_file():
-            remote_primary = self.remote_state_path("state.db")
-            remote_bak = self.remote_state_path("state.db.bak")
+            candidates = (
+                ("state.db.gz", True),
+                ("state.db.gz.bak", True),
+                ("state.db", False),
+                ("state.db.bak", False),
+            )
             chosen_remote: str | None = None
             chosen_label: str | None = None
-            if self.remote_exists(remote_primary):
-                chosen_remote = remote_primary
-                chosen_label = "state.db"
-            elif self.remote_exists(remote_bak):
-                chosen_remote = remote_bak
-                chosen_label = "state.db.bak"
+            chosen_is_gzip = False
+            for fname, is_gz in candidates:
+                cand_remote = self.remote_state_path(fname)
+                if self.remote_exists(cand_remote):
+                    chosen_remote = cand_remote
+                    chosen_label = fname
+                    chosen_is_gzip = is_gz
+                    break
 
             if chosen_remote is not None:
                 tmp_pull = local_db.with_suffix(".db.pull.tmp")
+                tmp_gz = local_db.with_suffix(".db.gz.pull.tmp")
                 tmp_pull.unlink(missing_ok=True)
+                tmp_gz.unlink(missing_ok=True)
                 try:
-                    self.download_file(chosen_remote, tmp_pull)
+                    if chosen_is_gzip:
+                        self.download_file(chosen_remote, tmp_gz)
+                        with gzip.open(tmp_gz, "rb") as src_fh, tmp_pull.open("wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh, length=_STREAM_IO_CHUNK_SIZE)
+                    else:
+                        self.download_file(chosen_remote, tmp_pull)
                     # Remove any stale WAL/SHM sidecars before swapping in the fresh snapshot
                     for suffix in ("-wal", "-shm"):
                         Path(f"{local_db}{suffix}").unlink(missing_ok=True)
                     os.replace(tmp_pull, local_db)
                     result["state_db_source"] = chosen_label
-                    logger.info("Restored %s from %s -> %s", chosen_label, chosen_remote, local_db)
+                    if chosen_is_gzip:
+                        logger.info(
+                            "Restored and decompressed %s from %s -> %s",
+                            chosen_label,
+                            chosen_remote,
+                            local_db,
+                        )
+                    else:
+                        logger.info(
+                            "Migrated legacy uncompressed %s from %s -> %s "
+                            "(next backup will push state.db.gz)",
+                            chosen_label,
+                            chosen_remote,
+                            local_db,
+                        )
                 finally:
                     tmp_pull.unlink(missing_ok=True)
+                    tmp_gz.unlink(missing_ok=True)
             else:
                 logger.info(
-                    "No remote state.db or state.db.bak found under %s; starting fresh.",
+                    "No remote state.db(.gz) or .bak found under %s; starting fresh.",
                     self.remote_state_path(""),
                 )
 
@@ -654,14 +683,14 @@ class RcloneRcatUploader(_BaseUploader):
         return results
 
     def push_remote_state(self, state_db: PipelineStateDB) -> bool:
-        """Create a consistent SQLite snapshot and atomically rotate it on remote storage.
+        """Create a gzipped SQLite snapshot and atomically rotate it on remote storage.
 
         Sequence:
-          1. `state_db.create_snapshot(pipeline_state/state.snapshot.db)` via `sqlite3.backup()`.
-          2. `rclone copyto --checksum state.snapshot.db <remote>/state/state.db.new`.
-          3. If `<remote>/state/state.db` exists: `rclone moveto state.db -> state.db.bak`.
-          4. `rclone moveto state.db.new -> state.db`.
-          5. Always delete local `state.snapshot.db`.
+          1. `state_db.create_gzipped_snapshot(state.snapshot.db, state.snapshot.db.gz, level=6)`.
+          2. `rclone copyto --checksum state.snapshot.db.gz <remote>/state/state.db.gz.tmp`.
+          3. If `<remote>/state/state.db.gz` exists: `rclone moveto state.db.gz -> state.db.gz.bak`.
+          4. `rclone moveto state.db.gz.tmp -> state.db.gz`.
+          5. Always delete local temporary snapshot files.
         """
         if self.local_only or self.dry_run:
             logger.info(
@@ -672,23 +701,33 @@ class RcloneRcatUploader(_BaseUploader):
             return False
 
         snapshot_path = self.cfg.state_snapshot_path
-        remote_new = self.remote_state_path("state.db.new")
-        remote_cur = self.remote_state_path("state.db")
-        remote_bak = self.remote_state_path("state.db.bak")
+        gz_path = self.cfg.state_snapshot_gz_path
+        remote_tmp = self.remote_state_path("state.db.gz.tmp")
+        remote_cur = self.remote_state_path("state.db.gz")
+        remote_bak = self.remote_state_path("state.db.gz.bak")
 
         with self._state_push_lock:
             try:
-                state_db.create_snapshot(snapshot_path)
-                self.copyto(str(snapshot_path), remote_new, checksum=True)
+                state_db.create_gzipped_snapshot(
+                    snapshot_path,
+                    gz_path,
+                    compresslevel=self.cfg.state_sync.gzip_level,
+                )
+                gz_mb = gz_path.stat().st_size / (1024**2)
+                self.copyto(str(gz_path), remote_tmp, checksum=True)
                 if self.remote_exists(remote_cur):
                     self.moveto(remote_cur, remote_bak)
-                self.moveto(remote_new, remote_cur)
+                self.moveto(remote_tmp, remote_cur)
                 logger.info(
-                    "Atomically backed up state.db -> %s (previous -> state.db.bak)", remote_cur
+                    "Atomically backed up state.db.gz (%.2f MB) -> %s "
+                    "(previous -> state.db.gz.bak)",
+                    gz_mb,
+                    remote_cur,
                 )
                 return True
             finally:
                 snapshot_path.unlink(missing_ok=True)
+                gz_path.unlink(missing_ok=True)
 
     def _verify_remote_integrity(
         self,
@@ -2105,15 +2144,16 @@ class GDriveAPIUploader(_BaseUploader):
                 self._close_response(resp)
 
     def push_remote_state(self, state_db: PipelineStateDB) -> bool:
-        """Atomically back up `state.db` to Drive (`state.db.tmp` -> rotate `.bak` -> `state.db`).
+        """Atomically back up gzipped `state.db.gz` to Drive (`.tmp` -> rotate `.bak` -> `.gz`).
 
         Sequence:
-          1. `state_db.create_snapshot(pipeline_state/state.snapshot.db)` via `sqlite3.backup()`.
-          2. Upload snapshot to `<state_dir>/state.db.tmp` (with size/MD5 verification).
-          3. If `<state_dir>/state.db` exists (newest `modifiedTime` if duplicates):
-             delete any existing `state.db.bak` file(s) and `PATCH state.db -> state.db.bak`.
-          4. `PATCH state.db.tmp -> state.db`.
-          5. Always delete local `state.snapshot.db`.
+          1. `state_db.create_gzipped_snapshot(state.snapshot.db, state.snapshot.db.gz, level=6)`.
+          2. Upload gzipped snapshot to `<state_dir>/state.db.gz.tmp` (with size/MD5 check).
+          3. If `<state_dir>/state.db.gz` exists (newest `modifiedTime` if duplicates):
+             delete any existing `state.db.gz.bak` file(s) and
+             `PATCH state.db.gz -> state.db.gz.bak`.
+          4. `PATCH state.db.gz.tmp -> state.db.gz`.
+          5. Always delete local temporary snapshot files.
         """
         if self.local_only or self.dry_run:
             logger.info(
@@ -2124,13 +2164,19 @@ class GDriveAPIUploader(_BaseUploader):
             return False
 
         snapshot_path = self.cfg.state_snapshot_path
-        remote_tmp = self.remote_state_path("state.db.tmp")
-        remote_cur = self.remote_state_path("state.db")
+        gz_path = self.cfg.state_snapshot_gz_path
+        remote_tmp = self.remote_state_path("state.db.gz.tmp")
+        remote_cur = self.remote_state_path("state.db.gz")
 
         with self._state_push_lock:
             try:
-                state_db.create_snapshot(snapshot_path)
-                tmp_meta = self._upload_file_with_meta(snapshot_path, remote_tmp)
+                state_db.create_gzipped_snapshot(
+                    snapshot_path,
+                    gz_path,
+                    compresslevel=self.cfg.state_sync.gzip_level,
+                )
+                gz_mb = gz_path.stat().st_size / (1024**2)
+                tmp_meta = self._upload_file_with_meta(gz_path, remote_tmp)
                 tmp_id = str(tmp_meta["id"])
 
                 state_parts, _ = self._split_remote_path(remote_cur)
@@ -2139,28 +2185,31 @@ class GDriveAPIUploader(_BaseUploader):
                     raise RuntimeError(f"Failed to resolve remote state folder for {remote_cur!r}")
 
                 cur_files = self._list_files_in_folder(
-                    state_folder_id, "state.db", exclude_folders=True
+                    state_folder_id, "state.db.gz", exclude_folders=True
                 )
                 if cur_files:
                     cur_entry = _pick_latest_file(cur_files)
                     cur_id = str(cur_entry["id"])
                     bak_files = self._list_files_in_folder(
-                        state_folder_id, "state.db.bak", exclude_folders=True
+                        state_folder_id, "state.db.gz.bak", exclude_folders=True
                     )
                     for bak_entry in bak_files:
                         bak_id = str(bak_entry["id"])
                         if bak_id != cur_id:
-                            self._delete_file_by_id(bak_id, label="state.db.bak")
-                    self._patch_file(cur_id, "state.db.bak")
+                            self._delete_file_by_id(bak_id, label="state.db.gz.bak")
+                    self._patch_file(cur_id, "state.db.gz.bak")
 
-                self._patch_file(tmp_id, "state.db")
+                self._patch_file(tmp_id, "state.db.gz")
                 logger.info(
-                    "Atomically backed up state.db via Drive API -> %s (previous -> state.db.bak)",
+                    "Atomically backed up state.db.gz (%.2f MB) via Drive API -> %s "
+                    "(previous -> state.db.gz.bak)",
+                    gz_mb,
                     remote_cur,
                 )
                 return True
             finally:
                 snapshot_path.unlink(missing_ok=True)
+                gz_path.unlink(missing_ok=True)
 
 
 def create_uploader(

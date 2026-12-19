@@ -80,6 +80,8 @@ class StateSyncConfig:
     snapshot_filename: str = "state.snapshot.db"
     push_every_n_shards: int = 15
     push_every_sec: float = 600.0
+    compress_snapshot: bool = True
+    gzip_level: int = 6
 
 
 @dataclass
@@ -170,6 +172,11 @@ class PipelineConfig:
     def state_snapshot_path(self) -> Path:
         """Path to the temporary consistent SQLite snapshot created before remote backup."""
         return self.env.state_dir / self.state_sync.snapshot_filename
+
+    @property
+    def state_snapshot_gz_path(self) -> Path:
+        """Path to the temporary gzipped SQLite snapshot uploaded as `state.db.gz`."""
+        return self.env.state_dir / f"{self.state_sync.snapshot_filename}.gz"
 
     @property
     def local_metadata_dir(self) -> Path:
@@ -354,6 +361,8 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         snapshot_filename=str(ss.get("snapshot_filename", "state.snapshot.db")),
         push_every_n_shards=max(1, int(ss.get("push_every_n_shards", 15))),
         push_every_sec=max(0.0, float(ss.get("push_every_sec", 600.0))),
+        compress_snapshot=bool(ss.get("compress_snapshot", True)),
+        gzip_level=max(1, min(9, int(ss.get("gzip_level", 6)))),
     )
 
     return PipelineConfig(

@@ -802,13 +802,13 @@ def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> Non
         raise AssertionError(f"Unexpected rclone op: {cmd_arg}")
 
     uploader = RcloneRcatUploader(cfg, runner=mock_rclone, sleep_fn=lambda _: None)
-    r_cur = uploader.remote_state_path("state.db")
-    r_bak = uploader.remote_state_path("state.db.bak")
-    r_new = uploader.remote_state_path("state.db.new")
+    r_cur = uploader.remote_state_path("state.db.gz")
+    r_bak = uploader.remote_state_path("state.db.gz.bak")
+    r_tmp = uploader.remote_state_path("state.db.gz.tmp")
     r_pca = uploader.remote_pca_path()
 
     with PipelineStateDB(cfg.state_db_path) as db:
-        # Commit 1 -> first push (no prior remote state.db -> no .bak yet)
+        # Commit 1 -> first push (no prior remote state.db.gz -> no .bak yet)
         db.commit_uploaded_shard(
             shard_name="base_512px_000000.tar",
             pool="base",
@@ -823,9 +823,10 @@ def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> Non
         )
         assert uploader.push_remote_state(db) is True
         assert not cfg.state_snapshot_path.exists()
-        assert r_cur in remote_fs and r_new not in remote_fs and r_bak not in remote_fs
+        assert not cfg.state_snapshot_gz_path.exists()
+        assert r_cur in remote_fs and r_tmp not in remote_fs and r_bak not in remote_fs
 
-        # Commit 2 -> rotate state.db -> state.db.bak, then state.db.new -> state.db
+        # Commit 2 -> rotate state.db.gz -> state.db.gz.bak, then state.db.gz.tmp -> state.db.gz
         db.commit_uploaded_shard(
             shard_name="base_512px_000001.tar",
             pool="base",
@@ -840,16 +841,19 @@ def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> Non
         )
         assert uploader.push_remote_state(db) is True
         assert not cfg.state_snapshot_path.exists()
-        assert r_cur in remote_fs and r_bak in remote_fs and r_new not in remote_fs
+        assert not cfg.state_snapshot_gz_path.exists()
+        assert r_cur in remote_fs and r_bak in remote_fs and r_tmp not in remote_fs
 
     # Verify exact rotation sequence on second push
-    assert recorded_ops[-3][0] == "copyto" and recorded_ops[-3][2] == r_new
+    assert recorded_ops[-3][0] == "copyto" and recorded_ops[-3][2] == r_tmp
     assert recorded_ops[-2] == ("moveto", r_cur, r_bak)
-    assert recorded_ops[-1] == ("moveto", r_new, r_cur)
+    assert recorded_ops[-1] == ("moveto", r_tmp, r_cur)
 
-    # Verify standalone SQLite snapshot integrity (no WAL sidecars required)
+    # Verify standalone gzipped SQLite snapshot integrity (no WAL sidecars required)
+    import gzip
+
     verify_db_path = tmp_path / "verify_cur.db"
-    verify_db_path.write_bytes(remote_fs[r_cur])
+    verify_db_path.write_bytes(gzip.decompress(remote_fs[r_cur]))
     conn = sqlite3.connect(str(verify_db_path))
     try:
         assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
@@ -858,7 +862,7 @@ def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> Non
     finally:
         conn.close()
 
-    # Simulate fresh Colab session where primary state.db is missing -> fallback to state.db.bak!
+    # Simulate fresh Colab session where primary state.db.gz is missing -> fallback to .gz.bak!
     del remote_fs[r_cur]
     pca_tmp = tmp_path / "orig_pca.pt"
     FrozenDinoPCA(
@@ -877,7 +881,7 @@ def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> Non
     cfg_b.env.state_dir = tmp_path / "state_b"
     uploader_b = RcloneRcatUploader(cfg_b, runner=mock_rclone, sleep_fn=lambda _: None)
     pulled = uploader_b.pull_remote_state(force=False)
-    assert pulled == {"state_db_source": "state.db.bak", "dino_pca_restored": True}
+    assert pulled == {"state_db_source": "state.db.gz.bak", "dino_pca_restored": True}
     assert cfg_b.state_db_path.is_file()
     assert cfg_b.pca_path.is_file()
 
@@ -1061,7 +1065,7 @@ def test_daily_limit_triggers_final_state_push_and_live_smoke_helper(tmp_path: P
         if op == "moveto":
             src, dst = cmd_arg[2], cmd_arg[3]
             remote_fs[dst] = remote_fs.pop(src)
-            if dst.endswith("/state/state.db"):
+            if dst.endswith("/state/state.db.gz"):
                 push_count += 1
             return subprocess.CompletedProcess(cmd_arg, 0, "", "")
         raise AssertionError(cmd_arg)
@@ -1105,7 +1109,7 @@ def test_daily_limit_triggers_final_state_push_and_live_smoke_helper(tmp_path: P
             uploader_override=uploader,
         )
     assert push_count == 1
-    assert uploader.remote_state_path("state.db") in remote_fs
+    assert uploader.remote_state_path("state.db.gz") in remote_fs
 
 
 def test_parallel_interleave_weighted_sources_proportions_shutdown_and_errors() -> None:
@@ -2255,7 +2259,7 @@ def test_gdrive_remote_exists_empty_vs_errors_and_retries() -> None:
 
 
 def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> None:
-    """Verify state.db.tmp -> delete old .bak -> PATCH .db->.bak -> PATCH .tmp->.db + pull."""
+    """Verify state.db.gz.tmp -> delete old .gz.bak -> PATCH .gz->.gz.bak -> PATCH .tmp->.gz."""
     cfg = load_config(ROOT / "config_colab_l4.yaml")
     cfg.env.state_dir = tmp_path / "state"
     cfg.rclone.retries = 2
@@ -2265,21 +2269,21 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
     root_dir = srv.add_item("udit_fp8_dataset", "root", is_folder=True)
     state_dir = srv.add_item("state", root_dir, is_folder=True)
     old_db_id = srv.add_item(
-        "state.db",
+        "state.db.gz",
         state_dir,
         data=b"stale-dup-db",
         item_id="db_old",
         modified_time="2026-12-18T00:00:01Z",
     )
     cur_db_id = srv.add_item(
-        "state.db",
+        "state.db.gz",
         state_dir,
         data=b"current-db-v1",
         item_id="db_cur",
         modified_time="2026-12-19T00:00:01Z",
     )
     old_bak_id = srv.add_item(
-        "state.db.bak",
+        "state.db.gz.bak",
         state_dir,
         data=b"old-bak",
         item_id="bak_old",
@@ -2303,22 +2307,23 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
         )
         assert up.push_remote_state(db) is True
 
-    # Local snapshot must be deleted
+    # Local snapshot files must be deleted
     assert not cfg.state_snapshot_path.exists()
+    assert not cfg.state_snapshot_gz_path.exists()
     # Old .bak must be deleted
     assert old_bak_id not in srv.items
-    # Newest previous state.db became state.db.bak; stale dup untouched
-    assert srv.items[cur_db_id]["name"] == "state.db.bak"
+    # Newest previous state.db.gz became state.db.gz.bak; stale dup untouched
+    assert srv.items[cur_db_id]["name"] == "state.db.gz.bak"
     assert srv.items[cur_db_id]["data"] == b"current-db-v1"
-    assert srv.items[old_db_id]["name"] == "state.db"
+    assert srv.items[old_db_id]["name"] == "state.db.gz"
 
-    # Verify ordering: state.db.tmp uploaded -> DELETE bak_old -> PATCH db_cur -> PATCH tmp
+    # Verify ordering: state.db.gz.tmp uploaded -> DELETE bak_old -> PATCH db_cur -> PATCH tmp
     upload_idx = next(
         i
         for i, (m, u, kw) in enumerate(srv.requests_log)
         if m == "POST"
         and "/upload/drive/v3/files" in u
-        and kw.get("json", {}).get("name") == "state.db.tmp"
+        and kw.get("json", {}).get("name") == "state.db.gz.tmp"
     )
     del_bak_idx = next(
         i
@@ -2330,7 +2335,7 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
         for i, (m, u, kw) in enumerate(srv.requests_log)
         if m == "PATCH"
         and u.endswith(f"/{cur_db_id}")
-        and kw.get("json", {}).get("name") == "state.db.bak"
+        and kw.get("json", {}).get("name") == "state.db.gz.bak"
     )
     rename_tmp_idx = next(
         i
@@ -2338,11 +2343,11 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
         if m == "PATCH"
         and u.startswith("https://www.googleapis.com/drive/v3/files/")
         and not u.endswith(f"/{cur_db_id}")
-        and kw.get("json", {}).get("name") == "state.db"
+        and kw.get("json", {}).get("name") == "state.db.gz"
     )
     assert upload_idx < del_bak_idx < rename_cur_idx < rename_tmp_idx
 
-    # Pull into fresh directory picks newest modifiedTime (the real SQLite snapshot) & strips WAL
+    # Pull into fresh directory picks newest modifiedTime (the real gzipped snapshot) & strips WAL
     cfg_b = load_config(ROOT / "config_colab_l4.yaml")
     cfg_b.env.state_dir = tmp_path / "state_b"
     cfg_b.env.state_dir.mkdir(parents=True, exist_ok=True)
@@ -2353,7 +2358,7 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
 
     up_b = GDriveAPIUploader(cfg_b, session_factory=lambda: srv, sleep_fn=lambda _: None)
     restored = up_b.pull_remote_state(force=True)
-    assert restored["state_db_source"] == "state.db"
+    assert restored["state_db_source"] == "state.db.gz"
     assert not wal_path.exists() and not shm_path.exists()
     with PipelineStateDB(cfg_b.state_db_path) as db_b:
         assert db_b.get_daily_uploaded_bytes() == 1234 + 56
@@ -2906,7 +2911,7 @@ def test_parallel_upload_workers_2_thread_local_sessions_and_lock(tmp_path: Path
     assert max_concurrent_uploads == 2
     assert max_concurrent_state_pushes == 1
     assert push_calls >= 2
-    assert uploader.remote_exists(uploader.remote_state_path("state.db")) is True
+    assert uploader.remote_exists(uploader.remote_state_path("state.db.gz")) is True
 
     # Verify out-of-order commit safety under upload_workers=2:
     # Job 1 succeeds while Job 0 fails -> next indices must not collide with Job 1,
@@ -4266,3 +4271,179 @@ def test_opencv_fast_decode_path_and_transparent_fallback(
     assert jpg_px[0] < 25 and jpg_px[2] > 180
     # Verify transparent RGBA fell back to white composite
     assert int(by_uid["base:cv:trans_rgba"].rgb_u8.min()) == 255
+
+
+def test_state_db_gzip_push_and_legacy_uncompressed_migration(tmp_path: Path) -> None:
+    """Verify pull_remote_state migrates legacy uncompressed state.db(.bak) then pushes .gz."""
+    # Seed a valid legacy uncompressed state.db snapshot
+    legacy_dir = tmp_path / "legacy_src"
+    legacy_db_path = legacy_dir / "state.db"
+    with PipelineStateDB(legacy_db_path) as db:
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="gdrive:udit_fp8_dataset/shards_512/base_512px_000000.tar",
+            metadata_remote_path="gdrive:udit_fp8_dataset/metadata/part_000000.parquet",
+            num_samples=5,
+            size_bytes=5000,
+            metadata_size_bytes=200,
+            sha256="c" * 64,
+            sample_records=[("base:danbooru2026:101", "101", "danbooru2026", "base")],
+        )
+        legacy_snap = legacy_dir / "snap.db"
+        db.create_snapshot(legacy_snap)
+    legacy_bytes = legacy_snap.read_bytes()
+
+    # 1. GDriveAPIUploader migrates from legacy uncompressed state/state.db -> pushes state.db.gz
+    srv = _FakeDriveServer()
+    root_dir = srv.add_item("udit_fp8_dataset", "root", is_folder=True)
+    state_dir = srv.add_item("state", root_dir, is_folder=True)
+    srv.add_item("state.db", state_dir, data=legacy_bytes, item_id="legacy_1")
+
+    cfg_g = load_config(ROOT / "config_colab_a100_10m.yaml")
+    cfg_g.env.state_dir = tmp_path / "migrated_gdrive"
+    cfg_g.rclone.retries = 2
+    cfg_g.rclone.rcat_backoff_base_sec = 0.01
+    up_g = GDriveAPIUploader(cfg_g, session_factory=lambda: srv, sleep_fn=lambda _: None)
+
+    pulled = up_g.pull_remote_state(force=True)
+    assert pulled["state_db_source"] == "state.db"
+    assert cfg_g.state_db_path.is_file()
+
+    with PipelineStateDB(cfg_g.state_db_path) as db_m:
+        assert db_m.is_sample_complete("base:danbooru2026:101")
+        assert db_m.next_shard_index("base", 512) == 1
+        assert up_g.push_remote_state(db_m) is True
+
+    assert not cfg_g.state_snapshot_path.exists()
+    assert not cfg_g.state_snapshot_gz_path.exists()
+    assert any(it["name"] == "state.db.gz" for it in srv.items.values())
+
+    # 2. RcloneRcatUploader migrates from legacy uncompressed state/state.db.bak
+    remote_fs: dict[str, bytes] = {
+        "gdrive:udit_fp8_dataset/state/state.db.bak": legacy_bytes,
+    }
+
+    def mock_rclone(cmd_arg: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        op = cmd_arg[1]
+        if op == "lsjson":
+            target = cmd_arg[-1]
+            if target in remote_fs:
+                out = json.dumps([{"Name": Path(target).name, "Size": len(remote_fs[target])}])
+                return subprocess.CompletedProcess(cmd_arg, 0, out, "")
+            return subprocess.CompletedProcess(cmd_arg, 0, "[]", "")
+        if op == "copyto":
+            src, dst = cmd_arg[2], cmd_arg[3]
+            if src in remote_fs:
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(remote_fs[src])
+            else:
+                remote_fs[dst] = Path(src).read_bytes()
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        if op == "moveto":
+            src, dst = cmd_arg[2], cmd_arg[3]
+            remote_fs[dst] = remote_fs.pop(src)
+            return subprocess.CompletedProcess(cmd_arg, 0, "", "")
+        raise AssertionError(cmd_arg)
+
+    cfg_r = load_config(ROOT / "config_colab_a100_10m.yaml")
+    cfg_r.env.state_dir = tmp_path / "migrated_rclone"
+    cfg_r.rclone.retries = 2
+    cfg_r.rclone.rcat_backoff_base_sec = 0.01
+    up_r = RcloneRcatUploader(cfg_r, runner=mock_rclone, sleep_fn=lambda _: None)
+
+    pulled_r = up_r.pull_remote_state(force=True)
+    assert pulled_r["state_db_source"] == "state.db.bak"
+    with PipelineStateDB(cfg_r.state_db_path) as db_r:
+        assert db_r.is_sample_complete("base:danbooru2026:101")
+        assert up_r.push_remote_state(db_r) is True
+    assert "gdrive:udit_fp8_dataset/state/state.db.gz" in remote_fs
+
+
+def test_config_10m_weights_monet_caption_and_2m_to_10m_resume(tmp_path: Path) -> None:
+    """Validate config_colab_a100_10m.yaml mix, monet JSON captions, and 2M->10M quota math."""
+    from fp8_pipeline.sources import (
+        _effective_stream_weights,
+        _extract_caption_from_parts,
+        compute_pool_source_quotas,
+    )
+
+    cfg = load_config(ROOT / "config_colab_a100_10m.yaml")
+    assert cfg.state_sync.enabled is True
+    assert cfg.state_sync.push_every_n_shards == 50
+    assert cfg.state_sync.push_every_sec == 1200.0
+    assert cfg.state_sync.compress_snapshot is True
+    assert cfg.state_sync.gzip_level == 6
+    assert int(cfg.raw["dataset_mix"]["base_pool"]["total_samples"]) == 10_000_000
+
+    raw_weights = cfg.raw["dataset_mix"]["base_pool"]["weights"]
+    assert sum(float(v) for v in raw_weights.values()) == pytest.approx(1.0, abs=1e-9)
+    assert "yandere2026" in raw_weights
+    assert "curated_danbooru_2026" in raw_weights
+
+    # jasperai/monet JSON schema parsing
+    monet_json = json.dumps(
+        {
+            "caption_gemini-2.5-flash-lite": "A serene mountain sunrise over pine valleys.",
+            "caption_original": "Mountain sunrise.",
+        }
+    ).encode("utf-8")
+    assert (
+        _extract_caption_from_parts({".json": monet_json})
+        == "A serene mountain sunrise over pine valleys."
+    )
+    monet_fallback = json.dumps({"caption_original": "Fallback prompt."}).encode("utf-8")
+    assert _extract_caption_from_parts({".json": monet_fallback}) == "Fallback prompt."
+
+    # Simulate an existing 2M state.db (source_counters from the 2M config_colab_a100 run)
+    db_path = tmp_path / "state_2m.db"
+    prior_counts = {
+        "danbooru2026": 1_100_000,
+        "anime_vlm:BLIP3o-Pretrain-JourneyDB": 200_000,
+        "anime_vlm:text-to-image-2M": 200_000,
+        "real_photo:BLIP3o-Pretrain-Long-Caption": 200_000,
+        "real_photo:BLIP3o-Pretrain-Short-Caption": 200_000,
+        "typography:TextAtlas5M": 100_000,
+    }
+    with PipelineStateDB(db_path) as db:
+        with db._lock, db._conn:
+            for src_name, cnt in prior_counts.items():
+                db._conn.execute(
+                    "INSERT INTO source_counters (pool, source, count) VALUES (?, ?, ?)",
+                    ("base", src_name, cnt),
+                )
+
+        quotas = compute_pool_source_quotas("base", cfg, state_db=db)
+        assert quotas["danbooru2026"]["target"] == 6_550_000
+        assert quotas["danbooru2026"]["done"] == 1_100_000
+        assert quotas["danbooru2026"]["remaining"] == 5_450_000
+
+        assert quotas["yandere2026"]["target"] == 700_000
+        assert quotas["yandere2026"]["done"] == 0
+        assert quotas["yandere2026"]["remaining"] == 700_000
+
+        assert quotas["curated_danbooru_2026"]["target"] == 350_000
+        assert quotas["curated_danbooru_2026"]["remaining"] == 350_000
+
+        assert quotas["anime_vlm:monet"]["target"] == 360_000
+        assert quotas["anime_vlm:monet"]["remaining"] == 360_000
+
+        assert quotas["anime_vlm:BLIP3o-Pretrain-JourneyDB"]["target"] == 220_000
+        assert quotas["anime_vlm:BLIP3o-Pretrain-JourneyDB"]["remaining"] == 20_000
+
+        assert quotas["typography"]["target"] == 400_000
+        assert quotas["typography"]["done"] == 100_000
+        assert quotas["typography"]["remaining"] == 300_000
+
+        total_target = sum(int(q["target"]) for q in quotas.values())
+        total_done = sum(int(q["done"]) for q in quotas.values())
+        total_rem = sum(int(q["remaining"]) for q in quotas.values())
+        assert total_target == 10_000_000
+        assert total_done == 2_000_000
+        assert total_rem == 8_000_000
+
+        eff_w = _effective_stream_weights(quotas)
+        assert sum(eff_w.values()) == pytest.approx(1.0, abs=1e-9)
+        assert all(w > 0.0 for w in eff_w.values())
+        assert eff_w["danbooru2026"] == pytest.approx(5_450_000 / 8_000_000, rel=1e-6)

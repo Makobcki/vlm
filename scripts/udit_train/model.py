@@ -6,7 +6,8 @@ Mirrors the canonical C++/CUDA architecture in `src/engine/udit_model.cu` and
     `Core Single-Stream DiT`, preserving exact original 2D `(y, x)` coordinates in 3D-mRoPE.
   - REPA-64 MLP head after Core DiT block 9 mapping each visible stride-32 token to its `2x2`
     DINOv3-PCA (`D_dino=64`, stride 16) patch target.
-  - Configurable gradient checkpointing (`"full" | "dit_only" | "none"`).
+  - Configurable gradient checkpointing (`"full" | "dit_only" | "conv_only" | "conv_half" |
+    "none"`).
   - Full backward compatibility when `mask_ratio == 0.0`.
 """
 
@@ -52,7 +53,7 @@ class UDiTConfig:
     rope_scaling: str = "ntk"  # "none" | "ntk" | "yarn"
 
     # Memory / checkpointing
-    grad_checkpointing: str = "full"  # "full" | "dit_only" | "none"
+    grad_checkpointing: str = "full"  # "full" | "dit_only" | "conv_only" | "conv_half" | "none"
 
     def validate(self) -> None:
         """Validate architectural invariants before allocating parameters."""
@@ -62,10 +63,10 @@ class UDiTConfig:
             raise ValueError("3D-mRoPE (16, 24, 24) requires d_head == 64")
         if self.n_dit_blocks < 2 or self.n_dit_blocks % 2 != 0:
             raise ValueError("n_dit_blocks must be an even integer >= 2 for U-Skip pairing")
-        if self.grad_checkpointing not in ("full", "dit_only", "none"):
+        if self.grad_checkpointing not in ("full", "dit_only", "conv_only", "conv_half", "none"):
             raise ValueError(
                 f"Invalid grad_checkpointing={self.grad_checkpointing!r}; "
-                "expected 'full', 'dit_only', or 'none'"
+                "expected 'full', 'dit_only', 'conv_only', 'conv_half', or 'none'"
             )
         if self.rope_scaling not in ("none", "ntk", "yarn"):
             raise ValueError(
@@ -124,9 +125,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (xf * inv_rms).to(x.dtype) * self.weight
+        return F.rms_norm(x, (self.weight.shape[0],), self.weight, self.eps)
 
 
 def sinusoidal_timestep_embedding(t: torch.Tensor, dim: int = 256) -> torch.Tensor:
@@ -355,6 +354,7 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         all_empty: bool = False,
+        row_valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, n_tot, d = x.shape
 
@@ -366,13 +366,11 @@ class TransformerBlock(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # 2. Per-head QK-RMSNorm + RoPE (FP32 norm, preserves dtype)
+        # 2. Per-head QK-RMSNorm + RoPE (fused native RMSNorm, preserves dtype)
         qw = self.q_norm.view(1, self.n_heads, 1, self.d_head)
         kw = self.k_norm.view(1, self.n_heads, 1, self.d_head)
-        qf = q.float()
-        kf = k.float()
-        q = (qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype) * qw
-        k = (kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype) * kw
+        q = F.rms_norm(q, (self.d_head,), None, 1e-6) * qw
+        k = F.rms_norm(k, (self.d_head,), None, 1e-6) * kw
         q = _apply_rope_pairs(q, cos, sin)
         k = _apply_rope_pairs(k, cos, sin)
 
@@ -381,6 +379,8 @@ class TransformerBlock(nn.Module):
             attn_out = torch.zeros_like(q)
         else:
             attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            if row_valid_mask is not None:
+                attn_out = attn_out * row_valid_mask.to(attn_out.dtype)
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, n_tot, d)
         x = _apply_gated_residual(x, self.w_o(attn_out), adaln_mod, self.adaln_tbl, 2)
@@ -402,6 +402,8 @@ class ConvNeXtBlock(nn.Module):
         self.dw_conv = nn.Conv2d(
             c_conv, c_conv, kernel_size=7, padding=3, groups=c_conv, bias=False
         )
+        # Keep depthwise 7x7 weights in NHWC (channels_last) so NHWC -> NCHW permute is zero-copy.
+        self.dw_conv.to(memory_format=torch.channels_last)
         self.norm = RMSNorm(c_conv)
         self.adaln_tbl = nn.Parameter(torch.zeros(3, c_conv))
         self.pw1 = nn.Linear(c_conv, c_mid, bias=True)
@@ -412,15 +414,15 @@ class ConvNeXtBlock(nn.Module):
     def forward(self, x_nhwc: torch.Tensor, adaln_conv: torch.Tensor) -> torch.Tensor:
         # x_nhwc: [B, H16, W16, C]
         b, h16, w16, c = x_nhwc.shape
-        dw_in = x_nhwc.permute(0, 3, 1, 2).contiguous()
-        dw_out = self.dw_conv(dw_in).permute(0, 2, 3, 1).contiguous()  # [B, H16, W16, C]
-        dw_flat = dw_out.view(b, h16 * w16, c)
+        dw_in = x_nhwc.permute(0, 3, 1, 2)
+        dw_out = self.dw_conv(dw_in).permute(0, 2, 3, 1)  # [B, H16, W16, C]
+        dw_flat = dw_out.reshape(b, h16 * w16, c)
         h = _apply_adaln(self.norm(dw_flat), adaln_conv, self.adaln_tbl, 0, 1)
         h = self.pw2(F.gelu(self.pw1(h)))
         out_flat = _apply_gated_residual(
-            x_nhwc.view(b, h16 * w16, c), h, adaln_conv, self.adaln_tbl, 2
+            x_nhwc.reshape(b, h16 * w16, c), h, adaln_conv, self.adaln_tbl, 2
         )
-        return out_flat.view(b, h16, w16, c)
+        return out_flat.reshape(b, h16, w16, c)
 
 
 class REPAHead(nn.Module):
@@ -657,6 +659,15 @@ class UDiTModel(nn.Module):
             adamw_groups.append({"params": adamw_no_wd, "weight_decay": 0.0})
         return muon_groups, adamw_groups
 
+    def compile_blocks(self, *, dynamic: bool = True) -> None:
+        """Apply regional `torch.compile` per repeated block without altering `state_dict` keys.
+
+        Regional compilation avoids unrolling all 44 blocks into a single monolithic graph and
+        prevents recompilation storms across multi-aspect-ratio buckets and variable text lengths.
+        """
+        for blk in (*self.text_refiner, *self.dit_blocks, *self.enc_conv, *self.dec_conv):
+            blk.compile(dynamic=dynamic)
+
     def _build_joint_attn_mask(
         self,
         text_mask: torch.Tensor | None,
@@ -668,23 +679,29 @@ class UDiTModel(nn.Module):
         if text_mask is None:
             return None
         valid_txt = text_mask.bool()
-        if bool(valid_txt.all().item()):
-            return None
         valid_vis = torch.ones((batch_size, n_vis), device=device, dtype=torch.bool)
         valid_k = torch.cat([valid_txt, valid_vis], dim=1)  # [B, N_tot]
         return valid_k.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, N_tot] broadcast over queries
 
     def _build_text_attn_mask(
         self, text_mask: torch.Tensor | None
-    ) -> tuple[torch.Tensor | None, bool]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Build sync-free NaN-safe `(attn_mask, row_valid_mask)` for the Text Refiner."""
         if text_mask is None:
-            return None, False
-        valid_txt = text_mask.bool()
-        if bool(valid_txt.all().item()):
-            return None, False
-        if not bool(valid_txt.any().item()):
-            return None, True
-        return valid_txt.unsqueeze(1).unsqueeze(2), False
+            return None, None
+        valid_txt = text_mask.bool()  # [B, L]
+        any_valid = valid_txt.any(dim=1)  # [B]
+        # Unmask slot 0 for any all-empty row so SDPA stays finite, then zero that row's output.
+        first_col = valid_txt[:, :1] | (~any_valid).unsqueeze(1)
+        safe_valid = torch.cat([first_col, valid_txt[:, 1:]], dim=1)
+        return safe_valid.unsqueeze(1).unsqueeze(2), any_valid.view(-1, 1, 1, 1)
+
+    def _should_ckpt_conv(self, block_idx: int, mode: str) -> bool:
+        if mode in ("full", "conv_only"):
+            return True
+        if mode == "conv_half":
+            return (block_idx % 2) == 0
+        return False
 
     def _run_convnext(
         self,
@@ -757,8 +774,8 @@ class UDiTModel(nn.Module):
             and torch.is_grad_enabled()
             and self.cfg.grad_checkpointing in ("full", "dit_only")
         )
-        use_ckpt_conv = (
-            self.training and torch.is_grad_enabled() and self.cfg.grad_checkpointing == "full"
+        conv_ckpt_mode = (
+            self.cfg.grad_checkpointing if (self.training and torch.is_grad_enabled()) else "none"
         )
 
         # 1. Text Projector + Masked Attention Pooler + Global Conditioning
@@ -776,17 +793,26 @@ class UDiTModel(nn.Module):
 
         # Text Refiner (1D-RoPE, bidirectional with pad isolation)
         cos_txt, sin_txt = compute_1d_rope_cos_sin(seq_len, self.cfg.rope_theta, device)
-        txt_attn_mask, all_empty_txt = self._build_text_attn_mask(text_mask)
+        txt_attn_mask, txt_row_valid = self._build_text_attn_mask(text_mask)
         for blk in self.text_refiner:
-            h_txt = blk(h_txt, adaln_dit, cos_txt, sin_txt, txt_attn_mask, all_empty=all_empty_txt)
+            h_txt = blk(
+                h_txt,
+                adaln_dit,
+                cos_txt,
+                sin_txt,
+                txt_attn_mask,
+                row_valid_mask=txt_row_valid,
+            )
 
         # 2. Input Stem (stride 8 -> stride 16)
         x_unshuf = F.pixel_unshuffle(x_t, 2)  # [B, 128, H/16, W/16]
         h_conv = self.stem_conv(x_unshuf).permute(0, 2, 3, 1).contiguous()  # [B, H16, W16, C]
 
         # 3. Encoder ConvNeXt (stride 16)
-        for blk in self.enc_conv:
-            h_conv = self._run_convnext(blk, h_conv, adaln_conv, use_ckpt_conv)
+        for idx, blk in enumerate(self.enc_conv):
+            h_conv = self._run_convnext(
+                blk, h_conv, adaln_conv, self._should_ckpt_conv(idx, conv_ckpt_mode)
+            )
         h_enc64 = h_conv  # saved for skip fusion after Upsample
 
         # 4. Downsample (stride 16 -> stride 32)
@@ -876,8 +902,13 @@ class UDiTModel(nn.Module):
         h_dec = self.skip_conv(self.skip_norm(fused))  # [B, H16, W16, C]
 
         # 7. Decoder ConvNeXt (stride 16)
-        for blk in self.dec_conv:
-            h_dec = self._run_convnext(blk, h_dec, adaln_conv, use_ckpt_conv)
+        for idx, blk in enumerate(self.dec_conv):
+            h_dec = self._run_convnext(
+                blk,
+                h_dec,
+                adaln_conv,
+                self._should_ckpt_conv(len(self.enc_conv) + idx, conv_ckpt_mode),
+            )
 
         # 8. Output Head (stride 16 -> stride 8)
         h_out = _apply_adaln(

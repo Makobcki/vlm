@@ -6,7 +6,8 @@ import logging
 import queue
 import random
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -193,10 +194,15 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
         max_ram_gb: float = 2.0,
         min_warmup_samples: int = 64,
         request_timeout_sec: float = 15.0,
+        lan_wait_timeout_sec: float = 600.0,
+        external_stop_event: threading.Event | None = None,
         seed: int = 42,
         synthetic_hw: tuple[int, int] | None = None,
         synthetic_has_dino: bool = True,
         synthetic_text_len: int = 32,
+        _lan_backoff_steps: tuple[float, ...] = (1.0, 2.0, 5.0),
+        _lan_log_interval_sec: float = 30.0,
+        _clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__()
         if source not in ("lan", "local_tar", "gdrive_api", "synthetic"):
@@ -216,12 +222,21 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
         self.max_ram_gb = float(max_ram_gb)
         self.min_warmup_samples = int(min_warmup_samples)
         self.request_timeout_sec = float(request_timeout_sec)
+        self.lan_wait_timeout_sec = max(0.0, float(lan_wait_timeout_sec))
+        self.external_stop_event = external_stop_event
         self.seed = int(seed)
         self.synthetic_hw = (
             synthetic_hw if synthetic_hw is not None else (self.resolution, self.resolution)
         )
         self.synthetic_has_dino = bool(synthetic_has_dino)
         self.synthetic_text_len = int(synthetic_text_len)
+        self._lan_backoff_steps = tuple(max(0.0, float(s)) for s in _lan_backoff_steps) or (
+            1.0,
+            2.0,
+            5.0,
+        )
+        self._lan_log_interval_sec = max(0.1, float(_lan_log_interval_sec))
+        self._clock_fn = _clock_fn
 
     def _pin_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         if not self.pin_memory:
@@ -240,35 +255,95 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                 batch[key] = val.pin_memory()
         return batch
 
+    def _is_stopped(self, stop_event: threading.Event) -> bool:
+        return stop_event.is_set() or (
+            self.external_stop_event is not None and self.external_stop_event.is_set()
+        )
+
+    def _wait_interruptible(self, delay: float, stop_event: threading.Event) -> bool:
+        """Sleep up to `delay` seconds while waking promptly on local or external stop."""
+        remaining = max(0.0, float(delay))
+        while remaining > 0.0:
+            if self._is_stopped(stop_event):
+                return False
+            slice_s = min(0.25, remaining)
+            if stop_event.wait(slice_s):
+                return False
+            remaining -= slice_s
+        return not self._is_stopped(stop_event)
+
     def _iter_lan_batches(self, stop_event: threading.Event) -> Iterator[dict[str, Any]]:
         session = requests.Session()
         url = f"{self.lan_url}/batch"
         params = {"bs": self.micro_batch_size, "res": self.resolution}
-        backoff = 0.2
+        wait_start: float | None = None
+        last_log_t = 0.0
+        backoff_idx = 0
         try:
-            while not stop_event.is_set():
+            while not self._is_stopped(stop_event):
+                reason: str | None = None
                 try:
                     resp = session.get(url, params=params, timeout=self.request_timeout_sec)
                     if resp.status_code == 200:
-                        backoff = 0.2
+                        if wait_start is not None:
+                            logger.info(
+                                "LAN server %s recovered after %.1fs; resuming training stream.",
+                                self.lan_url,
+                                self._clock_fn() - wait_start,
+                            )
+                        wait_start = None
+                        backoff_idx = 0
                         yield self._pin_batch(decode_fp8_batch_frame(resp.content))
                         continue
                     if resp.status_code == 503:
-                        retry_after = float(resp.headers.get("Retry-After", "1.0"))
-                        stop_event.wait(min(max(retry_after, 0.1), 5.0))
-                        continue
-                    logger.warning(
-                        "LAN server returned HTTP %d: %s (retrying in %.1fs)",
-                        resp.status_code,
-                        resp.text[:200],
-                        backoff,
-                    )
-                except (requests.RequestException, ValueError) as exc:
-                    if stop_event.is_set():
+                        reason = "HTTP 503 (warming up)"
+                    else:
+                        reason = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                except (
+                    ConnectionRefusedError,
+                    requests.RequestException,
+                    ValueError,
+                    OSError,
+                ) as exc:
+                    if self._is_stopped(stop_event):
                         return
-                    logger.warning("LAN fetch error (%s); retrying in %.1fs...", exc, backoff)
-                stop_event.wait(backoff)
-                backoff = min(backoff * 2.0, 5.0)
+                    reason = f"{type(exc).__name__}: {exc}"
+
+                if self._is_stopped(stop_event):
+                    return
+
+                now = self._clock_fn()
+                if wait_start is None:
+                    wait_start = now
+                    last_log_t = now
+                    logger.warning(
+                        "LAN server %s unavailable (%s); waiting up to %.0fs...",
+                        self.lan_url,
+                        reason,
+                        self.lan_wait_timeout_sec,
+                    )
+                else:
+                    elapsed = now - wait_start
+                    if (now - last_log_t) >= self._lan_log_interval_sec:
+                        logger.warning(
+                            "Still waiting for LAN server %s (%.1f/%.0fs elapsed, last=%s)...",
+                            self.lan_url,
+                            elapsed,
+                            self.lan_wait_timeout_sec,
+                            reason,
+                        )
+                        last_log_t = now
+                    if self.lan_wait_timeout_sec > 0.0 and elapsed >= self.lan_wait_timeout_sec:
+                        raise TimeoutError(
+                            f"Timed out waiting for LAN server {self.lan_url} after "
+                            f"{elapsed:.1f}s (limit={self.lan_wait_timeout_sec:.0f}s, "
+                            f"last={reason})"
+                        )
+
+                delay = self._lan_backoff_steps[min(backoff_idx, len(self._lan_backoff_steps) - 1)]
+                backoff_idx += 1
+                if not self._wait_interruptible(delay, stop_event):
+                    return
         finally:
             session.close()
 
@@ -385,14 +460,14 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                     gen = self._iter_pool_batches(stop_event)
 
                 for item in gen:
-                    while not stop_event.is_set():
+                    while not self._is_stopped(stop_event):
                         try:
                             buf.put(item, timeout=0.2)
                             break
                         except queue.Full:
                             continue
             except BaseException as exc:
-                if not stop_event.is_set():
+                if not self._is_stopped(stop_event):
                     try:
                         buf.put(exc, timeout=0.5)
                     except queue.Full:
@@ -407,7 +482,12 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
         worker.start()
         try:
             while True:
-                item = buf.get()
+                try:
+                    item = buf.get(timeout=0.25)
+                except queue.Empty:
+                    if self._is_stopped(stop_event):
+                        break
+                    continue
                 if item is None:
                     break
                 if isinstance(item, BaseException):

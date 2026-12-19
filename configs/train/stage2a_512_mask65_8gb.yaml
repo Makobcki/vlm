@@ -59,7 +59,7 @@ ema:
 checkpoint:
   dir: "outputs/checkpoints/stage2a_512_mask65"
   save_every_steps: 500
-  save_every_minutes: 60
+  save_every_minutes: 30
   keep_last_k: 3
   cloud_backup_enabled: true
   cloud_backup_every_hours: 8.0

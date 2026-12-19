@@ -6,6 +6,7 @@ and `scripts/udit_train/lan_dataset.py` (running on the RTX 5060 Ti training PC)
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import random
@@ -332,23 +333,48 @@ def unpack_fp8_batch_frame(
     return header, lat_view, dino_view, txt_view, mask_view
 
 
+@dataclass(slots=True)
+class _PoolEntry:
+    """Resident sample wrapper tracking remaining reuse passes in `BucketShufflePool`."""
+
+    sample: CompactFP8Sample
+    remaining_uses: int
+
+
 class BucketShufflePool:
     """Thread-safe bounded RAM pool that mixes samples across shards and groups by `bucket_hw`.
 
     Producer calls `put()` (blocks when `ram_bytes >= max_ram_bytes` for strict backpressure).
     HTTP handler threads call `pop_batch()` to retrieve uniform random micro-batches of a single
     `(bucket_h, bucket_w, has_dino)` key in O(batch_size) time.
+
+    When `reuse_factor > 1`, each popped sample has its `remaining_uses` decremented and is
+    placed into a short per-bucket cooldown deque before being randomly re-inserted into the
+    active bucket, preventing immediate back-to-back repeats while freeing `ram_bytes` only once
+    `remaining_uses` reaches zero.
     """
 
-    def __init__(self, max_ram_gb: float = 10.0, min_warmup_samples: int = 4000) -> None:
+    def __init__(
+        self,
+        max_ram_gb: float = 10.0,
+        min_warmup_samples: int = 4000,
+        reuse_factor: int = 1,
+        cooldown_batches: int = 2,
+    ) -> None:
         if max_ram_gb <= 0:
             raise ValueError(f"max_ram_gb must be positive, got {max_ram_gb}")
+        if int(reuse_factor) < 1:
+            raise ValueError(f"reuse_factor must be >= 1, got {reuse_factor}")
         self.max_ram_gb = float(max_ram_gb)
         self.max_ram_bytes = max(1, int(self.max_ram_gb * (1024**3)))
         self.min_warmup_samples = max(1, int(min_warmup_samples))
+        self.reuse_factor = int(reuse_factor)
+        self._cooldown_depth = max(1, int(cooldown_batches))
 
         self._cond = threading.Condition()
-        self._buckets: dict[tuple[int, int, bool], list[CompactFP8Sample]] = {}
+        self._buckets: dict[tuple[int, int, bool], list[_PoolEntry]] = {}
+        self._cooldown: dict[tuple[int, int, bool], collections.deque[list[_PoolEntry]]] = {}
+        self._cooldown_counts: dict[tuple[int, int, bool], int] = {}
         self._ram_bytes = 0
         self._total_samples = 0
         self._warmed_up = False
@@ -360,6 +386,33 @@ class BucketShufflePool:
             self._closed = True
             self._cond.notify_all()
 
+    def fill_ratio(self) -> float:
+        """Return current RAM pool occupancy as `ram_used_bytes / max_ram_bytes`."""
+        with self._cond:
+            return self._ram_bytes / float(self.max_ram_bytes)
+
+    def _promote_oldest_cooldown(self, key: tuple[int, int, bool], rng: random.Random) -> bool:
+        """Move the oldest deferred-return batch for `key` into random active bucket positions."""
+        dq = self._cooldown.get(key)
+        if not dq:
+            return False
+        group = dq.popleft()
+        new_count = self._cooldown_counts.get(key, 0) - len(group)
+        if new_count > 0:
+            self._cooldown_counts[key] = new_count
+        else:
+            self._cooldown_counts.pop(key, None)
+        if not dq:
+            del self._cooldown[key]
+
+        bucket = self._buckets.setdefault(key, [])
+        for entry in group:
+            bucket.append(entry)
+            swap_idx = rng.randrange(len(bucket))
+            if swap_idx != len(bucket) - 1:
+                bucket[swap_idx], bucket[-1] = bucket[-1], bucket[swap_idx]
+        return True
+
     def put(self, sample: CompactFP8Sample, stop_event: threading.Event | None = None) -> bool:
         """Insert one sample into the RAM pool, blocking when memory ceiling is reached.
 
@@ -367,6 +420,7 @@ class BucketShufflePool:
         """
         size = sample.nbytes
         key = sample.bucket_key
+        entry = _PoolEntry(sample=sample, remaining_uses=self.reuse_factor)
         with self._cond:
             while self._ram_bytes >= self.max_ram_bytes and not self._closed:
                 if stop_event is not None and stop_event.is_set():
@@ -380,7 +434,7 @@ class BucketShufflePool:
                 return False
 
             bucket = self._buckets.setdefault(key, [])
-            bucket.append(sample)
+            bucket.append(entry)
             self._ram_bytes += size
             self._total_samples += 1
             if not self._warmed_up and (
@@ -399,52 +453,91 @@ class BucketShufflePool:
                 self._cond.notify_all()
 
     def pop_batch(self, batch_size: int, rng: random.Random) -> list[CompactFP8Sample] | None:
-        """Pop `batch_size` random samples sharing a single `(H, W, has_dino)` bucket."""
+        """Pop `batch_size` unique random samples sharing a single `(H, W, has_dino)` bucket."""
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         with self._cond:
             if not self._warmed_up:
                 return None
-            eligible = [
-                (key, items) for key, items in self._buckets.items() if len(items) >= batch_size
-            ]
+
+            for key in list(self._cooldown.keys()):
+                if len(self._cooldown[key]) >= self._cooldown_depth:
+                    self._promote_oldest_cooldown(key, rng)
+
+            all_keys = self._buckets.keys() | self._cooldown.keys()
+            eligible: list[tuple[tuple[int, int, bool], int]] = []
+            for key in all_keys:
+                total_unique = len(self._buckets.get(key, ())) + self._cooldown_counts.get(key, 0)
+                if total_unique >= batch_size:
+                    eligible.append((key, total_unique))
             if not eligible:
                 return None
 
-            weights = [len(items) for _, items in eligible]
-            chosen_key, bucket = rng.choices(eligible, weights=weights, k=1)[0]
+            weights = [count for _, count in eligible]
+            chosen_key, _ = rng.choices(eligible, weights=weights, k=1)[0]
+
+            while len(self._buckets.get(chosen_key, ())) < batch_size:
+                if not self._promote_oldest_cooldown(chosen_key, rng):
+                    break
+
+            bucket = self._buckets.get(chosen_key)
+            if not bucket or len(bucket) < batch_size:
+                return None
 
             out: list[CompactFP8Sample] = []
+            requeue: list[_PoolEntry] = []
             freed = 0
+            evicted = 0
             for _ in range(batch_size):
                 idx = rng.randrange(len(bucket))
                 last_idx = len(bucket) - 1
-                sample = bucket[idx]
+                entry = bucket[idx]
                 if idx != last_idx:
                     bucket[idx] = bucket[last_idx]
                 bucket.pop()
-                out.append(sample)
-                freed += sample.nbytes
+                out.append(entry.sample)
+                entry.remaining_uses -= 1
+                if entry.remaining_uses > 0:
+                    requeue.append(entry)
+                else:
+                    freed += entry.sample.nbytes
+                    evicted += 1
+
+            if requeue:
+                dq = self._cooldown.setdefault(chosen_key, collections.deque())
+                dq.append(requeue)
+                self._cooldown_counts[chosen_key] = self._cooldown_counts.get(chosen_key, 0) + len(
+                    requeue
+                )
 
             if not bucket:
-                del self._buckets[chosen_key]
+                self._buckets.pop(chosen_key, None)
 
-            self._ram_bytes = max(0, self._ram_bytes - freed)
-            self._total_samples -= batch_size
-            self._cond.notify_all()
+            if freed > 0:
+                self._ram_bytes = max(0, self._ram_bytes - freed)
+            if evicted > 0:
+                self._total_samples -= evicted
+                self._cond.notify_all()
             return out
 
     def stats(self) -> dict[str, Any]:
         """Return thread-safe pool occupancy and bucket counts for `/health`."""
         with self._cond:
             buckets_ready: dict[str, int] = {}
-            for (bh, bw, has_dino), items in sorted(self._buckets.items()):
+            all_keys = sorted(self._buckets.keys() | self._cooldown_counts.keys())
+            for bh, bw, has_dino in all_keys:
+                key = (bh, bw, has_dino)
+                count = len(self._buckets.get(key, ())) + self._cooldown_counts.get(key, 0)
+                if count <= 0:
+                    continue
                 label = f"{bh}x{bw}" if has_dino else f"{bh}x{bw}_nodino"
-                buckets_ready[label] = len(items)
+                buckets_ready[label] = count
             return {
                 "ram_used_gb": round(self._ram_bytes / (1024**3), 4),
                 "max_ram_gb": round(self.max_ram_gb, 4),
                 "buffered_samples": self._total_samples,
+                "unique_buffered_samples": self._total_samples,
+                "reuse_factor": self.reuse_factor,
                 "buckets_ready": buckets_ready,
                 "warmed_up": self._warmed_up,
             }

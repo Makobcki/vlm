@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
 import re
+import shutil
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -153,6 +156,33 @@ class PipelineStateDB:
                 dst_conn.close()
         tmp_dst.replace(dst)
         return dst
+
+    def create_gzipped_snapshot(
+        self,
+        snapshot_path: str | Path,
+        gz_path: str | Path,
+        compresslevel: int = 6,
+    ) -> Path:
+        """Create a consistent SQLite snapshot, stream-compress it with gzip, and drop raw copy."""
+        snap = Path(snapshot_path)
+        gz = Path(gz_path)
+        gz.parent.mkdir(parents=True, exist_ok=True)
+        tmp_gz = gz.with_suffix(gz.suffix + ".tmp")
+        tmp_gz.unlink(missing_ok=True)
+        try:
+            self.create_snapshot(snap)
+            with (
+                snap.open("rb") as src_fh,
+                gzip.open(tmp_gz, "wb", compresslevel=max(1, min(9, int(compresslevel)))) as dst_fh,
+            ):
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            os.replace(tmp_gz, gz)
+            return gz
+        except BaseException:
+            tmp_gz.unlink(missing_ok=True)
+            raise
+        finally:
+            snap.unlink(missing_ok=True)
 
     def __enter__(self) -> PipelineStateDB:
         return self

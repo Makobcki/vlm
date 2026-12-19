@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -188,10 +189,16 @@ class AsyncCloudBackup:
                 if not local_path.is_file():
                     logger.warning("Skipping missing backup file: %s", local_path)
                     continue
+                t0 = time.perf_counter()
                 uploader = self._get_uploader()
                 dst = uploader.remote_path(remote_subpath)
                 uploader.upload_file(local_path, dst)
-                logger.info("Cloud backup uploaded %s -> %s", local_path.name, dst)
+                logger.info(
+                    "Cloud backup uploaded %s -> %s (%.2fs)",
+                    local_path.resolve(),
+                    dst,
+                    time.perf_counter() - t0,
+                )
             except Exception as exc:
                 logger.warning(
                     "Cloud backup failed for %s -> %s: %s", local_path, remote_subpath, exc

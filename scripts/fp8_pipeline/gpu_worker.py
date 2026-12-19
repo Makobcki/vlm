@@ -12,6 +12,7 @@ GPU process runs with zero GIL contention and near-zero inter-batch stalls.
 
 from __future__ import annotations
 
+import gc
 import importlib
 import logging
 import multiprocessing as mp
@@ -227,6 +228,8 @@ def _gpu_worker_main(
 
     shm_in: shared_memory.SharedMemory | None = None
     shm_out: shared_memory.SharedMemory | None = None
+    in_mv: memoryview | None = None
+    out_mv: memoryview | None = None
     encoder: Any | None = None
 
     try:
@@ -278,6 +281,9 @@ def _gpu_worker_main(
                 return_debug,
             ) = msg
 
+            in_slice_mv: memoryview | None = None
+            out_slot_mv: memoryview | None = None
+            rgb_arr: Any = None
             try:
                 if inline_rgb is not None:
                     rgb_arr = inline_rgb
@@ -285,10 +291,11 @@ def _gpu_worker_main(
                     b, h, w, c = shape_bhwc
                     nbytes = int(b) * int(h) * int(w) * int(c)
                     base = slot_idx * in_slot_bytes
+                    in_slice_mv = in_mv[base : base + nbytes]
                     rgb_arr = np.ndarray(
                         shape=(b, h, w, c),
                         dtype=np.uint8,
-                        buffer=in_mv[base : base + nbytes],
+                        buffer=in_slice_mv,
                     )
 
                 items = encoder.encode_batch(
@@ -328,6 +335,12 @@ def _gpu_worker_main(
                         traceback.format_exc(),
                     )
                 )
+            finally:
+                rgb_arr = None
+                if out_slot_mv is not None:
+                    out_slot_mv.release()
+                if in_slice_mv is not None:
+                    in_slice_mv.release()
     except BaseException as exc:
         try:
             resp_conn.send(
@@ -352,6 +365,19 @@ def _gpu_worker_main(
             resp_conn.send(("CLOSED", final_peak))
         except Exception:
             pass
+        if in_mv is not None:
+            try:
+                in_mv.release()
+            except Exception:
+                pass
+            in_mv = None
+        if out_mv is not None:
+            try:
+                out_mv.release()
+            except Exception:
+                pass
+            out_mv = None
+        gc.collect()
         if shm_in is not None:
             try:
                 shm_in.close()
@@ -571,12 +597,17 @@ class ProcessIsolatedFP8Encoder:
             if nbytes <= self._in_slot_bytes:
                 assert self._shm_in is not None and self._shm_in.buf is not None
                 base = slot_idx * self._in_slot_bytes
-                dst = np.ndarray(
-                    shape=rgb_contig.shape,
-                    dtype=np.uint8,
-                    buffer=self._shm_in.buf[base : base + nbytes],
-                )
-                np.copyto(dst, rgb_contig)
+                in_slice = self._shm_in.buf[base : base + nbytes]
+                try:
+                    dst = np.ndarray(
+                        shape=rgb_contig.shape,
+                        dtype=np.uint8,
+                        buffer=in_slice,
+                    )
+                    np.copyto(dst, rgb_contig)
+                    del dst
+                finally:
+                    in_slice.release()
             else:
                 inline_rgb = rgb_contig
 
@@ -625,9 +656,12 @@ class ProcessIsolatedFP8Encoder:
             assert self._shm_out is not None and self._shm_out.buf is not None
             out_base = int(slot_idx) * self._out_slot_bytes
             out_slot_mv = self._shm_out.buf[out_base : out_base + self._out_slot_bytes]
-            return _unpack_items_from_shm(
-                use_shm=bool(use_shm), metas=metas, out_slot_mv=out_slot_mv
-            )
+            try:
+                return _unpack_items_from_shm(
+                    use_shm=bool(use_shm), metas=metas, out_slot_mv=out_slot_mv
+                )
+            finally:
+                out_slot_mv.release()
         finally:
             self._free_slots.append(pending.slot_idx)
 
@@ -699,6 +733,7 @@ class ProcessIsolatedFP8Encoder:
         self._req_parent = None
         self._resp_parent = None
 
+        gc.collect()
         for shm in (self._shm_in, self._shm_out):
             if shm is not None:
                 try:

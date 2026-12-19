@@ -4151,3 +4151,118 @@ def test_gdrive_rate_limit_403_no_status_probe_and_state_db_cache(tmp_path: Path
     im = Image.new("RGB", (1024, 768), (10, 20, 30))
     arr_bi = smart_crop_resize(im, 448, 608, resample="bicubic")
     assert arr_bi.shape == (448, 608, 3) and arr_bi.dtype == np.uint8
+
+
+def test_opencv_fast_decode_path_and_transparent_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _PrefetchProducer uses cv2 for opaque images and falls back to PIL on alpha."""
+    import fp8_pipeline.orchestrator as orchestrator_mod
+
+    cv_calls: list[int] = []
+
+    class _FakeCV2:
+        IMREAD_COLOR = 1
+        IMREAD_REDUCED_COLOR_2 = 17
+        IMREAD_UNCHANGED = -1
+        INTER_AREA = 3
+        COLOR_BGR2RGB = 4
+
+        @staticmethod
+        def imdecode(buf: np.ndarray, flags: int) -> np.ndarray:
+            cv_calls.append(flags)
+            with Image.open(io.BytesIO(buf.tobytes())) as im:
+                im.load()
+                if flags == _FakeCV2.IMREAD_UNCHANGED and im.mode == "RGBA":
+                    rgba = np.asarray(im, dtype=np.uint8)
+                    return rgba[:, :, [2, 1, 0, 3]].copy()
+                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                if flags == _FakeCV2.IMREAD_REDUCED_COLOR_2:
+                    rgb = rgb[::2, ::2]
+                return rgb[:, :, ::-1].copy()
+
+        @staticmethod
+        def resize(img: np.ndarray, dsize: tuple[int, int], interpolation: int) -> np.ndarray:
+            assert interpolation == _FakeCV2.INTER_AREA
+            w, h = dsize
+            pil_im = Image.fromarray(img).resize((w, h), Image.Resampling.BILINEAR)
+            return np.asarray(pil_im, dtype=np.uint8)
+
+        @staticmethod
+        def cvtColor(img: np.ndarray, code: int) -> np.ndarray:
+            assert code == _FakeCV2.COLOR_BGR2RGB
+            return img[:, :, ::-1].copy()
+
+    monkeypatch.setattr(orchestrator_mod, "_CV2", _FakeCV2)
+
+    # 1. Large 1600x1200 JPEG (RGB (10, 40, 200)) -> exercises IMREAD_REDUCED_COLOR_2 + BGR2RGB
+    big_jpg = io.BytesIO()
+    Image.new("RGB", (1600, 1200), (10, 40, 200)).save(big_jpg, format="JPEG", quality=95)
+    # 2. Opaque RGBA PNG (alpha=255) -> exercises IMREAD_UNCHANGED fast path
+    opaque_rgba = io.BytesIO()
+    Image.new("RGBA", (640, 640), (30, 120, 60, 255)).save(opaque_rgba, format="PNG")
+    # 3. Transparent RGBA PNG (alpha=0) -> must fall back to PIL white composite (255, 255, 255)
+    trans_rgba = io.BytesIO()
+    Image.new("RGBA", (512, 512), (0, 0, 0, 0)).save(trans_rgba, format="PNG")
+
+    def _raw(uid: str, b: bytes) -> RawStreamSample:
+        return RawStreamSample(
+            sample_uid=uid,
+            orig_id=uid,
+            source="src",
+            pool="base",
+            raw_bytes=b,
+            width=0,
+            height=0,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="cap",
+            formatted_caption_512="cap",
+        )
+
+    class _EmptyDB:
+        def is_sample_complete(self, _uid: str, require_1024: bool = False) -> bool:
+            return False
+
+    prod = _PrefetchProducer(
+        stream=iter(
+            [
+                _raw("base:cv:jpg", big_jpg.getvalue()),
+                _raw("base:cv:opaque_rgba", opaque_rgba.getvalue()),
+                _raw("base:cv:trans_rgba", trans_rgba.getvalue()),
+            ]
+        ),
+        state_db=_EmptyDB(),  # type: ignore[arg-type]
+        resolutions=[512],
+        require_1024=False,
+        max_l512=64,
+        max_l1024=64,
+        portrait_y_offset=0.28,
+        max_samples=None,
+        stop_event=threading.Event(),
+        queue_size=8,
+        pool_name="base",
+        decode_workers=2,
+    )
+    by_uid: dict[str, Any] = {}
+    try:
+        while True:
+            prod.check_error()
+            got = prod.queue.get(timeout=5.0)
+            if got is None:
+                prod.check_error()
+                break
+            for it in got:
+                by_uid[it.sample.sample_uid] = it
+    finally:
+        prod.stop_and_join()
+
+    assert set(by_uid.keys()) == {"base:cv:jpg", "base:cv:opaque_rgba", "base:cv:trans_rgba"}
+    assert _FakeCV2.IMREAD_REDUCED_COLOR_2 in cv_calls
+    assert _FakeCV2.IMREAD_UNCHANGED in cv_calls
+    # Verify RGB channel order preserved after BGR->RGB conversion
+    jpg_px = by_uid["base:cv:jpg"].rgb_u8.mean(axis=(0, 1))
+    assert jpg_px[0] < 25 and jpg_px[2] > 180
+    # Verify transparent RGBA fell back to white composite
+    assert int(by_uid["base:cv:trans_rgba"].rgb_u8.min()) == 255

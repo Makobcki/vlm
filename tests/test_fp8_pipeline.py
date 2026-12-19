@@ -43,6 +43,7 @@ from fp8_pipeline.encoders import (  # noqa: E402
     EncodedBatchItem,
     UnifiedFP8Encoder,
     _apply_weight_only_quant,
+    _fast_single_chunk_gated_delta_rule,
     extract_masked_hidden_states,
     flux2_bn_denormalize,
     flux2_bn_normalize,
@@ -742,6 +743,7 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert "nvidia-smi" in sources[0]
     assert "rclone" not in sources[0]
     assert "google-auth" in sources[0] and "requests" in sources[0]
+    assert "flash-linear-attention" in sources[0]
     assert "transformers>=5.2.0" in sources[0] and "timm>=1.0.20" in sources[0]
     assert "auth.authenticate_user()" in sources[1]
     assert "google.auth.default" in sources[1]
@@ -2388,13 +2390,13 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
 
     cfg_a100 = load_config(ROOT / "config_colab_a100.yaml")
     assert cfg_a100.runtime.vram_ceiling_gb == 36.0
-    assert cfg_a100.runtime.batch_size_512 == 64
-    assert cfg_a100.runtime.batch_size_1024 == 16
+    assert cfg_a100.runtime.batch_size_512 == 48
+    assert cfg_a100.runtime.batch_size_1024 == 12
     assert cfg_a100.runtime.prefetch_queue_size == 512
     assert cfg_a100.runtime.prefetch_per_source == 64
-    assert cfg_a100.runtime.decode_workers == 12
+    assert cfg_a100.runtime.decode_workers == 10
     assert cfg_a100.runtime.danbooru_stream_workers == 4
-    assert cfg_a100.runtime.max_buffered_rgb_items == 768
+    assert cfg_a100.runtime.max_buffered_rgb_items == 576
     assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480
     assert cfg_a100.runtime.shard_max_mb == 512
@@ -3357,6 +3359,49 @@ def test_compiled_qwen_runtime_fallback_and_oom_split() -> None:
     assert len(out8) == 8
     assert enc.effective_batch_size(512) == 4
     assert compiled_bs_seen == [8, 4, 4]
+
+
+def test_fast_single_chunk_gated_delta_rule_matches_reference() -> None:
+    """Verify fast single-chunk GatedDeltaNet matches transformers reference and delegates L>64."""
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qm
+
+    ref_fn = getattr(
+        qm.torch_chunk_gated_delta_rule, "__wrapped__", qm.torch_chunk_gated_delta_rule
+    )
+    torch.manual_seed(7)
+    q = torch.randn(2, 64, 4, 32, dtype=torch.bfloat16)
+    k = torch.randn(2, 64, 4, 32, dtype=torch.bfloat16)
+    v = torch.randn(2, 64, 8, 32, dtype=torch.bfloat16)
+    g = -torch.rand(2, 64, 8, dtype=torch.bfloat16) * 0.5
+    beta = torch.sigmoid(torch.randn(2, 64, 8, dtype=torch.bfloat16))
+
+    ref_out, ref_state = ref_fn(q, k, v, g, beta, chunk_size=64, use_qk_l2norm_in_kernel=True)
+    fast_out, fast_state = _fast_single_chunk_gated_delta_rule(
+        ref_fn, q, k, v, g, beta, chunk_size=64, use_qk_l2norm_in_kernel=True
+    )
+    assert ref_state is None and fast_state is None
+    assert fast_out.dtype == q.dtype
+    assert fast_out.shape == ref_out.shape
+    assert float((ref_out.float() - fast_out.float()).abs().max().item()) < 5e-3
+
+    # Multi-chunk (L > chunk_size) must delegate directly to orig_fn
+    delegated = False
+
+    def _spy_orig(*_args: Any, **_kwargs: Any) -> tuple[torch.Tensor, None]:
+        nonlocal delegated
+        delegated = True
+        return torch.zeros(1), None
+
+    _fast_single_chunk_gated_delta_rule(
+        _spy_orig,
+        torch.zeros(1, 80, 2, 8),
+        torch.zeros(1, 80, 2, 8),
+        torch.zeros(1, 80, 2, 8),
+        torch.zeros(1, 80, 2),
+        torch.zeros(1, 80, 2),
+        chunk_size=64,
+    )
+    assert delegated is True
 
 
 def test_defer_decode_jpeg_draft_header_rejects_and_lazy_background_pack(

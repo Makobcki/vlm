@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
+
+# Avoid multi-bucket CUDA caching allocator fragmentation across 8 AR shapes on 40 GB A100.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -77,6 +81,23 @@ def main() -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
+    if args.device == "cuda":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                gpu_name = torch.cuda.get_device_name(0)
+                if "A100" in gpu_name and cfg.runtime.vram_ceiling_gb <= 24.0:
+                    logging.warning(
+                        "Detected %s while running %s (vram_ceiling_gb=%.1f, batch_size_512=%d). "
+                        "Use `--config config_colab_a100.yaml` for 100+ img/s on A100!",
+                        gpu_name,
+                        args.config,
+                        cfg.runtime.vram_ceiling_gb,
+                        cfg.runtime.batch_size_512,
+                    )
+        except Exception:
+            pass
     try:
         summary = run_streaming_pipeline(
             cfg=cfg,

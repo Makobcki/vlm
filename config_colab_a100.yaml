@@ -176,10 +176,10 @@ filters:
 runtime:
   # Simultaneous 3-encoder GPU limits for NVIDIA A100 (40/80 GB VRAM)
   vram_ceiling_gb: 36.0
-  # Auto OOM fallback steps down via largest power-of-2 (64->32+32->16->8->4->2->1)
-  batch_size_512: 64
-  # Auto OOM fallback: 16->8+8->4->2->1
-  batch_size_1024: 16
+  # Fits 40 GB A100 (~30 GB peak with CUDA Graphs, zero allocator thrashing); OOM splits 48->32+16
+  batch_size_512: 48
+  # Auto OOM fallback: 12->8+4->4->2->1
+  batch_size_1024: 12
   vae_channels_last: true
   compile_vae: true
   compile_dino: true
@@ -189,11 +189,11 @@ runtime:
   # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)
   shard_target_mb: 480
   shard_max_mb: 512
-  # Must stay >= 8 buckets * batch_size_512 (512) so partial batches never bypass torch.compile
-  max_buffered_rgb_items: 768
+  # Must stay >= 8 buckets * batch_size_512 (384) so partial batches never bypass torch.compile
+  max_buffered_rgb_items: 576
   prefetch_queue_size: 512
   prefetch_per_source: 64
-  decode_workers: 12
+  decode_workers: 10
   danbooru_stream_workers: 4
   upload_workers: 4
   shuffle_seed: 42

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 import logging
 import threading
 import time
@@ -182,6 +183,102 @@ def _apply_weight_only_quant(model: torch.nn.Module, mode: str, device: str) -> 
     return "none"
 
 
+def _fast_single_chunk_gated_delta_rule(
+    orig_fn: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    chunk_size: int = 64,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Single-chunk fast path for Qwen3.5 GatedDeltaNet when `L <= chunk_size` and no state.
+
+    Skips the second `torch.linalg.solve_triangular` (`k_cumdecay`) and zero-state matmuls that
+    cancel identically to zero when `num_chunks == 1` and `initial_state is None`.
+    """
+    seq_len = int(key.shape[1])
+    if seq_len > chunk_size or initial_state is not None or output_final_state:
+        return orig_fn(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            chunk_size=chunk_size,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            **kwargs,
+        )
+
+    initial_dtype = query.dtype
+    num_k_heads = int(key.shape[2])
+    k_head_dim = int(key.shape[3])
+    num_v_heads = int(value.shape[-2])
+    if num_k_heads != num_v_heads:
+        rep = num_v_heads // num_k_heads
+        query = query.repeat_interleave(rep, dim=2)
+        key = key.repeat_interleave(rep, dim=2)
+
+    q = query.transpose(1, 2).float()
+    k = key.transpose(1, 2).float()
+    v = value.transpose(1, 2).float()
+    b = beta.transpose(1, 2).float()
+    d = g.transpose(1, 2).float()
+
+    if use_qk_l2norm_in_kernel:
+        q = F.normalize(q, p=2, dim=-1, eps=1e-6)
+        k = F.normalize(k, p=2, dim=-1, eps=1e-6)
+    q = q * (k_head_dim**-0.5)
+
+    v_beta = v * b.unsqueeze(-1)
+    k_beta = k * b.unsqueeze(-1)
+    cum_decay = d.cumsum(dim=-1)
+    strictly_upper = torch.ones(seq_len, seq_len, dtype=torch.bool, device=q.device).triu(1)
+    pw_decay = (
+        (cum_decay.unsqueeze(-1) - cum_decay.unsqueeze(-2))
+        .masked_fill(strictly_upper, float("-inf"))
+        .exp()
+    )
+    ut_system = (k_beta @ k.transpose(-1, -2)) * pw_decay
+    intra_attn = (q @ k.transpose(-1, -2)) * pw_decay
+    new_values = torch.linalg.solve_triangular(ut_system, v_beta, upper=False, unitriangular=True)
+    out = (intra_attn @ new_values).transpose(1, 2).to(initial_dtype)
+    return out, None
+
+
+def _maybe_patch_qwen35_single_chunk_gdr() -> bool:
+    """Install single-chunk GatedDeltaNet fast path only when `flash-linear-attention` is absent."""
+    if importlib.util.find_spec("fla") is not None:
+        return False
+    try:
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as qm
+    except Exception:
+        return False
+
+    cur = getattr(qm, "torch_chunk_gated_delta_rule", None)
+    if cur is None or getattr(cur, "_udit_fast_single_chunk", False):
+        return bool(getattr(cur, "_udit_fast_single_chunk", False))
+
+    orig_fn = getattr(cur, "__wrapped__", cur)
+
+    def _wrapped(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return _fast_single_chunk_gated_delta_rule(orig_fn, *args, **kwargs)
+
+    _wrapped._udit_fast_single_chunk = True  # type: ignore[attr-defined]
+    qm.torch_chunk_gated_delta_rule = _wrapped
+    logger.info(
+        "flash-linear-attention (`fla`) not installed; enabled single-chunk Qwen3.5 "
+        "GatedDeltaNet fast path (install `flash-linear-attention` for fused Triton kernels)."
+    )
+    return True
+
+
 def _is_cuda_oom(exc: BaseException) -> bool:
     if isinstance(exc, torch.cuda.OutOfMemoryError):
         return True
@@ -304,13 +401,13 @@ class UnifiedFP8Encoder:
                 if self.dino_backend == "timm":
                     self._dino_fn_compiled = torch.compile(
                         self.dino_model.forward_features,
-                        mode="default",
+                        mode="reduce-overhead",
                         dynamic=False,
                     )
                 else:
                     compiled_dino_mod = torch.compile(
                         self.dino_model,
-                        mode="default",
+                        mode="reduce-overhead",
                         dynamic=False,
                     )
                     self._dino_fn_compiled = lambda x, _m=compiled_dino_mod: (
@@ -347,6 +444,8 @@ class UnifiedFP8Encoder:
             gc.collect()
         self.lm = lm.to(self.device)
         self.text_quant_mode = _apply_weight_only_quant(self.lm, quant_mode, self.device)
+        if self.device == "cuda":
+            _maybe_patch_qwen35_single_chunk_gdr()
         self._lm_eager = self.lm
         self._lm_compiled: Any | None = None
         if cfg.runtime.compile_qwen and self.device == "cuda":
@@ -356,7 +455,7 @@ class UnifiedFP8Encoder:
                 )
                 self._lm_compiled = torch.compile(
                     self._lm_eager,
-                    mode="default",
+                    mode="reduce-overhead",
                     dynamic=False,
                 )
                 self.qwen_compiled = True
@@ -456,13 +555,25 @@ class UnifiedFP8Encoder:
         logged_cnt = int(getattr(self, "_timing_batches_logged", 0))
         batch_counter = int(getattr(self, "_batches_encoded", 0)) + 1
         self._batches_encoded = batch_counter
+        seen_shapes: dict[tuple[int, int, int], int] = getattr(self, "_seen_batch_shapes", None)
+        if seen_shapes is None:
+            seen_shapes = {}
+            self._seen_batch_shapes = seen_shapes
+        shape_key = (b, h, w)
+        shape_hits = seen_shapes.get(shape_key, 0) + 1
+        seen_shapes[shape_key] = shape_hits
+        warm_logged = int(getattr(self, "_warm_timing_logged", 0))
         any_compiled = bool(
             getattr(self, "_vae_encoder_compiled", None) is not None
             or getattr(self, "_dino_fn_compiled", None) is not None
             or getattr(self, "_lm_compiled", None) is not None
         )
-        max_timing_logs = 2 if any_compiled else 1
-        do_timing = logged_cnt < max_timing_logs or (any_compiled and batch_counter == 10)
+        # Log batch #1 (cold) plus the first 2 warm repeat hits of any bucket shape so steady-state
+        # compiled timings (vae_ms / dino_ms / qwen_ms) are always visible in logs.
+        is_warm_timing = any_compiled and shape_hits == 2 and warm_logged < 2
+        do_timing = logged_cnt == 0 or is_warm_timing
+        if is_warm_timing:
+            self._warm_timing_logged = warm_logged + 1
         cuda_sync = do_timing and self.device == "cuda" and torch.cuda.is_available()
         vae_ms = 0.0
         dino_ms = 0.0
@@ -472,6 +583,15 @@ class UnifiedFP8Encoder:
         using_qwen_compiled = False
 
         with torch.inference_mode():
+            # Mark CUDA Graph step boundary once per batch before any reduce-overhead replay.
+            if self.device == "cuda" and (
+                getattr(self, "_dino_fn_compiled", None) is not None
+                or getattr(self, "_lm_compiled", None) is not None
+            ):
+                mark_step = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
+                if callable(mark_step):
+                    mark_step()
+
             # Upload uint8 RGB once via reusable pinned staging buffer on CUDA (async DMA H2D)
             # and keep NHWC channels_last layout without redundant NCHW .contiguous() copies.
             rgb_contig = np.ascontiguousarray(rgb_batch_u8)
@@ -530,6 +650,24 @@ class UnifiedFP8Encoder:
             normed_128 = (patched - self._bn_mean) / self._bn_std
             norm_lat = F.pixel_shuffle(normed_128, 2)  # [B, 32, H/8, W/8] float32
             del x_vae, raw_lat, patched, normed_128
+
+            # Overlap CPU prompt tokenization with GPU VAE kernels during steady state (not timing).
+            non_empty_idxs = [i for i, p in enumerate(prompts) if p]
+            pre_toks: dict[str, torch.Tensor] | None = None
+            pre_using_qwen_compiled = False
+            if non_empty_idxs and not do_timing:
+                lm_compiled_pre = getattr(self, "_lm_compiled", None)
+                pre_using_qwen_compiled = (
+                    lm_compiled_pre is not None and b == target_bs and len(non_empty_idxs) == b
+                )
+                pre_toks = self.tokenizer(
+                    [prompts[i] for i in non_empty_idxs],
+                    max_length=max_text_len,
+                    padding="max_length" if pre_using_qwen_compiled else True,
+                    truncation=True,
+                    add_special_tokens=True,
+                    return_tensors="pt",
+                )
 
             if do_timing:
                 if cuda_sync:
@@ -590,28 +728,31 @@ class UnifiedFP8Encoder:
             del x_f32
 
             # 3) Qwen3.5-0.8B (padding_side="right", boolean mask extraction, no lm_head)
-            non_empty_idxs = [i for i, p in enumerate(prompts) if p]
             hidden_qwen: torch.Tensor | None = None
             attn_mask_gpu: torch.Tensor | None = None
             attn_mask_cpu: np.ndarray | None = None
             t_qwen_0 = time.perf_counter() if do_timing else 0.0
             if non_empty_idxs:
-                sub_prompts = [prompts[i] for i in non_empty_idxs]
                 lm_compiled = getattr(self, "_lm_compiled", None)
                 lm_eager = getattr(self, "_lm_eager", None)
                 if lm_eager is None:
                     lm_eager = self.lm
-                using_qwen_compiled = (
-                    lm_compiled is not None and b == target_bs and len(non_empty_idxs) == b
-                )
-                toks = self.tokenizer(
-                    sub_prompts,
-                    max_length=max_text_len,
-                    padding="max_length" if using_qwen_compiled else True,
-                    truncation=True,
-                    add_special_tokens=True,
-                    return_tensors="pt",
-                )
+                if pre_toks is not None:
+                    toks = pre_toks
+                    using_qwen_compiled = pre_using_qwen_compiled
+                else:
+                    sub_prompts = [prompts[i] for i in non_empty_idxs]
+                    using_qwen_compiled = (
+                        lm_compiled is not None and b == target_bs and len(non_empty_idxs) == b
+                    )
+                    toks = self.tokenizer(
+                        sub_prompts,
+                        max_length=max_text_len,
+                        padding="max_length" if using_qwen_compiled else True,
+                        truncation=True,
+                        add_special_tokens=True,
+                        return_tensors="pt",
+                    )
                 attn_mask_cpu = toks["attention_mask"].numpy()
                 input_ids = toks["input_ids"].to(self.device, non_blocking=True)
                 attn_mask_gpu = toks["attention_mask"].to(self.device, non_blocking=True)

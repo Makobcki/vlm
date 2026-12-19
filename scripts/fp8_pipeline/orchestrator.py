@@ -7,6 +7,7 @@ import io
 import logging
 import queue
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -176,7 +177,7 @@ class _PrefetchProducer:
         self._stop_event = stop_event
         self._local_stop = stream_stop_event if stream_stop_event is not None else threading.Event()
         self._decode_workers = max(1, int(decode_workers))
-        self._max_in_flight = self._decode_workers * 4
+        self._max_in_flight = max(2, self._decode_workers * 2)
         self._tokenizer_factory = tokenizer_factory
         self._tls = threading.local()
         self.queue: queue.Queue[list[_MicroBucketItem] | None] = queue.Queue(
@@ -757,6 +758,9 @@ def run_streaming_pipeline(
     prev_sigint = None
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_switch_interval = sys.getswitchinterval()
+    if prev_switch_interval > 0.001:
+        sys.setswitchinterval(0.001)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         logger.warning("Received signal %d — stopping ingestion gracefully...", signum)
@@ -1024,12 +1028,16 @@ def run_streaming_pipeline(
                                     now_t - last_prog_t
                                 ) >= 15.0:
                                     elapsed_s = max(1e-6, now_t - t0)
+                                    win_s = max(1e-6, now_t - last_prog_t)
+                                    win_imgs = total_enc - last_prog_count
                                     logger.info(
-                                        "Pool %s progress: enc_512=%d enc_1024=%d (%.2f img/s) | "
+                                        "Pool %s progress: enc_512=%d enc_1024=%d "
+                                        "(inst=%.1f img/s, avg=%.2f img/s) | "
                                         "prefetch_q=%d/%d in_flight=%d buf_rgb=%d shards=%d",
                                         cur_pool,
                                         total_enc_512,
                                         total_enc_1024,
+                                        win_imgs / win_s,
                                         total_enc / elapsed_s,
                                         producer.queue.qsize(),
                                         producer.queue.maxsize,
@@ -1092,6 +1100,7 @@ def run_streaming_pipeline(
             except DailyUploadLimitReachedError:
                 raise
     finally:
+        sys.setswitchinterval(prev_switch_interval)
         if in_main_thread:
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)

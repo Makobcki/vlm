@@ -64,6 +64,7 @@ class RuntimeConfig:
     decode_workers: int = 2
     danbooru_stream_workers: int = 1
     upload_workers: int = 1
+    isolate_gpu_process: bool = False
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
     save_dino_1024: bool = False
@@ -279,6 +280,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         decode_workers=max(1, int(rt.get("decode_workers", 2))),
         danbooru_stream_workers=max(1, int(rt.get("danbooru_stream_workers", 1))),
         upload_workers=max(1, int(rt.get("upload_workers", 1))),
+        isolate_gpu_process=bool(rt.get("isolate_gpu_process", False)),
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
         save_dino_1024=bool(tc.get("save_dino_1024", False)),

@@ -56,6 +56,7 @@ from fp8_pipeline.fp8 import (  # noqa: E402
     quantize_fp8_e4m3fn_batch,
     quantize_fp8_e4m3fn_masked_batch,
 )
+from fp8_pipeline.gpu_worker import ProcessIsolatedFP8Encoder  # noqa: E402
 from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stats  # noqa: E402
 from fp8_pipeline.orchestrator import (  # noqa: E402
     ShardUploadJob,
@@ -2381,6 +2382,7 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_8g.runtime.compile_dino is False
     assert cfg_8g.runtime.cudnn_benchmark is False
     assert cfg_8g.runtime.upload_workers == 1
+    assert cfg_8g.runtime.isolate_gpu_process is False
     assert cfg_8g.runtime.shard_target_mb == 256
     assert cfg_8g.runtime.shard_max_mb == 512
     assert cfg_8g.state_sync.push_every_n_shards == 15
@@ -2399,8 +2401,8 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.batch_size_1024 == 12
     assert cfg_a100.runtime.prefetch_queue_size == 512
     assert cfg_a100.runtime.prefetch_per_source == 64
-    assert cfg_a100.runtime.decode_workers == 12
-    assert cfg_a100.runtime.danbooru_stream_workers == 6
+    assert cfg_a100.runtime.decode_workers == 8
+    assert cfg_a100.runtime.danbooru_stream_workers == 4
     assert cfg_a100.runtime.max_buffered_rgb_items == 576
     assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480
@@ -2413,8 +2415,10 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.qwen_compile_mode == "reduce-overhead"
     assert cfg_l4.runtime.dino_compile_mode == "default"
     assert cfg_l4.runtime.qwen_compile_mode == "default"
+    assert cfg_l4.runtime.isolate_gpu_process is True
     assert cfg_a100.runtime.cudnn_benchmark is True
     assert cfg_a100.runtime.upload_workers == 4
+    assert cfg_a100.runtime.isolate_gpu_process is True
     assert cfg_a100.http_stream.chunk_size_bytes == 1_048_576
     assert cfg_a100.rclone.gdrive_chunk_mb == 64
     assert cfg_a100.state_sync.enabled is True
@@ -3903,3 +3907,154 @@ def test_defer_decode_jpeg_draft_header_rejects_and_lazy_background_pack(
     )
     assert len(early_samples) == 2
     assert finished_early == []
+
+
+class _SpawnTestEncoder:
+    """Minimal picklable-factory encoder executed inside a real `spawn` GPU worker process."""
+
+    def __init__(self, cfg: Any, device: str) -> None:
+        self.cfg = cfg
+        self.device = device
+        self._eff_512 = int(cfg.runtime.batch_size_512)
+        self._eff_1024 = int(cfg.runtime.batch_size_1024)
+        self._peak_gb = 1.25
+
+    def effective_batch_size(self, resolution_tier: int) -> int:
+        return self._eff_1024 if resolution_tier >= 1024 else self._eff_512
+
+    def peak_vram_gb(self) -> float:
+        return self._peak_gb
+
+    def close(self) -> float:
+        return self._peak_gb
+
+    def encode_batch(
+        self,
+        rgb_batch_u8: np.ndarray,
+        prompts: list[str],
+        resolution_tier: int,
+        max_text_len: int,
+        encode_dino: bool | None = None,
+        return_debug: bool = False,
+    ) -> list[EncodedBatchItem]:
+        if any(p == "__BOOM__" for p in prompts):
+            raise ValueError("simulated worker failure")
+        b, h, w, _ = rgb_batch_u8.shape
+        if encode_dino is None:
+            encode_dino = resolution_tier == 512
+        self._peak_gb = max(self._peak_gb, 2.5)
+        items: list[EncodedBatchItem] = []
+        for i in range(b):
+            fill_val = float(rgb_batch_u8[i, 0, 0, 0])
+            lat_t = torch.full((32, h // 8, w // 8), fill_val / 100.0, dtype=torch.float32)
+            dino_t = torch.full((h // 16, w // 16, 64), fill_val / 200.0, dtype=torch.float32)
+            l_real = max(1, min(max_text_len, len(prompts[i].split())))
+            txt_t = torch.full((l_real, 1024), fill_val / 50.0, dtype=torch.float32)
+            items.append(
+                EncodedBatchItem(
+                    latent=quantize_fp8_e4m3fn(lat_t),
+                    dino_pca=quantize_fp8_e4m3fn(dino_t) if encode_dino else None,
+                    text_emb=quantize_fp8_e4m3fn(txt_t),
+                    caption_len=l_real,
+                    debug_latent_f32=lat_t if return_debug else None,
+                    debug_dino_f32=(dino_t if encode_dino else None) if return_debug else None,
+                    debug_text_f32=txt_t if return_debug else None,
+                )
+            )
+        return items
+
+
+def _make_spawn_test_encoder(cfg: Any, device: str) -> _SpawnTestEncoder:
+    return _SpawnTestEncoder(cfg, device)
+
+
+def test_process_isolated_gpu_encoder_shm_double_buffer_and_pipeline(tmp_path: Path) -> None:
+    """Verify real spawn worker, SharedMemory double buffering, error propagation & cleanup."""
+    from multiprocessing import shared_memory
+
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.env.state_dir = tmp_path / "iso_state"
+    cfg.runtime.batch_size_512 = 4
+    cfg.runtime.batch_size_1024 = 2
+    cfg.runtime.max_buffered_rgb_items = 32
+    cfg.runtime.prefetch_queue_size = 32
+    cfg.runtime.decode_workers = 2
+    cfg.runtime.upload_workers = 1
+    cfg.runtime.shard_target_mb = 1
+    cfg.runtime.shard_max_mb = 4
+    cfg.state_sync.enabled = False
+
+    pca = FrozenDinoPCA(
+        mean=torch.zeros(384, dtype=torch.float32),
+        components=torch.eye(64, 384, dtype=torch.float32),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0, dtype=torch.float32),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test_dino",
+    )
+    pca.save(cfg.pca_path)
+
+    enc = ProcessIsolatedFP8Encoder(
+        manifest=None,
+        cfg=cfg,
+        device="cpu",
+        num_slots=2,
+        worker_encoder_factory="test_fp8_pipeline:_make_spawn_test_encoder",
+        extra_sys_paths=[str(Path(__file__).resolve().parent)],
+    )
+    assert enc._proc is not None and enc._proc.pid != os.getpid()
+    shm_in_name = enc._shm_in.name if enc._shm_in is not None else ""
+    shm_out_name = enc._shm_out.name if enc._shm_out is not None else ""
+    try:
+        # 1. Double-buffered submit_batch x2 -> collect_batch x2 (both slots in flight)
+        rgb0 = np.full((2, 64, 64, 3), 20, dtype=np.uint8)
+        rgb1 = np.full((2, 64, 64, 3), 80, dtype=np.uint8)
+        h0 = enc.submit_batch(rgb0, ["a b", "c d e"], resolution_tier=512, max_text_len=16)
+        h1 = enc.submit_batch(
+            rgb1, ["x y", "z"], resolution_tier=1024, max_text_len=32, encode_dino=False
+        )
+        assert h0.slot_idx != h1.slot_idx
+        out0 = enc.collect_batch(h0)
+        out1 = enc.collect_batch(h1)
+
+        assert len(out0) == 2 and all(it.dino_pca is not None for it in out0)
+        assert [it.caption_len for it in out0] == [2, 3]
+        rec0 = dequantize_fp8_e4m3fn(
+            out0[0].latent.raw_bytes, out0[0].latent.shape, out0[0].latent.scale
+        )
+        assert float(rec0.mean().item()) == pytest.approx(0.20, abs=0.02)
+
+        assert len(out1) == 2 and all(it.dino_pca is None for it in out1)
+        assert [it.caption_len for it in out1] == [2, 1]
+        rec1 = dequantize_fp8_e4m3fn(
+            out1[0].latent.raw_bytes, out1[0].latent.shape, out1[0].latent.scale
+        )
+        assert float(rec1.mean().item()) == pytest.approx(0.80, abs=0.02)
+        assert enc.peak_vram_gb() >= 2.5
+
+        # 2. Worker exception propagates cleanly and releases slot
+        with pytest.raises(RuntimeError, match="simulated worker failure"):
+            enc.encode_batch(rgb0, ["ok", "__BOOM__"], resolution_tier=512, max_text_len=16)
+
+        # 3. End-to-end orchestrator run via pipelined submit_batch/collect_batch path
+        summary = run_streaming_pipeline(
+            cfg=cfg,
+            pool="base",
+            synthetic_samples=10,
+            device="cpu",
+            local_only=True,
+            encoder_override=enc,
+        )
+        assert summary.samples_encoded_512 == 10
+        assert len(summary.uploaded_shards) >= 1
+    finally:
+        final_peak = enc.close()
+        assert final_peak >= 2.5
+
+    # Verify both SharedMemory segments were cleanly unlinked
+    for name in (shm_in_name, shm_out_name):
+        with pytest.raises(FileNotFoundError):
+            shm_check = shared_memory.SharedMemory(name=name)
+            shm_check.close()

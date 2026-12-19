@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from PIL import Image, ImageOps
 from .bucketing import assign_bucket_no_upscale, smart_crop_resize
 from .config import PipelineConfig
 from .encoders import UnifiedFP8Encoder
+from .gpu_worker import ProcessIsolatedFP8Encoder
 from .models import ModelsManifest
 from .packing import EncodedSample, PackedShardBuffer, pack_samples_to_bytesio
 from .pca import require_dino_pca
@@ -1101,7 +1103,14 @@ def run_streaming_pipeline(
 
     if encoder_override is None:
         manifest = ModelsManifest.load(cfg.models_manifest_path)
-        encoder: Any = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
+        if cfg.runtime.isolate_gpu_process and device == "cuda" and torch.cuda.is_available():
+            encoder: Any = ProcessIsolatedFP8Encoder(
+                manifest=manifest,
+                cfg=cfg,
+                device=device,
+            )
+        else:
+            encoder = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
         owns_encoder = True
     else:
         encoder = encoder_override
@@ -1293,6 +1302,14 @@ def run_streaming_pipeline(
                             )
 
                         is_unified_enc = isinstance(encoder, UnifiedFP8Encoder)
+                        is_pipelined_enc = hasattr(encoder, "submit_batch") and hasattr(
+                            encoder, "collect_batch"
+                        )
+                        max_gpu_in_flight = (
+                            max(1, int(getattr(encoder, "max_in_flight", 2)))
+                            if is_pipelined_enc
+                            else 1
+                        )
                         use_pinned_staging = bool(
                             is_unified_enc
                             and getattr(encoder, "device", "cpu") == "cuda"
@@ -1326,85 +1343,144 @@ def run_streaming_pipeline(
                         pool_enc_1024 = 0
                         last_prog_count = total_enc_512 + total_enc_1024
                         win_gpu_s = 0.0
+                        pending_gpu: deque[tuple[_ReadyBatch, Any]] = deque()
+                        eof_seen = False
+
+                        def _record_encoded_batch(
+                            done_ready: _ReadyBatch,
+                            encoded_list: list[Any],
+                            _post_worker: _PostProcessWorker = post_worker,
+                            _cur_pool: str = cur_pool,
+                            _base_512: int = total_enc_512,
+                            _base_1024: int = total_enc_1024,
+                            _assembler: _BatchAssembler = assembler,
+                            _producer: _PrefetchProducer = producer,
+                        ) -> None:
+                            nonlocal pool_enc_512, pool_enc_1024, last_prog_t
+                            nonlocal last_prog_count, win_gpu_s
+                            batch_n = len(done_ready.items)
+                            _post_worker.submit(done_ready.res_tier, done_ready.items, encoded_list)
+                            if done_ready.res_tier == 512:
+                                pool_enc_512 += batch_n
+                            else:
+                                pool_enc_1024 += batch_n
+
+                            now_t = time.monotonic()
+                            cur_512 = _base_512 + pool_enc_512
+                            cur_1024 = _base_1024 + pool_enc_1024
+                            total_enc = cur_512 + cur_1024
+                            if (total_enc - last_prog_count) >= 256 or (
+                                now_t - last_prog_t
+                            ) >= 15.0:
+                                elapsed_s = max(1e-6, now_t - t0)
+                                win_s = max(1e-6, now_t - last_prog_t)
+                                win_imgs = total_enc - last_prog_count
+                                gpu_pct = min(100.0, 100.0 * win_gpu_s / win_s)
+                                logger.info(
+                                    "Pool %s progress: enc_512=%d enc_1024=%d "
+                                    "(inst=%.1f img/s, avg=%.2f img/s, gpu=%.0f%%) | "
+                                    "ready_q=%d/%d prefetch_q=%d/%d in_flight=%d "
+                                    "buf_rgb=%d shards=%d",
+                                    _cur_pool,
+                                    cur_512,
+                                    cur_1024,
+                                    win_imgs / win_s,
+                                    total_enc / elapsed_s,
+                                    gpu_pct,
+                                    _assembler.ready_queue.qsize(),
+                                    _assembler.ready_queue.maxsize,
+                                    _producer.queue.qsize(),
+                                    _producer.queue.maxsize,
+                                    _producer.in_flight_count,
+                                    _assembler.buffered_rgb_count,
+                                    len(uploaded_reports),
+                                )
+                                last_prog_t = now_t
+                                last_prog_count = total_enc
+                                win_gpu_s = 0.0
+
                         try:
-                            while True:
-                                worker.check_error()
-                                post_worker.check_error()
-                                assembler.check_error()
-                                producer.check_error()
-                                try:
-                                    ready = assembler.ready_queue.get(timeout=0.25)
-                                except queue.Empty:
-                                    if stop_event.is_set() and not flush_tail:
-                                        break
-                                    continue
-                                if ready is None:
+                            if is_pipelined_enc:
+                                while True:
+                                    worker.check_error()
+                                    post_worker.check_error()
                                     assembler.check_error()
                                     producer.check_error()
-                                    break
+                                    if stop_event.is_set() and not flush_tail:
+                                        break
 
-                                t_gpu_0 = time.monotonic()
-                                try:
-                                    if is_unified_enc:
-                                        encoded_list = encoder.encode_batch(
+                                    while (not eof_seen) and len(pending_gpu) < max_gpu_in_flight:
+                                        try:
+                                            if not pending_gpu:
+                                                ready = assembler.ready_queue.get(timeout=0.25)
+                                            else:
+                                                ready = assembler.ready_queue.get_nowait()
+                                        except queue.Empty:
+                                            break
+                                        if ready is None:
+                                            assembler.check_error()
+                                            producer.check_error()
+                                            eof_seen = True
+                                            break
+                                        t_sub_0 = time.monotonic()
+                                        handle = encoder.submit_batch(
                                             rgb_batch_u8=ready.rgb_arr,
                                             prompts=ready.prompts,
                                             resolution_tier=ready.res_tier,
                                             max_text_len=ready.max_text_len,
-                                            pinned_rgb_tensor=ready.pinned_tensor,
-                                            pretokenized=ready.pretokenized,
                                         )
-                                    else:
-                                        encoded_list = encoder.encode_batch(
-                                            rgb_batch_u8=ready.rgb_arr,
-                                            prompts=ready.prompts,
-                                            resolution_tier=ready.res_tier,
-                                            max_text_len=ready.max_text_len,
-                                        )
-                                finally:
-                                    assembler.release_pinned(ready.pinned_tensor)
-                                win_gpu_s += time.monotonic() - t_gpu_0
+                                        win_gpu_s += time.monotonic() - t_sub_0
+                                        pending_gpu.append((ready, handle))
 
-                                batch_n = len(ready.items)
-                                post_worker.submit(ready.res_tier, ready.items, encoded_list)
-                                if ready.res_tier == 512:
-                                    pool_enc_512 += batch_n
-                                else:
-                                    pool_enc_1024 += batch_n
+                                    if not pending_gpu:
+                                        if eof_seen:
+                                            break
+                                        continue
 
-                                now_t = time.monotonic()
-                                cur_512 = total_enc_512 + pool_enc_512
-                                cur_1024 = total_enc_1024 + pool_enc_1024
-                                total_enc = cur_512 + cur_1024
-                                if (total_enc - last_prog_count) >= 256 or (
-                                    now_t - last_prog_t
-                                ) >= 15.0:
-                                    elapsed_s = max(1e-6, now_t - t0)
-                                    win_s = max(1e-6, now_t - last_prog_t)
-                                    win_imgs = total_enc - last_prog_count
-                                    gpu_pct = min(100.0, 100.0 * win_gpu_s / win_s)
-                                    logger.info(
-                                        "Pool %s progress: enc_512=%d enc_1024=%d "
-                                        "(inst=%.1f img/s, avg=%.2f img/s, gpu=%.0f%%) | "
-                                        "ready_q=%d/%d prefetch_q=%d/%d in_flight=%d "
-                                        "buf_rgb=%d shards=%d",
-                                        cur_pool,
-                                        cur_512,
-                                        cur_1024,
-                                        win_imgs / win_s,
-                                        total_enc / elapsed_s,
-                                        gpu_pct,
-                                        assembler.ready_queue.qsize(),
-                                        assembler.ready_queue.maxsize,
-                                        producer.queue.qsize(),
-                                        producer.queue.maxsize,
-                                        producer.in_flight_count,
-                                        assembler.buffered_rgb_count,
-                                        len(uploaded_reports),
-                                    )
-                                    last_prog_t = now_t
-                                    last_prog_count = total_enc
-                                    win_gpu_s = 0.0
+                                    done_ready, done_handle = pending_gpu.popleft()
+                                    t_col_0 = time.monotonic()
+                                    encoded_list = encoder.collect_batch(done_handle)
+                                    win_gpu_s += time.monotonic() - t_col_0
+                                    _record_encoded_batch(done_ready, encoded_list)
+                            else:
+                                while True:
+                                    worker.check_error()
+                                    post_worker.check_error()
+                                    assembler.check_error()
+                                    producer.check_error()
+                                    try:
+                                        ready = assembler.ready_queue.get(timeout=0.25)
+                                    except queue.Empty:
+                                        if stop_event.is_set() and not flush_tail:
+                                            break
+                                        continue
+                                    if ready is None:
+                                        assembler.check_error()
+                                        producer.check_error()
+                                        break
+
+                                    t_gpu_0 = time.monotonic()
+                                    try:
+                                        if is_unified_enc:
+                                            encoded_list = encoder.encode_batch(
+                                                rgb_batch_u8=ready.rgb_arr,
+                                                prompts=ready.prompts,
+                                                resolution_tier=ready.res_tier,
+                                                max_text_len=ready.max_text_len,
+                                                pinned_rgb_tensor=ready.pinned_tensor,
+                                                pretokenized=ready.pretokenized,
+                                            )
+                                        else:
+                                            encoded_list = encoder.encode_batch(
+                                                rgb_batch_u8=ready.rgb_arr,
+                                                prompts=ready.prompts,
+                                                resolution_tier=ready.res_tier,
+                                                max_text_len=ready.max_text_len,
+                                            )
+                                    finally:
+                                        assembler.release_pinned(ready.pinned_tensor)
+                                    win_gpu_s += time.monotonic() - t_gpu_0
+                                    _record_encoded_batch(ready, encoded_list)
                         except BaseException:
                             pool_had_error = True
                             raise

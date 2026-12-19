@@ -195,6 +195,7 @@ runtime:
   decode_workers: 8
   danbooru_stream_workers: 2
   upload_workers: 2
+  isolate_gpu_process: true
   shuffle_seed: 42
   flush_tail_on_shutdown: false
 

@@ -637,7 +637,8 @@ def test_bucket_shuffle_pool_reuse_factor_and_ram_accounting() -> None:
 def test_ram_server_resumable_state_and_live_refresh(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Verify --state-file skips completed shards, live refresh splices new tars & /health/log."""
+    """Verify live running server skips completed shards and splices new tars into same epoch."""
+    import contextlib
     import json
 
     shard_dir = tmp_path / "shards_512"
@@ -661,72 +662,91 @@ def test_ram_server_resumable_state_and_live_refresh(
         min_warmup_samples=1,
         reuse_factor=2,
         state_file=state_file,
-        refresh_shards_sec=0.0,
+        refresh_shards_sec=0.05,
         max_net_mbps=9.5,
         seed=11,
     )
-    # 1. Verify state-file resume skips shard_a and queues only shard_b in epoch 3
-    assert server.refresh_shards_once() == 1
-    assert [Path(p).name for p in server._shard_queue] == ["shard_b.tar"]
 
-    # 2. Verify live refresh splices newly arrived shard_c right into active epoch 3 queue
-    _write_synthetic_fp8_tar(shard_dir / "shard_c.tar", buckets=[(512, 512)], per_bucket=2)
-    assert server.refresh_shards_once() == 1
-    assert sorted(Path(p).name for p in server._shard_queue) == ["shard_b.tar", "shard_c.tar"]
-    # Re-running refresh does not duplicate already queued/completed shards
-    assert server.refresh_shards_once() == 0
+    b_opened = threading.Event()
+    allow_b_finish = threading.Event()
+    c_completed_in_epoch3 = threading.Event()
+    allow_next_epoch = threading.Event()
+    opened_lock = threading.Lock()
+    opened_shards: list[tuple[int, str]] = []
 
-    # 3. Start HTTP server with a tiny RAM cap so producer pauses cleanly after filling epoch 3
-    server.pool.max_ram_bytes = 1
+    orig_open_stream = server._open_shard_stream
+    orig_save_state = server._save_state
+
+    @contextlib.contextmanager
+    def _synced_open_stream(shard_ref: str) -> Any:
+        name = Path(shard_ref).name
+        with opened_lock:
+            opened_shards.append((server._epoch, name))
+        if name == "shard_b.tar":
+            b_opened.set()
+            allow_b_finish.wait(timeout=5.0)
+        with orig_open_stream(shard_ref) as fh:
+            yield fh
+
+    def _synced_save_state() -> None:
+        orig_save_state()
+        if server._epoch == 3 and "shard_c.tar" in server._completed_shards:
+            c_completed_in_epoch3.set()
+            allow_next_epoch.wait(timeout=5.0)
+
+    server._open_shard_stream = _synced_open_stream  # type: ignore[method-assign]
+    server._save_state = _synced_save_state  # type: ignore[method-assign]
+
     server.start(background=True)
     try:
         # Log must print actual bind host (0.0.0.0), not 127.0.0.1
         assert f"http://0.0.0.0:{server.port}" in caplog.text
+
+        # Wait until producer is actively paused inside shard_b.tar (epoch 3, shard_a skipped)
+        assert b_opened.wait(timeout=5.0), "Producer never opened shard_b.tar"
+        with opened_lock:
+            assert opened_shards == [(3, "shard_b.tar")]
+
+        # Drop shard_c.tar onto disk while server is running; real refresh thread must pick it up
+        _write_synthetic_fp8_tar(shard_dir / "shard_c.tar", buckets=[(512, 512)], per_bucket=2)
+        deadline = time.monotonic() + 5.0
+        h_mid: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            h_mid = requests.get(f"{server.url}/health", timeout=3.0).json()
+            if h_mid["epoch"] == 3 and h_mid["queued_shards_remaining"] == 1:
+                break
+            time.sleep(0.02)
+        assert h_mid.get("epoch") == 3
+        assert h_mid.get("queued_shards_remaining") == 1, f"Live refresh missed shard_c: {h_mid}"
+
+        # Release shard_b.tar -> producer must stream shard_c.tar inside the same epoch 3
+        allow_b_finish.set()
+        assert c_completed_in_epoch3.wait(timeout=5.0), (
+            "Producer did not ingest shard_c.tar within epoch 3"
+        )
+
         h = requests.get(f"{server.url}/health", timeout=3.0).json()
         assert h["epoch"] == 3
         assert h["reuse_factor"] == 2
-        assert "unique_buffered_samples" in h
-        assert "completed_shards_in_epoch" in h
-        assert "queued_shards_remaining" in h
+        assert h["unique_buffered_samples"] == 4
+        assert h["completed_shards_in_epoch"] == 3
+        assert h["queued_shards_remaining"] == 0
         assert "target_download_mb_s" in h
         assert "served_mb_s" in h
-        assert h["completed_shards_in_epoch"] >= 1
-    finally:
-        server.stop()
 
-    # 4. Also verify real producer execution persists completed_shards atomically to state_file
-    state_file_2 = tmp_path / "ram_state_2.json"
-    state_file_2.write_text(
-        json.dumps({"epoch": 7, "completed_shards": ["shard_a.tar", "shard_b.tar"], "res": 512}),
-        encoding="utf-8",
-    )
-    server2 = RAMShardServer(
-        source="local_dir",
-        local_dir=tmp_path,
-        resolution=512,
-        host="127.0.0.1",
-        port=0,
-        max_ram_gb=0.25,
-        min_warmup_samples=1,
-        reuse_factor=1,
-        state_file=state_file_2,
-        refresh_shards_sec=0.0,
-        seed=13,
-    )
-    server2.start(background=True)
-    try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if server2._shards_read >= 1:
-                break
-            time.sleep(0.02)
-        assert server2._shards_read >= 1
-        saved = json.loads(state_file_2.read_text(encoding="utf-8"))
-        assert saved["res"] == 512
-        assert saved["epoch"] >= 7
-        assert "shard_c.tar" in saved["completed_shards"] or saved["epoch"] > 7
+        with opened_lock:
+            assert opened_shards == [(3, "shard_b.tar"), (3, "shard_c.tar")]
+
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved == {
+            "epoch": 3,
+            "completed_shards": ["shard_a.tar", "shard_b.tar", "shard_c.tar"],
+            "res": 512,
+        }
     finally:
-        server2.stop()
+        allow_b_finish.set()
+        allow_next_epoch.set()
+        server.stop()
 
 
 def test_adaptive_stream_pacer_curve() -> None:
@@ -835,6 +855,20 @@ def test_lan_dataset_resilient_backoff_503_and_connection_refused(
             next(gen_t)
     finally:
         gen_t.close()
+
+    # Closing an active iterator while interpreter is finalizing must not raise
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: _MockResp(200, good_frame))
+    ds_fin = FP8BatchIterableDataset(
+        source="lan",
+        micro_batch_size=1,
+        resolution=64,
+        lan_url="http://127.0.0.1:9",
+        pin_memory=False,
+    )
+    gen_fin = iter(ds_fin)
+    assert next(gen_fin)["orig_ids"] == ["s_0"]
+    monkeypatch.setattr(sys, "is_finalizing", lambda: True)
+    gen_fin.close()
 
 
 def test_train_udit_timer_checkpoint_and_sigint_mid_accum(

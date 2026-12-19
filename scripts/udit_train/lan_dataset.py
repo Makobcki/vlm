@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import random
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -25,6 +26,17 @@ from .wire import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_join(thread: threading.Thread, timeout: float = 3.0) -> None:
+    """Join a daemon worker thread unless the Python interpreter is finalizing."""
+    if sys.is_finalizing():
+        return
+    try:
+        thread.join(timeout=timeout)
+    except RuntimeError:
+        if not sys.is_finalizing():
+            raise
 
 
 def decode_fp8_batch_frame(payload: bytes | bytearray | memoryview) -> dict[str, Any]:
@@ -429,7 +441,7 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                 yield self._pin_batch(decode_fp8_batch_frame(frame))
         finally:
             pool.close()
-            prod_thread.join(timeout=3.0)
+            _safe_join(prod_thread, timeout=3.0)
 
     def _iter_synthetic_batches(self, stop_event: threading.Event) -> Iterator[dict[str, Any]]:
         idx = 0
@@ -495,4 +507,4 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                 yield item
         finally:
             stop_event.set()
-            worker.join(timeout=3.0)
+            _safe_join(worker, timeout=3.0)

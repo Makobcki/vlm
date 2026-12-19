@@ -177,7 +177,7 @@ class _PrefetchProducer:
         self._stop_event = stop_event
         self._local_stop = stream_stop_event if stream_stop_event is not None else threading.Event()
         self._decode_workers = max(1, int(decode_workers))
-        self._max_in_flight = max(2, self._decode_workers * 2)
+        self._max_in_flight = max(4, self._decode_workers * 4)
         self._tokenizer_factory = tokenizer_factory
         self._tls = threading.local()
         self.queue: queue.Queue[list[_MicroBucketItem] | None] = queue.Queue(

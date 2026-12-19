@@ -2394,8 +2394,8 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.batch_size_1024 == 12
     assert cfg_a100.runtime.prefetch_queue_size == 512
     assert cfg_a100.runtime.prefetch_per_source == 64
-    assert cfg_a100.runtime.decode_workers == 10
-    assert cfg_a100.runtime.danbooru_stream_workers == 4
+    assert cfg_a100.runtime.decode_workers == 12
+    assert cfg_a100.runtime.danbooru_stream_workers == 6
     assert cfg_a100.runtime.max_buffered_rgb_items == 576
     assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480

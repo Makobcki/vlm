@@ -401,13 +401,13 @@ class UnifiedFP8Encoder:
                 if self.dino_backend == "timm":
                     self._dino_fn_compiled = torch.compile(
                         self.dino_model.forward_features,
-                        mode="reduce-overhead",
+                        mode="default",
                         dynamic=False,
                     )
                 else:
                     compiled_dino_mod = torch.compile(
                         self.dino_model,
-                        mode="reduce-overhead",
+                        mode="default",
                         dynamic=False,
                     )
                     self._dino_fn_compiled = lambda x, _m=compiled_dino_mod: (
@@ -444,23 +444,32 @@ class UnifiedFP8Encoder:
             gc.collect()
         self.lm = lm.to(self.device)
         self.text_quant_mode = _apply_weight_only_quant(self.lm, quant_mode, self.device)
-        if self.device == "cuda":
+        has_fla = self.device == "cuda" and importlib.util.find_spec("fla") is not None
+        if self.device == "cuda" and not has_fla:
             _maybe_patch_qwen35_single_chunk_gdr()
         self._lm_eager = self.lm
         self._lm_compiled: Any | None = None
         if cfg.runtime.compile_qwen and self.device == "cuda":
-            try:
-                torch._dynamo.config.cache_size_limit = max(
-                    32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+            if has_fla:
+                # flash-linear-attention already provides fused Triton kernels for GatedDeltaNet;
+                # wrapping fla custom ops in torch.compile adds ~90s warmup and overhead.
+                logger.info(
+                    "flash-linear-attention (`fla`) detected; running Qwen3.5 in eager "
+                    "Triton mode (skipping torch.compile on lm)."
                 )
-                self._lm_compiled = torch.compile(
-                    self._lm_eager,
-                    mode="reduce-overhead",
-                    dynamic=False,
-                )
-                self.qwen_compiled = True
-            except Exception as exc:
-                logger.warning("torch.compile(lm) failed (%s); using eager mode.", exc)
+            else:
+                try:
+                    torch._dynamo.config.cache_size_limit = max(
+                        32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+                    )
+                    self._lm_compiled = torch.compile(
+                        self._lm_eager,
+                        mode="default",
+                        dynamic=False,
+                    )
+                    self.qwen_compiled = True
+                except Exception as exc:
+                    logger.warning("torch.compile(lm) failed (%s); using eager mode.", exc)
 
         if self.device == "cuda":
             torch.cuda.empty_cache()
@@ -583,15 +592,6 @@ class UnifiedFP8Encoder:
         using_qwen_compiled = False
 
         with torch.inference_mode():
-            # Mark CUDA Graph step boundary once per batch before any reduce-overhead replay.
-            if self.device == "cuda" and (
-                getattr(self, "_dino_fn_compiled", None) is not None
-                or getattr(self, "_lm_compiled", None) is not None
-            ):
-                mark_step = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
-                if callable(mark_step):
-                    mark_step()
-
             # Upload uint8 RGB once via reusable pinned staging buffer on CUDA (async DMA H2D)
             # and keep NHWC channels_last layout without redundant NCHW .contiguous() copies.
             rgb_contig = np.ascontiguousarray(rgb_batch_u8)

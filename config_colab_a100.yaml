@@ -193,8 +193,8 @@ runtime:
   max_buffered_rgb_items: 576
   prefetch_queue_size: 512
   prefetch_per_source: 64
-  decode_workers: 10
-  danbooru_stream_workers: 4
+  decode_workers: 12
+  danbooru_stream_workers: 6
   upload_workers: 4
   shuffle_seed: 42
   flush_tail_on_shutdown: false

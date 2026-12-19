@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+import torch
 from PIL import Image, ImageOps
 
 from .bucketing import assign_bucket_no_upscale, smart_crop_resize
@@ -47,9 +48,22 @@ class _MicroBucketItem:
     sample: RawStreamSample
     resolution_tier: int
     bucket_hw: tuple[int, int]
-    rgb_u8: np.ndarray
+    rgb_u8: np.ndarray | None
     prompt: str
     max_text_len: int
+
+
+@dataclass
+class _ReadyBatch:
+    """Pre-stacked (optionally pinned) and pre-tokenized micro-batch ready for immediate GPU run."""
+
+    res_tier: int
+    items: list[_MicroBucketItem]
+    rgb_arr: np.ndarray
+    pinned_tensor: torch.Tensor | None
+    prompts: list[str]
+    max_text_len: int
+    pretokenized: dict[str, torch.Tensor] | None = None
 
 
 @dataclass
@@ -454,6 +468,352 @@ class _PrefetchProducer:
             except queue.Empty:
                 break
         self._thread.join(timeout=timeout)
+
+
+class _BatchAssembler:
+    """Background batch assembler: drains `producer.queue`, stacks into pinned RAM, tokenizes.
+
+    Eliminates inter-batch CPU bubbles (`producer.queue.get`, `micro_queues` bucketing,
+    38 MB `np.stack` + pinned copy, and Rust prompt tokenization) from the main GPU thread.
+    """
+
+    def __init__(
+        self,
+        producer: _PrefetchProducer,
+        get_target_bs: Callable[[int], int],
+        max_buffered_rgb_items: int,
+        stop_event: threading.Event,
+        flush_tail_on_shutdown: bool,
+        use_pinned: bool,
+        tokenizer_factory: Callable[[], Any] | None = None,
+        pad_to_max_len: bool = False,
+        pool_name: str = "base",
+        ready_queue_size: int = 3,
+    ) -> None:
+        self._producer = producer
+        self._get_target_bs = get_target_bs
+        self._max_buffered_rgb_items = max(1, int(max_buffered_rgb_items))
+        self._stop_event = stop_event
+        self._local_stop = threading.Event()
+        self._flush_tail_on_shutdown = bool(flush_tail_on_shutdown)
+        self._use_pinned = bool(use_pinned)
+        self._tokenizer_factory = tokenizer_factory
+        self._pad_to_max_len = bool(pad_to_max_len)
+        self.ready_queue: queue.Queue[_ReadyBatch | None] = queue.Queue(
+            maxsize=max(1, int(ready_queue_size))
+        )
+        self._free_pinned: dict[tuple[int, int, int], list[torch.Tensor]] = {}
+        self._pinned_lock = threading.Lock()
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self.buffered_rgb_count = 0
+        self._thread = threading.Thread(
+            target=self._loop,
+            name=f"batch-assembler-{pool_name}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _should_stop(self) -> bool:
+        return self._stop_event.is_set() or self._local_stop.is_set()
+
+    def _set_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = exc
+
+    def check_error(self) -> None:
+        """Re-raise any exception encountered in the batch assembler thread."""
+        with self._error_lock:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def release_pinned(self, tensor: torch.Tensor | None) -> None:
+        """Return a pinned staging tensor to the bounded per-shape reuse pool."""
+        if tensor is None or not self._use_pinned:
+            return
+        key = (int(tensor.shape[0]), int(tensor.shape[1]), int(tensor.shape[2]))
+        with self._pinned_lock:
+            bucket = self._free_pinned.setdefault(key, [])
+            if len(bucket) < 2:
+                bucket.append(tensor)
+
+    def _acquire_pinned(self, b: int, bh: int, bw: int) -> torch.Tensor:
+        key = (b, bh, bw)
+        with self._pinned_lock:
+            bucket = self._free_pinned.get(key)
+            if bucket:
+                return bucket.pop()
+        return torch.empty((b, bh, bw, 3), dtype=torch.uint8, pin_memory=True)
+
+    def _put_ready(self, batch: _ReadyBatch) -> bool:
+        while not self._local_stop.is_set():
+            try:
+                self.ready_queue.put(batch, timeout=0.1)
+                return True
+            except queue.Full:
+                if self._stop_event.is_set() and not self._flush_tail_on_shutdown:
+                    return False
+                continue
+        return False
+
+    def _push_sentinel(self) -> None:
+        while True:
+            try:
+                self.ready_queue.put(None, timeout=0.1)
+                return
+            except queue.Full:
+                if self._local_stop.is_set() or self._stop_event.is_set():
+                    try:
+                        self.ready_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        self.ready_queue.put_nowait(None)
+                    except queue.Full:
+                        pass
+                    return
+
+    def _loop(self) -> None:
+        micro_queues: dict[tuple[int, int, int], list[_MicroBucketItem]] = {}
+        tok = self._tokenizer_factory() if self._tokenizer_factory is not None else None
+
+        def _flush_key(key: tuple[int, int, int]) -> bool:
+            items = micro_queues.get(key)
+            if not items:
+                return True
+            res_tier, bh, bw = key
+            b = len(items)
+            self.buffered_rgb_count -= b
+            micro_queues[key] = []
+
+            pinned_t: torch.Tensor | None = None
+            if self._use_pinned:
+                pinned_t = self._acquire_pinned(b, bh, bw)
+                rgb_arr = pinned_t.numpy()
+                for i, it in enumerate(items):
+                    assert it.rgb_u8 is not None
+                    rgb_arr[i] = it.rgb_u8
+                    it.rgb_u8 = None
+            else:
+                rgb_arr = np.stack([it.rgb_u8 for it in items], axis=0)  # type: ignore[arg-type]
+                for it in items:
+                    it.rgb_u8 = None
+
+            prompts = [it.prompt for it in items]
+            l_max = items[0].max_text_len
+            pretoks: dict[str, torch.Tensor] | None = None
+            if tok is not None and all(prompts):
+                target_bs = max(1, int(self._get_target_bs(res_tier)))
+                use_max_pad = self._pad_to_max_len and b == target_bs
+                pretoks = tok(
+                    prompts,
+                    max_length=l_max,
+                    padding="max_length" if use_max_pad else True,
+                    truncation=True,
+                    add_special_tokens=True,
+                    return_tensors="pt",
+                )
+
+            batch = _ReadyBatch(
+                res_tier=res_tier,
+                items=items,
+                rgb_arr=rgb_arr,
+                pinned_tensor=pinned_t,
+                prompts=prompts,
+                max_text_len=l_max,
+                pretokenized=pretoks,
+            )
+            ok = self._put_ready(batch)
+            if not ok and pinned_t is not None:
+                self.release_pinned(pinned_t)
+            return ok
+
+        try:
+            while not self._should_stop():
+                try:
+                    cropped_items = self._producer.queue.get(timeout=0.1)
+                except queue.Empty:
+                    self._producer.check_error()
+                    continue
+                if cropped_items is None:
+                    self._producer.check_error()
+                    break
+
+                for item in cropped_items:
+                    res = item.resolution_tier
+                    bh, bw = item.bucket_hw
+                    bkey = (res, bh, bw)
+                    micro_queues.setdefault(bkey, []).append(item)
+                    self.buffered_rgb_count += 1
+
+                    target_bs = max(1, int(self._get_target_bs(res)))
+                    if len(micro_queues[bkey]) >= target_bs:
+                        if not _flush_key(bkey):
+                            return
+
+                while self.buffered_rgb_count >= self._max_buffered_rgb_items:
+                    largest = max(micro_queues, key=lambda k: len(micro_queues[k]))
+                    if not micro_queues[largest]:
+                        break
+                    if not _flush_key(largest):
+                        return
+
+            # End of stream or graceful shutdown: flush remaining partial micro-buckets if allowed.
+            if (not self._local_stop.is_set()) and (
+                (not self._stop_event.is_set()) or self._flush_tail_on_shutdown
+            ):
+                for bkey in list(micro_queues.keys()):
+                    if not _flush_key(bkey):
+                        break
+            else:
+                micro_queues.clear()
+                self.buffered_rgb_count = 0
+        except BaseException as exc:
+            self._set_error(exc)
+        finally:
+            self._push_sentinel()
+
+    def stop_and_join(self, timeout: float = 10.0) -> None:
+        """Stop the batch assembler cleanly and release any queued pinned buffers."""
+        self._local_stop.set()
+        while True:
+            try:
+                item = self.ready_queue.get_nowait()
+                if item is not None and item.pinned_tensor is not None:
+                    self.release_pinned(item.pinned_tensor)
+            except queue.Empty:
+                break
+        self._thread.join(timeout=timeout)
+        with self._pinned_lock:
+            self._free_pinned.clear()
+
+
+class _PostProcessWorker:
+    """Background post-processor: builds `EncodedSample`s and rolls shards off the GPU thread."""
+
+    def __init__(
+        self,
+        accs: dict[int, _ShardAccumulator],
+        maybe_roll_fn: Callable[[_ShardAccumulator, int], None],
+        enqueue_shard_fn: Callable[[_ShardAccumulator], None],
+        pool_name: str = "base",
+        queue_size: int = 4,
+    ) -> None:
+        self._accs = accs
+        self._maybe_roll = maybe_roll_fn
+        self._enqueue_shard = enqueue_shard_fn
+        self._queue: queue.Queue[tuple[int, list[_MicroBucketItem], list[Any]] | None] = (
+            queue.Queue(maxsize=max(1, int(queue_size)))
+        )
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self._closed = False
+        self._flush_tail_on_close = False
+        self.total_enc_512 = 0
+        self.total_enc_1024 = 0
+        self._thread = threading.Thread(
+            target=self._loop,
+            name=f"post-process-{pool_name}",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def _set_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = exc
+
+    def _has_error(self) -> bool:
+        with self._error_lock:
+            return self._error is not None
+
+    def check_error(self) -> None:
+        """Re-raise any exception encountered during sample packaging or shard submission."""
+        with self._error_lock:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def submit(
+        self,
+        res_tier: int,
+        items: list[_MicroBucketItem],
+        encoded_list: list[Any],
+    ) -> None:
+        """Enqueue one encoded GPU batch for background `EncodedSample` accumulation."""
+        while True:
+            self.check_error()
+            try:
+                self._queue.put((res_tier, items, encoded_list), timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _loop(self) -> None:
+        while True:
+            entry = self._queue.get()
+            if entry is None:
+                try:
+                    if not self._has_error():
+                        if self._flush_tail_on_close:
+                            for acc in self._accs.values():
+                                if acc.samples:
+                                    self._enqueue_shard(acc)
+                        else:
+                            for acc in self._accs.values():
+                                acc.samples.clear()
+                except BaseException as exc:
+                    self._set_error(exc)
+                finally:
+                    self._queue.task_done()
+                return
+
+            res_tier, items, encoded_list = entry
+            try:
+                if self._has_error():
+                    continue
+                acc = self._accs[res_tier]
+                for it, enc in zip(items, encoded_list, strict=True):
+                    uid_short = _short_uid_hash(it.sample.sample_uid)
+                    enc_sample = EncodedSample(
+                        sample_uid=it.sample.sample_uid,
+                        sample_key=f"{uid_short}_{res_tier}",
+                        orig_id=it.sample.orig_id,
+                        source=it.sample.source,
+                        pool=it.sample.pool,
+                        resolution_tier=res_tier,
+                        bucket_hw=it.bucket_hw,
+                        rating=it.sample.rating,
+                        year=it.sample.year,
+                        quality_tag=it.sample.quality_tag,
+                        original_caption=it.sample.original_caption,
+                        formatted_caption=it.prompt,
+                        caption_len=enc.caption_len,
+                        latent=enc.latent,
+                        dino_pca=enc.dino_pca,
+                        text_emb=enc.text_emb,
+                    )
+                    self._maybe_roll(acc, enc_sample.estimated_tar_bytes())
+                    acc.add(enc_sample)
+                    if res_tier == 512:
+                        self.total_enc_512 += 1
+                    else:
+                        self.total_enc_1024 += 1
+            except BaseException as exc:
+                self._set_error(exc)
+            finally:
+                self._queue.task_done()
+
+    def join_and_close(self, *, flush_tail: bool) -> None:
+        """Drain all pending post-process batches, optionally flush tail shards, and join."""
+        if not self._closed:
+            self._closed = True
+            self._flush_tail_on_close = bool(flush_tail)
+            self._queue.put(None)
+            self._thread.join()
+        self.check_error()
 
 
 class _AsyncUploadWorker:
@@ -862,64 +1222,6 @@ def run_streaming_pipeline(
                             )
                             for r in resolutions
                         }
-                        # Micro-buffer queues keyed by (resolution_tier, bucket_h, bucket_w)
-                        micro_queues: dict[tuple[int, int, int], list[_MicroBucketItem]] = {}
-                        buffered_rgb_count = 0
-
-                        def _flush_micro_bucket(
-                            key: tuple[int, int, int],
-                            queues_ref: dict[
-                                tuple[int, int, int], list[_MicroBucketItem]
-                            ] = micro_queues,
-                            accs_ref: dict[int, _ShardAccumulator] = accs,
-                        ) -> None:
-                            nonlocal buffered_rgb_count, total_enc_512, total_enc_1024
-                            items = queues_ref.get(key)
-                            if not items:
-                                return
-                            res_tier = key[0]
-                            rgb_arr = np.stack([it.rgb_u8 for it in items], axis=0)
-                            prompts = [it.prompt for it in items]
-                            l_max = items[0].max_text_len
-                            # Free raw RGB refs immediately after stacking
-                            buffered_rgb_count -= len(items)
-                            queues_ref[key] = []
-
-                            encoded_list = encoder.encode_batch(
-                                rgb_batch_u8=rgb_arr,
-                                prompts=prompts,
-                                resolution_tier=res_tier,
-                                max_text_len=l_max,
-                            )
-                            del rgb_arr
-
-                            acc = accs_ref[res_tier]
-                            for it, enc in zip(items, encoded_list, strict=True):
-                                uid_short = _short_uid_hash(it.sample.sample_uid)
-                                enc_sample = EncodedSample(
-                                    sample_uid=it.sample.sample_uid,
-                                    sample_key=f"{uid_short}_{res_tier}",
-                                    orig_id=it.sample.orig_id,
-                                    source=it.sample.source,
-                                    pool=it.sample.pool,
-                                    resolution_tier=res_tier,
-                                    bucket_hw=it.bucket_hw,
-                                    rating=it.sample.rating,
-                                    year=it.sample.year,
-                                    quality_tag=it.sample.quality_tag,
-                                    original_caption=it.sample.original_caption,
-                                    formatted_caption=it.prompt,
-                                    caption_len=enc.caption_len,
-                                    latent=enc.latent,
-                                    dino_pca=enc.dino_pca,
-                                    text_emb=enc.text_emb,
-                                )
-                                _maybe_roll_accumulator(acc, enc_sample.estimated_tar_bytes())
-                                acc.add(enc_sample)
-                                if res_tier == 512:
-                                    total_enc_512 += 1
-                                else:
-                                    total_enc_1024 += 1
 
                         # Construct zero-disk source stream
                         pool_stop_event = threading.Event()
@@ -980,98 +1282,152 @@ def run_streaming_pipeline(
                             stream_stop_event=pool_stop_event,
                             max_aspect_ratio=cfg.filters.max_aspect_ratio,
                         )
+
+                        def _get_target_bs(res_tier: int) -> int:
+                            if hasattr(encoder, "effective_batch_size"):
+                                return int(encoder.effective_batch_size(res_tier))
+                            return (
+                                cfg.runtime.batch_size_1024
+                                if res_tier == 1024
+                                else cfg.runtime.batch_size_512
+                            )
+
+                        is_unified_enc = isinstance(encoder, UnifiedFP8Encoder)
+                        use_pinned_staging = bool(
+                            is_unified_enc
+                            and getattr(encoder, "device", "cpu") == "cuda"
+                            and torch.cuda.is_available()
+                        )
+                        assembler = _BatchAssembler(
+                            producer=producer,
+                            get_target_bs=_get_target_bs,
+                            max_buffered_rgb_items=cfg.runtime.max_buffered_rgb_items,
+                            stop_event=stop_event,
+                            flush_tail_on_shutdown=flush_tail,
+                            use_pinned=use_pinned_staging,
+                            tokenizer_factory=tok_factory if is_unified_enc else None,
+                            pad_to_max_len=bool(
+                                is_unified_enc
+                                and getattr(encoder, "_lm_compiled", None) is not None
+                            ),
+                            pool_name=cur_pool,
+                            ready_queue_size=3,
+                        )
+                        post_worker = _PostProcessWorker(
+                            accs=accs,
+                            maybe_roll_fn=_maybe_roll_accumulator,
+                            enqueue_shard_fn=_enqueue_shard,
+                            pool_name=cur_pool,
+                            queue_size=4,
+                        )
                         pool_had_error = False
                         last_prog_t = time.monotonic()
+                        pool_enc_512 = 0
+                        pool_enc_1024 = 0
                         last_prog_count = total_enc_512 + total_enc_1024
+                        win_gpu_s = 0.0
                         try:
                             while True:
                                 worker.check_error()
+                                post_worker.check_error()
+                                assembler.check_error()
                                 producer.check_error()
-                                if stop_event.is_set():
-                                    break
                                 try:
-                                    cropped_items = producer.queue.get(timeout=0.25)
+                                    ready = assembler.ready_queue.get(timeout=0.25)
                                 except queue.Empty:
+                                    if stop_event.is_set() and not flush_tail:
+                                        break
                                     continue
-                                if cropped_items is None:
+                                if ready is None:
+                                    assembler.check_error()
                                     producer.check_error()
                                     break
 
-                                for item in cropped_items:
-                                    res = item.resolution_tier
-                                    bh, bw = item.bucket_hw
-                                    bkey = (res, bh, bw)
-                                    micro_queues.setdefault(bkey, []).append(item)
-                                    buffered_rgb_count += 1
-
-                                    if hasattr(encoder, "effective_batch_size"):
-                                        target_bs = int(encoder.effective_batch_size(res))
-                                    else:
-                                        target_bs = (
-                                            cfg.runtime.batch_size_1024
-                                            if res == 1024
-                                            else cfg.runtime.batch_size_512
+                                t_gpu_0 = time.monotonic()
+                                try:
+                                    if is_unified_enc:
+                                        encoded_list = encoder.encode_batch(
+                                            rgb_batch_u8=ready.rgb_arr,
+                                            prompts=ready.prompts,
+                                            resolution_tier=ready.res_tier,
+                                            max_text_len=ready.max_text_len,
+                                            pinned_rgb_tensor=ready.pinned_tensor,
+                                            pretokenized=ready.pretokenized,
                                         )
-                                    if len(micro_queues[bkey]) >= max(1, target_bs):
-                                        _flush_micro_bucket(bkey)
+                                    else:
+                                        encoded_list = encoder.encode_batch(
+                                            rgb_batch_u8=ready.rgb_arr,
+                                            prompts=ready.prompts,
+                                            resolution_tier=ready.res_tier,
+                                            max_text_len=ready.max_text_len,
+                                        )
+                                finally:
+                                    assembler.release_pinned(ready.pinned_tensor)
+                                win_gpu_s += time.monotonic() - t_gpu_0
 
-                                # Cap total RGB micro-buffer RAM across all buckets
-                                while buffered_rgb_count >= cfg.runtime.max_buffered_rgb_items:
-                                    largest = max(micro_queues, key=lambda k: len(micro_queues[k]))
-                                    if not micro_queues[largest]:
-                                        break
-                                    _flush_micro_bucket(largest)
+                                batch_n = len(ready.items)
+                                post_worker.submit(ready.res_tier, ready.items, encoded_list)
+                                if ready.res_tier == 512:
+                                    pool_enc_512 += batch_n
+                                else:
+                                    pool_enc_1024 += batch_n
 
                                 now_t = time.monotonic()
-                                total_enc = total_enc_512 + total_enc_1024
+                                cur_512 = total_enc_512 + pool_enc_512
+                                cur_1024 = total_enc_1024 + pool_enc_1024
+                                total_enc = cur_512 + cur_1024
                                 if (total_enc - last_prog_count) >= 256 or (
                                     now_t - last_prog_t
                                 ) >= 15.0:
                                     elapsed_s = max(1e-6, now_t - t0)
                                     win_s = max(1e-6, now_t - last_prog_t)
                                     win_imgs = total_enc - last_prog_count
+                                    gpu_pct = min(100.0, 100.0 * win_gpu_s / win_s)
                                     logger.info(
                                         "Pool %s progress: enc_512=%d enc_1024=%d "
-                                        "(inst=%.1f img/s, avg=%.2f img/s) | "
-                                        "prefetch_q=%d/%d in_flight=%d buf_rgb=%d shards=%d",
+                                        "(inst=%.1f img/s, avg=%.2f img/s, gpu=%.0f%%) | "
+                                        "ready_q=%d/%d prefetch_q=%d/%d in_flight=%d "
+                                        "buf_rgb=%d shards=%d",
                                         cur_pool,
-                                        total_enc_512,
-                                        total_enc_1024,
+                                        cur_512,
+                                        cur_1024,
                                         win_imgs / win_s,
                                         total_enc / elapsed_s,
+                                        gpu_pct,
+                                        assembler.ready_queue.qsize(),
+                                        assembler.ready_queue.maxsize,
                                         producer.queue.qsize(),
                                         producer.queue.maxsize,
                                         producer.in_flight_count,
-                                        buffered_rgb_count,
+                                        assembler.buffered_rgb_count,
                                         len(uploaded_reports),
                                     )
                                     last_prog_t = now_t
                                     last_prog_count = total_enc
+                                    win_gpu_s = 0.0
                         except BaseException:
                             pool_had_error = True
                             raise
                         finally:
                             producer.stop_and_join()
+                            assembler.stop_and_join()
                             active_pool_stop.clear()
-
-                        # End of stream or interrupted: flush remaining micro-buckets and tails
-                        should_flush_tail = (
-                            (not stop_event.is_set()) or flush_tail
-                        ) and not pool_had_error
-                        if should_flush_tail:
-                            for bkey in list(micro_queues.keys()):
-                                _flush_micro_bucket(bkey)
-                            for res in resolutions:
-                                if accs[res].samples:
-                                    _enqueue_shard(accs[res])
-                        else:
-                            logger.info(
-                                "Shutdown requested (flush_tail_on_shutdown=False): "
-                                "discarding un-uploaded tail without committing to state.db."
-                            )
-                            micro_queues.clear()
-                            for acc in accs.values():
-                                acc.samples.clear()
+                            should_flush_tail = (
+                                (not stop_event.is_set()) or flush_tail
+                            ) and not pool_had_error
+                            if not should_flush_tail and not pool_had_error:
+                                logger.info(
+                                    "Shutdown requested (flush_tail_on_shutdown=False): "
+                                    "discarding un-uploaded tail without committing to state.db."
+                                )
+                            try:
+                                post_worker.join_and_close(flush_tail=should_flush_tail)
+                            except BaseException:
+                                if not pool_had_error:
+                                    raise
+                            finally:
+                                total_enc_512 += post_worker.total_enc_512
+                                total_enc_1024 += post_worker.total_enc_1024
                 except DailyUploadLimitReachedError:
                     hit_daily_limit = True
                     raise

@@ -401,13 +401,13 @@ class UnifiedFP8Encoder:
                 if self.dino_backend == "timm":
                     self._dino_fn_compiled = torch.compile(
                         self.dino_model.forward_features,
-                        mode="default",
+                        mode="reduce-overhead",
                         dynamic=False,
                     )
                 else:
                     compiled_dino_mod = torch.compile(
                         self.dino_model,
-                        mode="default",
+                        mode="reduce-overhead",
                         dynamic=False,
                     )
                     self._dino_fn_compiled = lambda x, _m=compiled_dino_mod: (
@@ -444,32 +444,23 @@ class UnifiedFP8Encoder:
             gc.collect()
         self.lm = lm.to(self.device)
         self.text_quant_mode = _apply_weight_only_quant(self.lm, quant_mode, self.device)
-        has_fla = self.device == "cuda" and importlib.util.find_spec("fla") is not None
-        if self.device == "cuda" and not has_fla:
+        if self.device == "cuda":
             _maybe_patch_qwen35_single_chunk_gdr()
         self._lm_eager = self.lm
         self._lm_compiled: Any | None = None
         if cfg.runtime.compile_qwen and self.device == "cuda":
-            if has_fla:
-                # flash-linear-attention already provides fused Triton kernels for GatedDeltaNet;
-                # wrapping fla custom ops in torch.compile adds ~90s warmup and overhead.
-                logger.info(
-                    "flash-linear-attention (`fla`) detected; running Qwen3.5 in eager "
-                    "Triton mode (skipping torch.compile on lm)."
+            try:
+                torch._dynamo.config.cache_size_limit = max(
+                    32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
                 )
-            else:
-                try:
-                    torch._dynamo.config.cache_size_limit = max(
-                        32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
-                    )
-                    self._lm_compiled = torch.compile(
-                        self._lm_eager,
-                        mode="default",
-                        dynamic=False,
-                    )
-                    self.qwen_compiled = True
-                except Exception as exc:
-                    logger.warning("torch.compile(lm) failed (%s); using eager mode.", exc)
+                self._lm_compiled = torch.compile(
+                    self._lm_eager,
+                    mode="reduce-overhead",
+                    dynamic=False,
+                )
+                self.qwen_compiled = True
+            except Exception as exc:
+                logger.warning("torch.compile(lm) failed (%s); using eager mode.", exc)
 
         if self.device == "cuda":
             torch.cuda.empty_cache()
@@ -555,6 +546,8 @@ class UnifiedFP8Encoder:
         max_text_len: int,
         encode_dino: bool,
         return_debug: bool,
+        pinned_rgb_tensor: torch.Tensor | None = None,
+        pretokenized: dict[str, torch.Tensor] | None = None,
     ) -> list[EncodedBatchItem]:
         """Run one simultaneous forward pass through VAE encoder, optional DINOv3, and Qwen3.5."""
         b, h, w, _ = rgb_batch_u8.shape
@@ -577,9 +570,8 @@ class UnifiedFP8Encoder:
             or getattr(self, "_dino_fn_compiled", None) is not None
             or getattr(self, "_lm_compiled", None) is not None
         )
-        # Log batch #1 (cold) plus the first 2 warm repeat hits of any bucket shape so steady-state
-        # compiled timings (vae_ms / dino_ms / qwen_ms) are always visible in logs.
-        is_warm_timing = any_compiled and shape_hits == 2 and warm_logged < 2
+        # Hit #1 = Dynamo/Inductor compile, Hit #2 = CUDA Graph capture, Hit #3 = warm replay!
+        is_warm_timing = any_compiled and shape_hits == 3 and warm_logged < 2
         do_timing = logged_cnt == 0 or is_warm_timing
         if is_warm_timing:
             self._warm_timing_logged = warm_logged + 1
@@ -592,20 +584,32 @@ class UnifiedFP8Encoder:
         using_qwen_compiled = False
 
         with torch.inference_mode():
-            # Upload uint8 RGB once via reusable pinned staging buffer on CUDA (async DMA H2D)
-            # and keep NHWC channels_last layout without redundant NCHW .contiguous() copies.
-            rgb_contig = np.ascontiguousarray(rgb_batch_u8)
+            # Mark CUDA Graph step boundary once per batch before any reduce-overhead replay.
+            if self.device == "cuda" and (
+                getattr(self, "_dino_fn_compiled", None) is not None
+                or getattr(self, "_lm_compiled", None) is not None
+            ):
+                mark_step = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
+                if callable(mark_step):
+                    mark_step()
+
+            # Upload uint8 RGB once via pre-staged pinned tensor (zero CPU copy on GPU thread!)
+            # or reusable pinned staging buffer, keeping NHWC channels_last layout.
             if self.device == "cuda":
-                need_bytes = int(rgb_contig.nbytes)
-                pinned = getattr(self, "_pinned_rgb_buf", None)
-                if pinned is None or int(pinned.numel()) < need_bytes:
-                    pinned = torch.empty(need_bytes, dtype=torch.uint8, pin_memory=True)
-                    self._pinned_rgb_buf = pinned
-                staged = pinned[:need_bytes].view(b, h, w, 3)
-                staged.copy_(torch.from_numpy(rgb_contig))
-                x_u8 = staged.to(device=self.device, non_blocking=True)
+                if pinned_rgb_tensor is not None:
+                    x_u8 = pinned_rgb_tensor.to(device=self.device, non_blocking=True)
+                else:
+                    rgb_contig = np.ascontiguousarray(rgb_batch_u8)
+                    need_bytes = int(rgb_contig.nbytes)
+                    pinned = getattr(self, "_pinned_rgb_buf", None)
+                    if pinned is None or int(pinned.numel()) < need_bytes:
+                        pinned = torch.empty(need_bytes, dtype=torch.uint8, pin_memory=True)
+                        self._pinned_rgb_buf = pinned
+                    staged = pinned[:need_bytes].view(b, h, w, 3)
+                    staged.copy_(torch.from_numpy(rgb_contig))
+                    x_u8 = staged.to(device=self.device, non_blocking=True)
             else:
-                x_u8 = torch.from_numpy(rgb_contig)
+                x_u8 = torch.from_numpy(np.ascontiguousarray(rgb_batch_u8))
             x_f32 = x_u8.permute(0, 3, 1, 2).float()  # [B, 3, H, W] channels_last view in [0, 255]
             del x_u8
 
@@ -651,23 +655,34 @@ class UnifiedFP8Encoder:
             norm_lat = F.pixel_shuffle(normed_128, 2)  # [B, 32, H/8, W/8] float32
             del x_vae, raw_lat, patched, normed_128
 
-            # Overlap CPU prompt tokenization with GPU VAE kernels during steady state (not timing).
+            # Use pre-tokenized batch from _BatchAssembler when available, else overlap CPU prompt
+            # tokenization with GPU VAE kernels during steady state (not timing).
             non_empty_idxs = [i for i, p in enumerate(prompts) if p]
             pre_toks: dict[str, torch.Tensor] | None = None
-            pre_using_qwen_compiled = False
-            if non_empty_idxs and not do_timing:
-                lm_compiled_pre = getattr(self, "_lm_compiled", None)
-                pre_using_qwen_compiled = (
-                    lm_compiled_pre is not None and b == target_bs and len(non_empty_idxs) == b
-                )
-                pre_toks = self.tokenizer(
-                    [prompts[i] for i in non_empty_idxs],
-                    max_length=max_text_len,
-                    padding="max_length" if pre_using_qwen_compiled else True,
-                    truncation=True,
-                    add_special_tokens=True,
-                    return_tensors="pt",
-                )
+            lm_compiled_pre = getattr(self, "_lm_compiled", None)
+            pre_using_qwen_compiled = (
+                lm_compiled_pre is not None and b == target_bs and len(non_empty_idxs) == b
+            )
+            if non_empty_idxs:
+                if (
+                    pretokenized is not None
+                    and len(non_empty_idxs) == b
+                    and int(pretokenized["input_ids"].shape[0]) == b
+                    and (
+                        (not pre_using_qwen_compiled)
+                        or int(pretokenized["input_ids"].shape[1]) == max_text_len
+                    )
+                ):
+                    pre_toks = pretokenized
+                elif not do_timing:
+                    pre_toks = self.tokenizer(
+                        [prompts[i] for i in non_empty_idxs],
+                        max_length=max_text_len,
+                        padding="max_length" if pre_using_qwen_compiled else True,
+                        truncation=True,
+                        add_special_tokens=True,
+                        return_tensors="pt",
+                    )
 
             if do_timing:
                 if cuda_sync:
@@ -902,6 +917,8 @@ class UnifiedFP8Encoder:
         max_text_len: int,
         encode_dino: bool | None = None,
         return_debug: bool = False,
+        pinned_rgb_tensor: torch.Tensor | None = None,
+        pretokenized: dict[str, torch.Tensor] | None = None,
     ) -> list[EncodedBatchItem]:
         """Encode a same-bucket RGB batch + prompts with OOM micro-batch fallback (8->4->2->1)."""
         b = int(rgb_batch_u8.shape[0])
@@ -920,6 +937,8 @@ class UnifiedFP8Encoder:
                 max_text_len=max_text_len,
                 encode_dino=encode_dino,
                 return_debug=return_debug,
+                pinned_rgb_tensor=pinned_rgb_tensor,
+                pretokenized=pretokenized,
             )
         except Exception as exc:
             if not _is_cuda_oom(exc) or b <= 1:

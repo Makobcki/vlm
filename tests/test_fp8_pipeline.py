@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import queue
 import random
 import sqlite3
 import subprocess
@@ -59,7 +60,11 @@ from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stat
 from fp8_pipeline.orchestrator import (  # noqa: E402
     ShardUploadJob,
     _AsyncUploadWorker,
+    _BatchAssembler,
+    _MicroBucketItem,
+    _PostProcessWorker,
     _PrefetchProducer,
+    _ShardAccumulator,
     run_streaming_pipeline,
 )
 from fp8_pipeline.packing import (  # noqa: E402
@@ -3402,6 +3407,173 @@ def test_fast_single_chunk_gated_delta_rule_matches_reference() -> None:
         chunk_size=64,
     )
     assert delegated is True
+
+
+def test_batch_assembler_post_worker_and_pretokenized_encoder_path() -> None:
+    """Verify background batch assembly, tail flush, pre-tokenization and post-processing."""
+
+    def _raw(uid: str) -> RawStreamSample:
+        return RawStreamSample(
+            sample_uid=uid,
+            orig_id=uid,
+            source="src",
+            pool="base",
+            raw_bytes=b"",
+            width=512,
+            height=512,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="cap",
+            formatted_caption_512="cap",
+        )
+
+    def _item(uid: str, bh: int, bw: int) -> _MicroBucketItem:
+        return _MicroBucketItem(
+            sample=_raw(uid),
+            resolution_tier=512,
+            bucket_hw=(bh, bw),
+            rgb_u8=np.full((bh, bw, 3), 7, dtype=np.uint8),
+            prompt=f"prompt {uid}",
+            max_text_len=16,
+        )
+
+    class _FakeProducer:
+        def __init__(self, batches: list[list[_MicroBucketItem]]) -> None:
+            self.queue: queue.Queue[Any] = queue.Queue()
+            for b in batches:
+                self.queue.put(b)
+            self.queue.put(None)
+
+        def check_error(self) -> None:
+            return None
+
+    class _CountingTok:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def __call__(self, prompts: list[str], *, padding: Any, **_kw: Any) -> dict[str, Any]:
+            self.calls.append((len(prompts), padding))
+            n = len(prompts)
+            return {
+                "input_ids": torch.ones((n, 4), dtype=torch.long),
+                "attention_mask": torch.ones((n, 4), dtype=torch.long),
+            }
+
+    tok = _CountingTok()
+    # 5 items of one bucket (bs=2 -> 2 full batches + 1 tail) and 1 item of another bucket (tail).
+    producer = _FakeProducer([[_item(f"u{i}", 64, 64) for i in range(5)], [_item("v0", 32, 96)]])
+    assembler = _BatchAssembler(
+        producer=producer,  # type: ignore[arg-type]
+        get_target_bs=lambda _res: 2,
+        max_buffered_rgb_items=64,
+        stop_event=threading.Event(),
+        flush_tail_on_shutdown=False,
+        use_pinned=False,
+        tokenizer_factory=lambda: tok,
+        pad_to_max_len=True,
+    )
+    batches: list[Any] = []
+    try:
+        while True:
+            got = assembler.ready_queue.get(timeout=5.0)
+            if got is None:
+                break
+            batches.append(got)
+        assembler.check_error()
+    finally:
+        assembler.stop_and_join()
+    sizes = sorted(len(b.items) for b in batches)
+    assert sizes == [1, 1, 2, 2]
+    assert all(b.rgb_arr.shape[0] == len(b.items) for b in batches)
+    assert all(int(b.rgb_arr.min()) == 7 for b in batches)
+    assert all(b.pretokenized is not None for b in batches)
+    assert all(it.rgb_u8 is None for b in batches for it in b.items)
+    # Full batches pad to max_length, tails pad dynamically (keeps compiled static shape intact).
+    pads = {(n, p) for n, p in tok.calls}
+    assert (2, "max_length") in pads and (1, True) in pads
+
+    # Post-process worker builds EncodedSample objects off the caller thread and counts them.
+    acc = _ShardAccumulator(pool="base", resolution_tier=512, start_shard_idx=0)
+    rolled: list[int] = []
+    post = _PostProcessWorker(
+        accs={512: acc},
+        maybe_roll_fn=lambda _a, _n: None,
+        enqueue_shard_fn=lambda a: rolled.append(len(a.samples)),
+        queue_size=2,
+    )
+    enc_items = [
+        EncodedBatchItem(
+            latent=quantize_fp8_e4m3fn(torch.zeros(32, 8, 8)),
+            dino_pca=quantize_fp8_e4m3fn(torch.zeros(4, 4, 64)),
+            text_emb=quantize_fp8_e4m3fn(torch.zeros(3, 1024)),
+            caption_len=3,
+        )
+        for _ in range(3)
+    ]
+    post.submit(512, [_item(f"p{i}", 64, 64) for i in range(3)], enc_items)
+    post.join_and_close(flush_tail=True)
+    assert post.total_enc_512 == 3 and post.total_enc_1024 == 0
+    assert rolled == [3]
+
+    # Pre-tokenized inputs must bypass the encoder's own tokenizer entirely.
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    enc = object.__new__(UnifiedFP8Encoder)
+    enc.cfg = cfg
+    enc.device = "cpu"
+    enc.vram_ceiling_gb = 36.0
+    enc.save_dino_1024 = False
+    enc.vae_channels_last = False
+    enc.vae_compiled = False
+    enc.dino_compiled = False
+    enc.qwen_compiled = False
+    enc._timing_batches_logged = 10
+    enc._batches_encoded = 10
+    enc.last_batch_timing_ms = None
+    enc.hidden_idx = -2
+    enc.d_txt_expected = 16
+    enc._bn_mean = torch.zeros(1, 128, 1, 1)
+    enc._bn_std = torch.ones(1, 128, 1, 1)
+    enc._dino_fn_eager = None
+    enc._dino_fn_compiled = None
+    enc._lm_compiled = None
+
+    def _vae_eager(x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        return torch.zeros((b, 32, h // 8, w // 8), dtype=torch.float32)
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.encoder: Any = _vae_eager
+
+        def encode(self, x: torch.Tensor) -> Any:
+            dist = type("Dist", (), {"mean": self.encoder(x)})()
+            return type("Out", (), {"latent_dist": dist})()
+
+    def _tok_must_not_run(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("encoder tokenizer must not be used for pretokenized batches")
+
+    def _lm(*, input_ids: torch.Tensor, **_k: Any) -> Any:
+        b, s = input_ids.shape
+        h = torch.ones((b, s, 16), dtype=torch.bfloat16)
+        return type("Out", (), {"hidden_states": (h, h)})()
+
+    enc.vae = _DummyVAE()
+    enc._vae_encoder_eager = _vae_eager
+    enc._vae_encoder_compiled = None
+    enc.tokenizer = _tok_must_not_run
+    enc.lm = _lm
+    enc._lm_eager = _lm
+    pre = tok(["a", "b"], padding=True)
+    out = enc.encode_batch(
+        rgb_batch_u8=np.zeros((2, 64, 64, 3), dtype=np.uint8),
+        prompts=["a", "b"],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+        pretokenized=pre,
+    )
+    assert len(out) == 2 and all(o.caption_len == 4 for o in out)
 
 
 def test_defer_decode_jpeg_draft_header_rejects_and_lazy_background_pack(

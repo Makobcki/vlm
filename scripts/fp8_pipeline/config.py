@@ -65,6 +65,7 @@ class RuntimeConfig:
     danbooru_stream_workers: int = 1
     upload_workers: int = 1
     isolate_gpu_process: bool = False
+    resize_resample: str = "lanczos"
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
     save_dino_1024: bool = False
@@ -190,6 +191,7 @@ class PipelineConfig:
 
 
 _VALID_COMPILE_MODES = ("default", "reduce-overhead")
+_VALID_RESIZE_RESAMPLES = ("lanczos", "bicubic")
 
 
 def _parse_compile_mode(value: Any) -> str:
@@ -200,6 +202,16 @@ def _parse_compile_mode(value: Any) -> str:
             f"Unsupported compile mode {value!r}; expected one of {_VALID_COMPILE_MODES}."
         )
     return mode
+
+
+def _parse_resize_resample(value: Any) -> str:
+    """Validate PIL downscale filter name (`lanczos` or `bicubic`)."""
+    name = str(value).strip().lower()
+    if name not in _VALID_RESIZE_RESAMPLES:
+        raise ValueError(
+            f"Unsupported resize_resample {value!r}; expected one of {_VALID_RESIZE_RESAMPLES}."
+        )
+    return name
 
 
 def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
@@ -281,6 +293,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         danbooru_stream_workers=max(1, int(rt.get("danbooru_stream_workers", 1))),
         upload_workers=max(1, int(rt.get("upload_workers", 1))),
         isolate_gpu_process=bool(rt.get("isolate_gpu_process", False)),
+        resize_resample=_parse_resize_resample(rt.get("resize_resample", "lanczos")),
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
         save_dino_1024=bool(tc.get("save_dino_1024", False)),

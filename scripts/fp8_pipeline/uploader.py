@@ -1328,7 +1328,9 @@ class GDriveAPIUploader(_BaseUploader):
             raise ValueError(f"Invalid remote file path (missing filename): {remote_path!r}")
 
         max_attempts = max(1, int(self.cfg.rclone.retries))
+        max_rate_limit_hits = max(8, max_attempts * 2)
         attempts_used = 0
+        rate_limit_hits = 0
         last_err: Exception | None = None
 
         parent_id = self._resolve_folder(folder_parts, create=True)
@@ -1455,6 +1457,38 @@ class GDriveAPIUploader(_BaseUploader):
                         last_err = exc
                     finally:
                         self._close_response(resp)
+
+                    # Handle Drive API rate-limit (HTTP 429 or 403 rateLimitExceeded) without
+                    # burning extra quota on a Range status probe (rejected pre-body at gateway).
+                    is_rate_limit = isinstance(last_err, _HttpStatusError) and (
+                        last_err.status_code == 429
+                        or _is_rate_limit_403(last_err.status_code, str(last_err))
+                    )
+                    if is_rate_limit:
+                        rate_limit_hits += 1
+                        if rate_limit_hits > max_rate_limit_hits:
+                            raise RuntimeError(
+                                f"Drive upload exhausted {max_rate_limit_hits} rate-limit retries "
+                                f"for {remote_path}: {last_err}"
+                            ) from last_err
+                        ra = (
+                            last_err.retry_after if isinstance(last_err, _HttpStatusError) else None
+                        )
+                        delay = self._backoff_delay(rate_limit_hits, retry_after=ra)
+                        if float(self.cfg.rclone.rcat_backoff_base_sec) >= 0.5:
+                            delay = max(delay, min(60.0, 5.0 * (2 ** min(rate_limit_hits - 1, 3))))
+                        logger.warning(
+                            "Drive API rate-limited on %s (%s); sleeping %.1fs and retrying "
+                            "offset %d (rate-limit retry %d/%d)...",
+                            remote_path,
+                            last_err,
+                            delay,
+                            offset,
+                            rate_limit_hits,
+                            max_rate_limit_hits,
+                        )
+                        self._sleep(delay)
+                        continue
 
                     # Recover chunk failure by querying actual received byte offset
                     attempts_used += 1

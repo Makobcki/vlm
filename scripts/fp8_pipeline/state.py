@@ -64,7 +64,22 @@ class PipelineStateDB:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._completed_512: set[str] = set()
+        self._completed_1024: set[str] = set()
         self._init_schema()
+        self._load_completed_cache()
+
+    def _load_completed_cache(self) -> None:
+        """Load committed sample UIDs into in-memory sets for O(1) lock-free deduplication."""
+        with self._lock:
+            cur = self._conn.execute("SELECT sample_uid, has_512, has_1024 FROM processed_samples")
+            c512 = self._completed_512
+            c1024 = self._completed_1024
+            for uid, h512, h1024 in cur:
+                if h512:
+                    c512.add(uid)
+                if h1024:
+                    c1024.add(uid)
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -151,16 +166,9 @@ class PipelineStateDB:
 
     def is_sample_complete(self, sample_uid: str, require_1024: bool = False) -> bool:
         """Return True if a sample is already committed for the required resolution(s)."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT has_512, has_1024 FROM processed_samples WHERE sample_uid = ?",
-                (sample_uid,),
-            ).fetchone()
-        if row is None:
-            return False
         if require_1024:
-            return bool(row["has_512"]) and bool(row["has_1024"])
-        return bool(row["has_512"])
+            return (sample_uid in self._completed_512) and (sample_uid in self._completed_1024)
+        return sample_uid in self._completed_512
 
     def get_source_counts(self, pool: str) -> dict[str, int]:
         """Return committed sample counts per source for a given pool."""
@@ -369,40 +377,58 @@ class PipelineStateDB:
                 (day, total_uploaded),
             )
 
+            upsert_rows: list[tuple[str, str, str, str, int, int, str]] = []
+            counter_deltas: dict[tuple[str, str], int] = {}
+            new_512_uids: list[str] = []
+            new_1024_uids: list[str] = []
+            seen_in_batch_512: set[str] = set()
+            seen_in_batch_1024: set[str] = set()
+
             for uid, orig_id, source, s_pool in sample_records:
-                prev = self._conn.execute(
-                    "SELECT has_512, has_1024 FROM processed_samples WHERE sample_uid = ?",
-                    (uid,),
-                ).fetchone()
-                prev_512 = bool(prev["has_512"]) if prev else False
-                prev_1024 = bool(prev["has_1024"]) if prev else False
+                prev_512 = (uid in self._completed_512) or (uid in seen_in_batch_512)
+                prev_1024 = (uid in self._completed_1024) or (uid in seen_in_batch_1024)
                 new_512 = prev_512 or is_512
                 new_1024 = prev_1024 or is_1024
 
-                self._conn.execute(
+                if new_512 and not prev_512:
+                    seen_in_batch_512.add(uid)
+                    new_512_uids.append(uid)
+                if new_1024 and not prev_1024:
+                    seen_in_batch_1024.add(uid)
+                    new_1024_uids.append(uid)
+
+                upsert_rows.append((uid, orig_id, source, s_pool, int(new_512), int(new_1024), now))
+
+                was_done = prev_512 and (prev_1024 if s_pool == "golden" else True)
+                now_done = new_512 and (new_1024 if s_pool == "golden" else True)
+                if now_done and not was_done:
+                    key = (s_pool, source)
+                    counter_deltas[key] = counter_deltas.get(key, 0) + 1
+
+            if upsert_rows:
+                self._conn.executemany(
                     """
                     INSERT INTO processed_samples
                     (sample_uid, orig_id, source, pool, has_512, has_1024, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(sample_uid) DO UPDATE SET
-                        has_512 = excluded.has_512,
-                        has_1024 = excluded.has_1024,
+                        has_512 = MAX(processed_samples.has_512, excluded.has_512),
+                        has_1024 = MAX(processed_samples.has_1024, excluded.has_1024),
                         updated_at = excluded.updated_at
                     """,
-                    (uid, orig_id, source, s_pool, int(new_512), int(new_1024), now),
+                    upsert_rows,
                 )
 
-                was_done = prev_512 and (prev_1024 if s_pool == "golden" else True)
-                now_done = new_512 and (new_1024 if s_pool == "golden" else True)
-                if now_done and not was_done:
-                    self._conn.execute(
-                        """
-                        INSERT INTO source_counters (pool, source, count)
-                        VALUES (?, ?, 1)
-                        ON CONFLICT(pool, source) DO UPDATE SET count = count + 1
-                        """,
-                        (s_pool, source),
-                    )
+            if counter_deltas:
+                self._conn.executemany(
+                    """
+                    INSERT INTO source_counters (pool, source, count)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(pool, source) DO UPDATE SET
+                        count = source_counters.count + excluded.count
+                    """,
+                    [(s_pool, source, delta) for (s_pool, source), delta in counter_deltas.items()],
+                )
 
             if completed_archives:
                 grouped: dict[tuple[str, str], list[str]] = {}
@@ -410,6 +436,12 @@ class PipelineStateDB:
                     grouped.setdefault((c_pool, c_source), []).append(c_archive)
                 for (c_pool, c_source), names in grouped.items():
                     self._upsert_completed_archives_unlocked(c_pool, c_source, names)
+
+            # Update in-memory sets after transaction succeeds (inside lock, before release).
+            if new_512_uids:
+                self._completed_512.update(new_512_uids)
+            if new_1024_uids:
+                self._completed_1024.update(new_1024_uids)
 
 
 def build_metadata_parquet_bytes(rows: list[dict[str, Any]]) -> bytes:

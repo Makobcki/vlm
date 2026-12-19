@@ -196,11 +196,13 @@ runtime:
   max_buffered_rgb_items: 576
   prefetch_queue_size: 512
   prefetch_per_source: 64
-  decode_workers: 8
-  danbooru_stream_workers: 4
-  upload_workers: 4
+  decode_workers: 12
+  danbooru_stream_workers: 6
+  upload_workers: 2
   # Run GPU encoders in a dedicated spawn process (zero GIL contention from I/O/decode/pack threads)
   isolate_gpu_process: true
+  # Bicubic with reducing_gap=2.0 is ~25% faster on CPU than Lanczos while avoiding ringing on anime
+  resize_resample: "bicubic"
   shuffle_seed: 42
   flush_tail_on_shutdown: false
 
@@ -221,8 +223,9 @@ http_stream:
 
 rclone:
   backend: "gdrive_api"
-  gdrive_chunk_mb: 64
-  retries: 5
+  # 256 MiB chunks -> only 2 PUT calls per 480 MB shard (cuts Drive API QPM by ~3x)
+  gdrive_chunk_mb: 256
+  retries: 8
   low_level_retries: 10
   rcat_backoff_base_sec: 2.0
   verify_remote_size: true

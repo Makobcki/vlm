@@ -134,7 +134,8 @@ def format_booru_prompt(
     # Binary search maximum number of shuffled general tags that fit with head + tail intact
     base_no_mid = _join(head_parts, [], tail_parts)
     if count_tokens(base_no_mid) <= max_tokens:
-        lo, hi = 0, len(other_general)
+        # Each comma-separated tag consumes at least 1 token, bounding the upper search limit.
+        lo, hi = 0, min(len(other_general), max_tokens)
         best = 0
         while lo <= hi:
             mid_n = (lo + hi) // 2

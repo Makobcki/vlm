@@ -119,8 +119,9 @@ def smart_crop_resize(
     target_h: int,
     target_w: int,
     portrait_y_offset: float = 0.28,
+    resample: str = "lanczos",
 ) -> np.ndarray:
-    """Aspect-preserving smart crop and Lanczos downscale with strict no-upscale enforcement.
+    """Aspect-preserving smart crop and downscale with strict no-upscale enforcement.
 
     For vertical portraits (tall image vertical crop, or target_h > target_w),
     the vertical crop anchor is shifted upward (y_offset ~ 0.25-0.33 instead of 0.50) to preserve
@@ -131,6 +132,7 @@ def smart_crop_resize(
         target_h: Target bucket height (divisible by 32).
         target_w: Target bucket width (divisible by 32).
         portrait_y_offset: Vertical anchor ratio in [0.0, 0.5] for portrait crops (default 0.28).
+        resample: Downscale filter: ``"lanczos"`` (default) or ``"bicubic"`` (~25% faster on CPU).
 
     Returns:
         Contiguous uint8 RGB numpy array of shape [target_h, target_w, 3].
@@ -168,12 +170,19 @@ def smart_crop_resize(
     elif (box[2] - box[0], box[3] - box[1]) == (target_w, target_h):
         cropped = img.crop(box)
     else:
-        # Single-pass crop + Lanczos downscale (avoids intermediate crop bitmap allocation)
+        resample_norm = str(resample).strip().lower()
+        if resample_norm == "bicubic":
+            pil_filter = Image.Resampling.BICUBIC
+            reducing_gap = 2.0
+        else:
+            pil_filter = Image.Resampling.LANCZOS
+            reducing_gap = 3.0
+        # Single-pass crop + downscale (avoids intermediate crop bitmap allocation)
         cropped = img.resize(
             (target_w, target_h),
-            Image.Resampling.LANCZOS,
+            pil_filter,
             box=box,
-            reducing_gap=3.0,
+            reducing_gap=reducing_gap,
         )
     return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
 

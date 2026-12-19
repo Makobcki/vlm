@@ -2401,8 +2401,8 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.batch_size_1024 == 12
     assert cfg_a100.runtime.prefetch_queue_size == 512
     assert cfg_a100.runtime.prefetch_per_source == 64
-    assert cfg_a100.runtime.decode_workers == 8
-    assert cfg_a100.runtime.danbooru_stream_workers == 4
+    assert cfg_a100.runtime.decode_workers == 12
+    assert cfg_a100.runtime.danbooru_stream_workers == 6
     assert cfg_a100.runtime.max_buffered_rgb_items == 576
     assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480
@@ -2417,10 +2417,12 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_l4.runtime.qwen_compile_mode == "default"
     assert cfg_l4.runtime.isolate_gpu_process is True
     assert cfg_a100.runtime.cudnn_benchmark is True
-    assert cfg_a100.runtime.upload_workers == 4
+    assert cfg_a100.runtime.upload_workers == 2
     assert cfg_a100.runtime.isolate_gpu_process is True
+    assert cfg_a100.runtime.resize_resample == "bicubic"
     assert cfg_a100.http_stream.chunk_size_bytes == 1_048_576
-    assert cfg_a100.rclone.gdrive_chunk_mb == 64
+    assert cfg_a100.rclone.gdrive_chunk_mb == 256
+    assert cfg_a100.rclone.retries == 8
     assert cfg_a100.state_sync.enabled is True
     assert cfg_a100.state_sync.push_every_n_shards == 15
     assert cfg_a100.state_sync.push_every_sec == 600.0
@@ -3712,7 +3714,7 @@ def test_defer_decode_jpeg_draft_header_rejects_and_lazy_background_pack(
     cfg.env.state_dir = tmp_path / "lazy_pack_state"
     cfg.runtime.upload_workers = 2
     uploader = GDriveAPIUploader(cfg, local_only=True)
-    assert uploader.chunk_size == 64 * 1024 * 1024
+    assert uploader.chunk_size == 256 * 1024 * 1024
 
     pack_threads: list[int] = []
     orig_pack = orchestrator_mod.pack_samples_to_bytesio
@@ -4058,3 +4060,94 @@ def test_process_isolated_gpu_encoder_shm_double_buffer_and_pipeline(tmp_path: P
         with pytest.raises(FileNotFoundError):
             shm_check = shared_memory.SharedMemory(name=name)
             shm_check.close()
+
+
+def test_gdrive_rate_limit_403_no_status_probe_and_state_db_cache(tmp_path: Path) -> None:
+    """Verify 403 rateLimitExceeded skips status probe, StateDB cache, and bicubic resize."""
+    # 1. GDrive 403 rateLimitExceeded recovers across 4 hits without wasting quota on status probes
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+    srv = _FakeDriveServer()
+    sleeps: list[float] = []
+    injected_403 = 0
+    status_probes = 0
+
+    def _rate_limit_hook(method: str, url: str, kwargs: dict[str, Any], _s: Any) -> Any:
+        nonlocal injected_403, status_probes
+        if method == "PUT" and "/upload/session/" in url:
+            cr = kwargs.get("headers", {}).get("Content-Range", "")
+            if cr.startswith("bytes */"):
+                status_probes += 1
+                return None
+            if injected_403 < 4:
+                injected_403 += 1
+                return _FakeResponse(
+                    403,
+                    text='{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}',
+                )
+        return None
+
+    srv.hook = _rate_limit_hook
+    up = GDriveAPIUploader(
+        cfg,
+        session_factory=lambda: srv,
+        sleep_fn=sleeps.append,
+        chunk_size=256 * 1024,
+    )
+    payload = os.urandom(300_000)
+    remote = up.remote_shard_path("base_512px_000099.tar", 512)
+    assert up.upload_bytes(io.BytesIO(payload), remote) == len(payload)
+    assert injected_403 == 4
+    assert status_probes == 0
+    assert len(sleeps) == 4
+    assert up.cat_bytes(remote) == payload
+
+    # 2. StateDB in-memory completion cache stays exact across 512 -> 1024 upgrades and reopen
+    db_path = tmp_path / "cache_state.db"
+    with PipelineStateDB(db_path) as db:
+        db.commit_uploaded_shard(
+            shard_name="golden_512px_000000.tar",
+            pool="golden",
+            resolution_tier=512,
+            remote_path="r/512.tar",
+            metadata_remote_path="r/m0.parquet",
+            num_samples=2,
+            size_bytes=100,
+            metadata_size_bytes=20,
+            sha256="a" * 64,
+            sample_records=[
+                ("golden:src:1", "1", "src", "golden"),
+                ("golden:src:2", "2", "src", "golden"),
+            ],
+        )
+        assert db.is_sample_complete("golden:src:1", require_1024=False) is True
+        assert db.is_sample_complete("golden:src:1", require_1024=True) is False
+        assert db.get_source_counts("golden") == {}
+
+        db.commit_uploaded_shard(
+            shard_name="golden_1024px_000000.tar",
+            pool="golden",
+            resolution_tier=1024,
+            remote_path="r/1024.tar",
+            metadata_remote_path="r/m1.parquet",
+            num_samples=2,
+            size_bytes=200,
+            metadata_size_bytes=20,
+            sha256="b" * 64,
+            sample_records=[
+                ("golden:src:1", "1", "src", "golden"),
+                ("golden:src:2", "2", "src", "golden"),
+            ],
+        )
+        assert db.is_sample_complete("golden:src:1", require_1024=True) is True
+        assert db.get_source_counts("golden") == {"src": 2}
+
+    with PipelineStateDB(db_path) as db_reopened:
+        assert db_reopened.is_sample_complete("golden:src:2", require_1024=True) is True
+        assert db_reopened.is_sample_complete("golden:src:missing") is False
+
+    # 3. smart_crop_resize bicubic mode produces valid contiguous uint8 output
+    im = Image.new("RGB", (1024, 768), (10, 20, 30))
+    arr_bi = smart_crop_resize(im, 448, 608, resample="bicubic")
+    assert arr_bi.shape == (448, 608, 3) and arr_bi.dtype == np.uint8

@@ -179,12 +179,14 @@ class _PrefetchProducer:
         tokenizer_factory: Callable[[], Any] | None = None,
         stream_stop_event: threading.Event | None = None,
         max_aspect_ratio: float = 2.5,
+        resize_resample: str = "lanczos",
     ) -> None:
         self._stream = stream
         self._state_db = state_db
         self._resolutions = list(resolutions)
         self._min_short_side = max(self._resolutions) if self._resolutions else 0
         self._max_aspect_ratio = float(max_aspect_ratio)
+        self._resize_resample = str(resize_resample)
         self._require_1024 = require_1024
         self._max_l512 = max_l512
         self._max_l1024 = max_l1024
@@ -323,6 +325,7 @@ class _PrefetchProducer:
                         target_h=bh,
                         target_w=bw,
                         portrait_y_offset=self._portrait_y_offset,
+                        resample=self._resize_resample,
                     )
                     prompt = cap_1024 if (res == 1024 and cap_1024) else cap_512
                     l_max = self._max_l1024 if res == 1024 else self._max_l512
@@ -1290,6 +1293,7 @@ def run_streaming_pipeline(
                             tokenizer_factory=tok_factory,
                             stream_stop_event=pool_stop_event,
                             max_aspect_ratio=cfg.filters.max_aspect_ratio,
+                            resize_resample=cfg.runtime.resize_resample,
                         )
 
                         def _get_target_bs(res_tier: int) -> int:

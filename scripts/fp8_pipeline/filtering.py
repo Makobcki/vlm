@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from collections import Counter, defaultdict
@@ -83,11 +84,65 @@ def is_simple_background(tags: set[str], simple_bg_tags: set[str]) -> bool:
     return bool(tags.intersection(simple_bg_tags))
 
 
+@dataclass
+class BooruGlobalStats:
+    """Global artist/character vocabulary and per-year ranking quantiles across a full index.
+
+    Computed once over ``danbooru_index_<pool>.parquet`` so streaming per-bucket slices keeps
+    100% of valid posts inside each opened ``.tar`` without losing global tag frequencies or
+    per-year percentile calibration.
+    """
+
+    keep_artists: set[str]
+    keep_characters: set[str]
+    year_quantiles: dict[int, list[float]]
+    total_clean_rows: int = 0
+
+
+def lookup_global_percentile(
+    year_quantiles: dict[int, list[float]],
+    year: int,
+    ranking_metric: float,
+) -> float | None:
+    """Look up approximate percentile rank in ``[0.0, 1.0]`` from sorted per-year quantiles."""
+    q = year_quantiles.get(year)
+    if not q:
+        return None
+    n = len(q)
+    if n == 1:
+        return 1.0
+    lo = bisect.bisect_left(q, ranking_metric)
+    hi = bisect.bisect_right(q, ranking_metric) - 1
+    if lo >= n:
+        return 1.0
+    if hi < 0:
+        return 0.0
+    if hi < lo:
+        return (lo - 0.5) / (n - 1)
+    return ((lo + hi) * 0.5) / (n - 1)
+
+
+def _quality_tag_for_percentile(pct: float, filter_cfg: FilterConfig) -> str:
+    """Map a within-year percentile to its canonical quality tag."""
+    if pct >= filter_cfg.masterpiece_min:
+        return "masterpiece"
+    if pct >= filter_cfg.best_quality_min:
+        return "best quality"
+    if pct <= filter_cfg.low_quality_max:
+        return "low quality"
+    return ""
+
+
 def assign_per_year_percentiles_and_quality(
     records: list[BooruRecord],
     filter_cfg: FilterConfig,
+    year_quantiles: dict[int, list[float]] | None = None,
 ) -> list[BooruRecord]:
     """Compute within-year fav_count/score percentiles and assign quality tags.
+
+    When ``year_quantiles`` is supplied (computed globally over the full index), each record's
+    percentile is looked up against the global per-year distribution; any year missing from
+    ``year_quantiles`` falls back to within-batch sorting.
 
     Rules:
       - Top 10% (percentile >= 0.90) -> "masterpiece"
@@ -95,63 +150,83 @@ def assign_per_year_percentiles_and_quality(
       - Bottom 10% of tech-filter survivors (percentile <= 0.10) -> "low quality"
       - Remaining middle -> "" (no explicit quality tag)
     """
-    by_year: dict[int, list[BooruRecord]] = defaultdict(list)
-    for rec in records:
-        by_year[rec.year].append(rec)
+    fallback_by_year: dict[int, list[BooruRecord]] = defaultdict(list)
+    if year_quantiles is not None:
+        for rec in records:
+            pct = lookup_global_percentile(year_quantiles, rec.year, rec.ranking_metric)
+            if pct is None:
+                fallback_by_year[rec.year].append(rec)
+            else:
+                rec.percentile = pct
+                rec.quality_tag = _quality_tag_for_percentile(pct, filter_cfg)
+    else:
+        for rec in records:
+            fallback_by_year[rec.year].append(rec)
 
-    for _year, group in by_year.items():
+    for _year, group in fallback_by_year.items():
         group.sort(key=lambda r: (r.ranking_metric, r.post_id))
         n = len(group)
         denom = max(1, n - 1)
         for idx, rec in enumerate(group):
             pct = 1.0 if n == 1 else (idx / denom)
             rec.percentile = pct
-            if pct >= filter_cfg.masterpiece_min:
-                rec.quality_tag = "masterpiece"
-            elif pct >= filter_cfg.best_quality_min:
-                rec.quality_tag = "best quality"
-            elif pct <= filter_cfg.low_quality_max:
-                rec.quality_tag = "low quality"
-            else:
-                rec.quality_tag = ""
+            rec.quality_tag = _quality_tag_for_percentile(pct, filter_cfg)
     return records
 
 
 def prune_rare_artist_and_character_tags(
     records: list[BooruRecord],
     min_freq: int = 25,
+    keep_artists: set[str] | None = None,
+    keep_characters: set[str] | None = None,
 ) -> tuple[list[BooruRecord], dict[str, int]]:
-    """Strip artist and character tags occurring fewer than `min_freq` times in the selection.
+    """Strip artist and character tags occurring fewer than `min_freq` times.
+
+    When ``keep_artists`` / ``keep_characters`` are provided (from global index counts),
+    filtering uses those global vocabularies instead of recounting only the local batch.
 
     Args:
         records: Filtered BooruRecord list.
-        min_freq: Minimum occurrence frequency (default 25).
+        min_freq: Minimum occurrence frequency (default 25) when counting locally.
+        keep_artists: Optional precomputed global set of allowed artist tags.
+        keep_characters: Optional precomputed global set of allowed character tags.
 
     Returns:
         Tuple of (updated records, summary stats dict).
     """
-    artist_counts: Counter[str] = Counter()
-    char_counts: Counter[str] = Counter()
-    for rec in records:
-        artist_counts.update(rec.tags_artist)
-        char_counts.update(rec.tags_character)
+    if keep_artists is None:
+        artist_counts: Counter[str] = Counter()
+        for rec in records:
+            artist_counts.update(rec.tags_artist)
+        eff_keep_artists = {t for t, c in artist_counts.items() if c >= min_freq}
+    else:
+        eff_keep_artists = keep_artists
 
-    keep_artists = {t for t, c in artist_counts.items() if c >= min_freq}
-    keep_chars = {t for t, c in char_counts.items() if c >= min_freq}
+    if keep_characters is None:
+        char_counts: Counter[str] = Counter()
+        for rec in records:
+            char_counts.update(rec.tags_character)
+        eff_keep_chars = {t for t, c in char_counts.items() if c >= min_freq}
+    else:
+        eff_keep_chars = keep_characters
 
     removed_artist_occ = 0
     removed_char_occ = 0
+    seen_artists_kept: set[str] = set()
+    seen_chars_kept: set[str] = set()
     for rec in records:
         orig_a = len(rec.tags_artist)
         orig_c = len(rec.tags_character)
-        rec.tags_artist = [t for t in rec.tags_artist if t in keep_artists]
-        rec.tags_character = [t for t in rec.tags_character if t in keep_chars]
+        rec.tags_artist = [t for t in rec.tags_artist if t in eff_keep_artists]
+        rec.tags_character = [t for t in rec.tags_character if t in eff_keep_chars]
         removed_artist_occ += orig_a - len(rec.tags_artist)
         removed_char_occ += orig_c - len(rec.tags_character)
+        seen_artists_kept.update(rec.tags_artist)
+        seen_chars_kept.update(rec.tags_character)
 
     stats = {
-        "unique_artists_kept": len(keep_artists),
-        "unique_characters_kept": len(keep_chars),
+        "unique_artists_kept": len(seen_artists_kept),
+        "unique_characters_kept": len(seen_chars_kept),
         "removed_artist_occurrences": removed_artist_occ,
         "removed_character_occurrences": removed_char_occ,
     }
@@ -166,6 +241,7 @@ def filter_booru_records(
     min_percentile: float = 0.0,
     target_count: int | None = None,
     seed: int = 42,
+    global_stats: BooruGlobalStats | None = None,
 ) -> tuple[list[BooruRecord], dict[str, Any]]:
     """Apply uncensored technical filtering, per-year percentiles, simple-bg cap, and tag pruning.
 
@@ -204,8 +280,12 @@ def filter_booru_records(
 
         survivors.append(rec)
 
-    # Assign per-year percentiles & quality tags across all tech-clean survivors
-    assign_per_year_percentiles_and_quality(survivors, filter_cfg)
+    # Assign per-year percentiles & quality tags (global quantiles when available)
+    assign_per_year_percentiles_and_quality(
+        survivors,
+        filter_cfg,
+        year_quantiles=global_stats.year_quantiles if global_stats is not None else None,
+    )
 
     if min_percentile > 0.0:
         survivors = [r for r in survivors if r.percentile >= min_percentile]
@@ -264,7 +344,10 @@ def filter_booru_records(
     rng.shuffle(selected)
 
     selected, prune_stats = prune_rare_artist_and_character_tags(
-        selected, min_freq=filter_cfg.min_artist_character_freq
+        selected,
+        min_freq=filter_cfg.min_artist_character_freq,
+        keep_artists=global_stats.keep_artists if global_stats is not None else None,
+        keep_characters=global_stats.keep_characters if global_stats is not None else None,
     )
 
     rating_dist = Counter(r.rating for r in selected)

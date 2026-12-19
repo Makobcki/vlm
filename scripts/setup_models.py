@@ -52,6 +52,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
     manifest = setup_and_cache_models(cfg, download=not args.check_only)
     print(json.dumps(manifest.to_dict(), indent=2))

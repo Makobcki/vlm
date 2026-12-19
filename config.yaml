@@ -180,13 +180,17 @@ runtime:
   batch_size_1024: 2
   vae_channels_last: true
   compile_vae: true
-  # Bounded in-memory shard accumulation (256-512 MB per shard, Queue(maxsize=1) double buffer)
+  compile_dino: false
+  cudnn_benchmark: false
+  qwen_quantization: "torchao_int8_wo"
+  # Bounded in-memory shard accumulation (256-512 MB per shard, Queue(maxsize=upload_workers))
   shard_min_mb: 256
   shard_max_mb: 512
   max_buffered_rgb_items: 64
   prefetch_queue_size: 64
   prefetch_per_source: 0
   decode_workers: 2
+  upload_workers: 1
   shuffle_seed: 42
   flush_tail_on_shutdown: false
 
@@ -194,6 +198,8 @@ state_sync:
   enabled: false
   remote_state_subdir: "state"
   snapshot_filename: "state.snapshot.db"
+  push_every_n_shards: 15
+  push_every_sec: 600
 
 http_stream:
   chunk_size_bytes: 131072

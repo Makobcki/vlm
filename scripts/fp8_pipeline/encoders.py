@@ -5,6 +5,8 @@ from __future__ import annotations
 import gc
 import logging
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -143,29 +145,37 @@ def extract_dinov3_spatial_patches(
 
 
 def _apply_weight_only_quant(model: torch.nn.Module, mode: str, device: str) -> str:
-    """Apply torchao weight-only INT8/FP8 to Linear layers while keeping embed_tokens intact."""
+    """Apply torchao weight-only INT8/FP8 to Linear layers while keeping embed_tokens intact.
+
+    Supports ``"torchao_int8_wo"`` (or ``"int8"``), ``"torchao_fp8_wo"`` (or ``"fp8"``),
+    and ``"none"`` (pure BF16 with zero dequantization overhead).
+    """
     mode_norm = mode.strip().lower()
     if mode_norm in ("none", "bf16", "off"):
-        return "bf16"
+        return "none"
     if device != "cuda":
         return "cpu"
 
     try:
         from torchao.quantization import Float8WeightOnlyConfig, Int8WeightOnlyConfig, quantize_
 
-        if mode_norm == "fp8":
+        if mode_norm in ("fp8", "torchao_fp8_wo"):
             quantize_(model, Float8WeightOnlyConfig())
             return "torchao_fp8_wo"
-        if mode_norm == "int8":
+        if mode_norm in ("int8", "torchao_int8_wo"):
             quantize_(model, Int8WeightOnlyConfig())
             return "torchao_int8_wo"
+        logger.warning(
+            "Unknown Qwen quantization mode %r; falling back to pure BF16 ('none').",
+            mode,
+        )
     except Exception as exc:
         logger.warning(
             "torchao weight-only quantization (%s) failed: %s; falling back to BF16.",
             mode_norm,
             exc,
         )
-    return "bf16"
+    return "none"
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -213,16 +223,19 @@ class UnifiedFP8Encoder:
         self.save_dino_1024 = cfg.runtime.save_dino_1024
         self.vae_channels_last = bool(cfg.runtime.vae_channels_last and self.device == "cuda")
         self.vae_compiled = False
+        self.dino_compiled = False
+        self._timing_batches_logged = 0
+        self.last_batch_timing_ms: dict[str, Any] | None = None
 
         txt_cfg = cfg.raw.get("models", {}).get("text_encoder", {})
         self.hidden_idx = int(txt_cfg.get("hidden_state_index", -2))
         self.d_txt_expected = int(txt_cfg.get("expected_hidden_size", 1024))
-        quant_mode = str(txt_cfg.get("weight_only_quant", "int8"))
+        quant_mode = cfg.runtime.qwen_quantization
 
         if self.device == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.benchmark = bool(cfg.runtime.cudnn_benchmark)
             torch.cuda.reset_peak_memory_stats()
 
         # 1. FLUX.2 VAE (BF16): strip decoder & post_quant_conv BEFORE moving to GPU
@@ -246,18 +259,15 @@ class UnifiedFP8Encoder:
         if cfg.runtime.compile_vae and self.device == "cuda":
             try:
                 # Static shapes per AR bucket (8 buckets x 2 tiers -> cache_size_limit=32).
-                # Explicitly disable coordinate_descent_tuning/max_autotune so compilation takes
-                # seconds instead of multi-minute per-kernel Triton searches.
+                # Use mode="default" (never max_autotune) to avoid `Not enough SMs` warnings
+                # and multi-minute Triton autotune searches.
                 torch._dynamo.config.cache_size_limit = max(
                     32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
                 )
                 self._vae_encoder_compiled = torch.compile(
                     self._vae_encoder_eager,
+                    mode="default",
                     dynamic=False,
-                    options={
-                        "coordinate_descent_tuning": False,
-                        "max_autotune": False,
-                    },
                 )
                 self.vae_compiled = True
             except Exception as exc:
@@ -272,6 +282,36 @@ class UnifiedFP8Encoder:
         self.dino_model, self.dino_backend, self.dino_num_prefix = load_dinov3_small(
             manifest, self.device
         )
+        self._dino_fn_eager: Callable[[torch.Tensor], torch.Tensor] = (
+            self.dino_model.forward_features
+            if self.dino_backend == "timm"
+            else (lambda x: self.dino_model(pixel_values=x).last_hidden_state)
+        )
+        self._dino_fn_compiled: Callable[[torch.Tensor], torch.Tensor] | None = None
+        if cfg.runtime.compile_dino and self.device == "cuda":
+            try:
+                torch._dynamo.config.cache_size_limit = max(
+                    32, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+                )
+                if self.dino_backend == "timm":
+                    self._dino_fn_compiled = torch.compile(
+                        self.dino_model.forward_features,
+                        mode="default",
+                        dynamic=False,
+                    )
+                else:
+                    compiled_dino_mod = torch.compile(
+                        self.dino_model,
+                        mode="default",
+                        dynamic=False,
+                    )
+                    self._dino_fn_compiled = lambda x, _m=compiled_dino_mod: (
+                        _m(pixel_values=x).last_hidden_state
+                    )
+                self.dino_compiled = True
+            except Exception as exc:
+                logger.warning("torch.compile(dino) failed (%s); using eager mode.", exc)
+
         self._pca_mean_bf16 = pca.mean.to(device=self.device, dtype=torch.bfloat16)
         self._pca_comp_t_bf16 = pca.components.to(device=self.device, dtype=torch.bfloat16).t()
         self._dino_mean = torch.tensor(
@@ -281,7 +321,7 @@ class UnifiedFP8Encoder:
             [0.229, 0.224, 0.225], device=self.device, dtype=torch.float32
         ).view(1, 3, 1, 1)
 
-        # 3. Qwen3.5-0.8B (language_model only, torchao INT8/FP8, padding_side=right)
+        # 3. Qwen3.5-0.8B (language_model only, optional torchao INT8/FP8 or pure BF16)
         self._tokenizer_dir = manifest.text_encoder.local_dir
         self._tokenizer_lock = threading.Lock()
         self.tokenizer = AutoTokenizer.from_pretrained(self._tokenizer_dir)
@@ -305,10 +345,13 @@ class UnifiedFP8Encoder:
         loaded_gb = self.peak_vram_gb()
         logger.info(
             "UnifiedFP8Encoder ready on %s (vae_channels_last=%s, vae_compiled=%s, "
-            "Qwen quant=%s, save_dino_1024=%s, resident/peak VRAM=%.2f GB, limit=%.2f GB)",
+            "dino_compiled=%s, cudnn_benchmark=%s, Qwen quant=%s, save_dino_1024=%s, "
+            "resident/peak VRAM=%.2f GB, limit=%.2f GB)",
             self.device,
             self.vae_channels_last,
             self.vae_compiled,
+            self.dino_compiled,
+            bool(cfg.runtime.cudnn_benchmark and self.device == "cuda"),
             self.text_quant_mode,
             self.save_dino_1024,
             loaded_gb,
@@ -340,7 +383,11 @@ class UnifiedFP8Encoder:
         """Release all three encoders from GPU cleanly."""
         for attr in (
             "vae",
+            "_vae_encoder_eager",
+            "_vae_encoder_compiled",
             "dino_model",
+            "_dino_fn_eager",
+            "_dino_fn_compiled",
             "lm",
             "tokenizer",
             "_bn_mean",
@@ -373,6 +420,19 @@ class UnifiedFP8Encoder:
         h16, w16 = h // 16, w // 16
         n_patches = h16 * w16
 
+        logged_cnt = int(getattr(self, "_timing_batches_logged", 0))
+        any_compiled = bool(
+            getattr(self, "_vae_encoder_compiled", None) is not None
+            or getattr(self, "_dino_fn_compiled", None) is not None
+        )
+        max_timing_logs = 2 if any_compiled else 1
+        do_timing = logged_cnt < max_timing_logs
+        cuda_sync = do_timing and self.device == "cuda" and torch.cuda.is_available()
+        vae_ms = 0.0
+        dino_ms = 0.0
+        qwen_ms = 0.0
+        using_dino_compiled = False
+
         with torch.inference_mode():
             # Upload uint8 RGB once and reuse for VAE + DINOv3
             x_u8 = torch.from_numpy(np.ascontiguousarray(rgb_batch_u8)).to(
@@ -394,6 +454,10 @@ class UnifiedFP8Encoder:
                 self.vae.encoder = self._vae_encoder_compiled
             else:
                 self.vae.encoder = self._vae_encoder_eager
+
+            if cuda_sync:
+                torch.cuda.synchronize()
+            t_vae_0 = time.perf_counter() if do_timing else 0.0
 
             x_vae = x_f32.mul(1.0 / 127.5).sub_(1.0).to(torch.bfloat16)
             if self.vae_channels_last:
@@ -420,30 +484,68 @@ class UnifiedFP8Encoder:
             norm_lat = F.pixel_shuffle(normed_128, 2)  # [B, 32, H/8, W/8] float32
             del x_vae, raw_lat, patched, normed_128
 
+            if do_timing:
+                if cuda_sync:
+                    torch.cuda.synchronize()
+                vae_ms = (time.perf_counter() - t_vae_0) * 1000.0
+
             # 2) Optional DINOv3-Small (BF16) + GPU BF16 PCA -> NHWC [B, H/16, W/16, 64]
             dino_proj: torch.Tensor | None = None
             if encode_dino:
+                t_dino_0 = time.perf_counter() if do_timing else 0.0
                 x_dino = (
                     x_f32.mul(1.0 / 255.0)
                     .sub_(self._dino_mean)
                     .div_(self._dino_std)
                     .to(torch.bfloat16)
                 )
+                dino_compiled_fn = getattr(self, "_dino_fn_compiled", None)
+                dino_eager_fn = getattr(self, "_dino_fn_eager", None)
+                if dino_eager_fn is None:
+                    dino_eager_fn = (
+                        self.dino_model.forward_features
+                        if self.dino_backend == "timm"
+                        else (lambda x: self.dino_model(pixel_values=x).last_hidden_state)
+                    )
+                using_dino_compiled = dino_compiled_fn is not None and b == target_bs
+                active_dino_fn = dino_compiled_fn if using_dino_compiled else dino_eager_fn
+                try:
+                    feats = active_dino_fn(x_dino)
+                except Exception as exc:
+                    if not using_dino_compiled or _is_cuda_oom(exc):
+                        raise
+                    logger.warning(
+                        "Compiled DINOv3 encoder failed at runtime (%s: %s); "
+                        "permanently falling back to eager mode.",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._dino_fn_compiled = None
+                    self.dino_compiled = False
+                    using_dino_compiled = False
+                    if self.device == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    feats = dino_eager_fn(x_dino)
+
                 if self.dino_backend == "timm":
-                    feats = self.dino_model.forward_features(x_dino)
                     patch_toks = feats[:, self.dino_num_prefix : self.dino_num_prefix + n_patches]
                 else:
-                    d_out = self.dino_model(pixel_values=x_dino).last_hidden_state
-                    patch_toks = d_out[:, -n_patches:]
+                    patch_toks = feats[:, -n_patches:]
                 patch_toks = patch_toks.reshape(b, h16, w16, -1)
                 dino_proj = torch.matmul(patch_toks - self._pca_mean_bf16, self._pca_comp_t_bf16)
-                del x_dino, patch_toks
+                del x_dino, feats, patch_toks
+
+                if do_timing:
+                    if cuda_sync:
+                        torch.cuda.synchronize()
+                    dino_ms = (time.perf_counter() - t_dino_0) * 1000.0
 
             del x_f32
 
             # 3) Qwen3.5-0.8B (padding_side="right", boolean mask extraction, no lm_head)
             non_empty_idxs = [i for i, p in enumerate(prompts) if p]
             masked_texts: dict[int, torch.Tensor] = {}
+            t_qwen_0 = time.perf_counter() if do_timing else 0.0
             if non_empty_idxs:
                 sub_prompts = [prompts[i] for i in non_empty_idxs]
                 toks = self.tokenizer(
@@ -467,6 +569,39 @@ class UnifiedFP8Encoder:
                 for idx_pos, orig_i in enumerate(non_empty_idxs):
                     masked_texts[orig_i] = extracted[idx_pos]
                 del input_ids, attn_mask, out, hidden
+
+            if do_timing:
+                if cuda_sync:
+                    torch.cuda.synchronize()
+                qwen_ms = (time.perf_counter() - t_qwen_0) * 1000.0
+                total_ms = vae_ms + dino_ms + qwen_ms
+                self._timing_batches_logged = logged_cnt + 1
+                self.last_batch_timing_ms = {
+                    "batch_num": self._timing_batches_logged,
+                    "batch_size": b,
+                    "height": h,
+                    "width": w,
+                    "vae_ms": vae_ms,
+                    "dino_ms": dino_ms,
+                    "qwen_ms": qwen_ms,
+                    "total_ms": total_ms,
+                }
+                logger.info(
+                    "Encoder startup batch #%d timing (bs=%d, %dx%d, vae_compiled=%s, "
+                    "dino_compiled=%s): vae_ms=%.1f dino_ms=%.1f qwen_ms=%.1f "
+                    "total_ms=%.1f (%.1f img/s)",
+                    self._timing_batches_logged,
+                    b,
+                    h,
+                    w,
+                    using_compiled,
+                    using_dino_compiled,
+                    vae_ms,
+                    dino_ms,
+                    qwen_ms,
+                    total_ms,
+                    b / max(1e-6, total_ms / 1000.0),
+                )
 
             # Quantize outputs per sample to FP8
             items: list[EncodedBatchItem] = []

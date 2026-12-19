@@ -292,6 +292,7 @@ def run_validation(
 
         elapsed = max(1e-6, gpu_encode_sec)
         peak_vram_gb = encoder.peak_vram_gb()
+        encoder_timing_ms = getattr(encoder, "last_batch_timing_ms", None)
 
     # Compute CPU FP8 error metrics strictly outside GPU throughput timing
     for idx_counter, ((bh, bw), s, rgb, prompt, enc) in enumerate(raw_encoded_records):
@@ -438,6 +439,8 @@ def run_validation(
         "max_channel_mean_drift": max_ch_drift,
         "visual_grid_path": str(grid_path),
     }
+    if encoder_timing_ms:
+        report["encoder_timing_ms"] = encoder_timing_ms
     if stream_stats:
         report["stream_hit_rate"] = stream_stats
 
@@ -500,6 +503,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
     report = run_validation(
         cfg=cfg,

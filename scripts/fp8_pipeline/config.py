@@ -49,12 +49,17 @@ class RuntimeConfig:
     batch_size_1024: int = 2
     vae_channels_last: bool = True
     compile_vae: bool = True
+    compile_dino: bool = False
+    cudnn_benchmark: bool = False
+    qwen_quantization: str = "torchao_int8_wo"
     shard_min_mb: int = 256
+    shard_target_mb: int = 256
     shard_max_mb: int = 512
     max_buffered_rgb_items: int = 64
     prefetch_queue_size: int = 64
     prefetch_per_source: int = 0
     decode_workers: int = 2
+    upload_workers: int = 1
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
     save_dino_1024: bool = False
@@ -62,11 +67,13 @@ class RuntimeConfig:
 
 @dataclass
 class StateSyncConfig:
-    """Remote rclone sync & atomic backup settings for ephemeral environments (e.g. Colab)."""
+    """Remote sync & atomic backup settings for ephemeral environments (e.g. Colab)."""
 
     enabled: bool = False
     remote_state_subdir: str = "state"
     snapshot_filename: str = "state.snapshot.db"
+    push_every_n_shards: int = 15
+    push_every_sec: float = 600.0
 
 
 @dataclass
@@ -206,18 +213,50 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
 
     rt = raw.get("runtime", {})
     tc = raw.get("tensor_contract", {})
+    txt_sec = raw.get("models", {}).get("text_encoder", {})
+
+    raw_qwen_quant = (
+        rt.get("qwen_quantization")
+        if "qwen_quantization" in rt
+        else txt_sec.get("qwen_quantization", txt_sec.get("weight_only_quant", "torchao_int8_wo"))
+    )
+    qwen_quant_norm = str(raw_qwen_quant).strip().lower()
+    if qwen_quant_norm in ("torchao_int8_wo", "int8"):
+        qwen_quantization = "torchao_int8_wo"
+    elif qwen_quant_norm in ("torchao_fp8_wo", "fp8"):
+        qwen_quantization = "torchao_fp8_wo"
+    elif qwen_quant_norm in ("none", "bf16", "off"):
+        qwen_quantization = "none"
+    else:
+        raise ValueError(
+            f"Unsupported qwen_quantization '{raw_qwen_quant}'; "
+            "expected 'torchao_int8_wo' or 'none'."
+        )
+
+    if "shard_target_mb" in rt:
+        shard_target_mb = int(rt["shard_target_mb"])
+        shard_min_mb = int(rt["shard_min_mb"]) if "shard_min_mb" in rt else shard_target_mb
+    else:
+        shard_min_mb = int(rt.get("shard_min_mb", 256))
+        shard_target_mb = shard_min_mb
+
     runtime_cfg = RuntimeConfig(
         vram_ceiling_gb=float(rt.get("vram_ceiling_gb", 6.5)),
         batch_size_512=int(rt.get("batch_size_512", 8)),
         batch_size_1024=int(rt.get("batch_size_1024", 2)),
         vae_channels_last=bool(rt.get("vae_channels_last", True)),
         compile_vae=bool(rt.get("compile_vae", True)),
-        shard_min_mb=int(rt.get("shard_min_mb", 256)),
+        compile_dino=bool(rt.get("compile_dino", False)),
+        cudnn_benchmark=bool(rt.get("cudnn_benchmark", False)),
+        qwen_quantization=qwen_quantization,
+        shard_min_mb=shard_min_mb,
+        shard_target_mb=shard_target_mb,
         shard_max_mb=int(rt.get("shard_max_mb", 512)),
         max_buffered_rgb_items=int(rt.get("max_buffered_rgb_items", 64)),
         prefetch_queue_size=int(rt.get("prefetch_queue_size", 64)),
         prefetch_per_source=max(0, int(rt.get("prefetch_per_source", 0))),
         decode_workers=max(1, int(rt.get("decode_workers", 2))),
+        upload_workers=max(1, int(rt.get("upload_workers", 1))),
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
         save_dino_1024=bool(tc.get("save_dino_1024", False)),
@@ -275,6 +314,8 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         enabled=bool(ss.get("enabled", False)),
         remote_state_subdir=str(ss.get("remote_state_subdir", "state")),
         snapshot_filename=str(ss.get("snapshot_filename", "state.snapshot.db")),
+        push_every_n_shards=max(1, int(ss.get("push_every_n_shards", 15))),
+        push_every_sec=max(0.0, float(ss.get("push_every_sec", 600.0))),
     )
 
     return PipelineConfig(

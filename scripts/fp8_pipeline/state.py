@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -11,6 +12,16 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+_TRAILING_INDEX_RE = re.compile(r"(\d+)(?:\.[^./]+)?$")
+
+
+def _parse_trailing_index(name: str) -> int | None:
+    """Extract trailing numeric index from shard/part filenames (e.g. `..._000012.tar` -> 12)."""
+    base = name.rsplit("/", 1)[-1]
+    m = _TRAILING_INDEX_RE.search(base)
+    return int(m.group(1)) if m else None
+
 
 METADATA_SCHEMA = pa.schema(
     [
@@ -161,19 +172,37 @@ class PipelineStateDB:
         return {str(r["source"]): int(r["count"]) for r in rows}
 
     def next_shard_index(self, pool: str, resolution_tier: int) -> int:
-        """Return next unused shard numeric index for (pool, resolution_tier)."""
+        """Return next unused shard numeric index for (pool, resolution_tier).
+
+        Uses ``max(existing_indices) + 1`` rather than ``COUNT(*)`` alone so out-of-order
+        commits under parallel ``upload_workers`` never collide on resume.
+        """
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM shards WHERE pool = ? AND resolution_tier = ?",
+            rows = self._conn.execute(
+                "SELECT shard_name FROM shards WHERE pool = ? AND resolution_tier = ?",
                 (pool, resolution_tier),
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
+            ).fetchall()
+        max_idx = -1
+        for r in rows:
+            parsed = _parse_trailing_index(str(r["shard_name"]))
+            if parsed is not None and parsed > max_idx:
+                max_idx = parsed
+        return max(len(rows), max_idx + 1)
 
     def next_metadata_part_index(self) -> int:
-        """Return next global metadata part index (`part_<idx>.parquet`)."""
+        """Return next global metadata part index (`part_<idx>.parquet`).
+
+        Uses ``max(existing_part_indices) + 1`` rather than ``COUNT(*)`` alone so out-of-order
+        commits under parallel ``upload_workers`` never overwrite an existing part on resume.
+        """
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM shards").fetchone()
-        return int(row["cnt"]) if row else 0
+            rows = self._conn.execute("SELECT metadata_remote_path FROM shards").fetchall()
+        max_idx = -1
+        for r in rows:
+            parsed = _parse_trailing_index(str(r["metadata_remote_path"]))
+            if parsed is not None and parsed > max_idx:
+                max_idx = parsed
+        return max(len(rows), max_idx + 1)
 
     # ------------------------------------------------------------------
     # Daily upload quota accounting (<= 700 GB/day)

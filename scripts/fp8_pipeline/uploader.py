@@ -403,20 +403,42 @@ class _BaseUploader:
         meta_size = len(metadata_parquet_bytes)
         total_bytes = tar_size + meta_size
 
-        if not state_db.can_upload_today(total_bytes, self.cfg.rclone.daily_upload_limit_bytes):
-            used_gb = state_db.get_daily_uploaded_bytes() / (1024**3)
-            raise DailyUploadLimitReachedError(
-                f"Daily upload limit reached ({used_gb:.2f} GB used / "
-                f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
-                "Resume tomorrow — state.db holds the exact committed state."
-            )
+        quota_lock = getattr(self, "_quota_lock", None)
+        if quota_lock is not None:
+            with quota_lock:
+                reserved = int(getattr(self, "_reserved_upload_bytes", 0))
+                if not state_db.can_upload_today(
+                    reserved + total_bytes, self.cfg.rclone.daily_upload_limit_bytes
+                ):
+                    used_gb = (state_db.get_daily_uploaded_bytes() + reserved) / (1024**3)
+                    raise DailyUploadLimitReachedError(
+                        f"Daily upload limit reached ({used_gb:.2f} GB used/in-flight / "
+                        f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
+                        "Resume tomorrow — state.db holds the exact committed state."
+                    )
+                self._reserved_upload_bytes = reserved + total_bytes
+        else:
+            if not state_db.can_upload_today(total_bytes, self.cfg.rclone.daily_upload_limit_bytes):
+                used_gb = state_db.get_daily_uploaded_bytes() / (1024**3)
+                raise DailyUploadLimitReachedError(
+                    f"Daily upload limit reached ({used_gb:.2f} GB used / "
+                    f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
+                    "Resume tomorrow — state.db holds the exact committed state."
+                )
 
         remote_tar = self.remote_shard_path(shard_name, resolution_tier)
         remote_meta = self.remote_metadata_part_path(metadata_part_name)
 
-        self.upload_bytes(tar_buffer, remote_tar)
-        self.upload_bytes(metadata_parquet_bytes, remote_meta)
-        return remote_tar, remote_meta
+        try:
+            self.upload_bytes(tar_buffer, remote_tar)
+            self.upload_bytes(metadata_parquet_bytes, remote_meta)
+            return remote_tar, remote_meta
+        finally:
+            if quota_lock is not None:
+                with quota_lock:
+                    self._reserved_upload_bytes = max(
+                        0, int(getattr(self, "_reserved_upload_bytes", 0)) - total_bytes
+                    )
 
     def upload_local_file_via_rcat(self, local_path: Path, remote_subpath: str) -> str:
         """Stream a small persistent file (e.g. `dino_pca.pt`) to cloud storage."""
@@ -441,6 +463,9 @@ class RcloneRcatUploader(_BaseUploader):
         self.local_only = local_only
         self._run = runner
         self._sleep = sleep_fn
+        self._state_push_lock = threading.Lock()
+        self._quota_lock = threading.Lock()
+        self._reserved_upload_bytes = 0
         if not local_only and runner is subprocess.run and shutil.which("rclone") is None:
             raise RuntimeError("`rclone` executable not found on PATH.")
 
@@ -616,18 +641,19 @@ class RcloneRcatUploader(_BaseUploader):
         remote_cur = self.remote_state_path("state.db")
         remote_bak = self.remote_state_path("state.db.bak")
 
-        try:
-            state_db.create_snapshot(snapshot_path)
-            self.copyto(str(snapshot_path), remote_new, checksum=True)
-            if self.remote_exists(remote_cur):
-                self.moveto(remote_cur, remote_bak)
-            self.moveto(remote_new, remote_cur)
-            logger.info(
-                "Atomically backed up state.db -> %s (previous -> state.db.bak)", remote_cur
-            )
-            return True
-        finally:
-            snapshot_path.unlink(missing_ok=True)
+        with self._state_push_lock:
+            try:
+                state_db.create_snapshot(snapshot_path)
+                self.copyto(str(snapshot_path), remote_new, checksum=True)
+                if self.remote_exists(remote_cur):
+                    self.moveto(remote_cur, remote_bak)
+                self.moveto(remote_new, remote_cur)
+                logger.info(
+                    "Atomically backed up state.db -> %s (previous -> state.db.bak)", remote_cur
+                )
+                return True
+            finally:
+                snapshot_path.unlink(missing_ok=True)
 
     def _verify_remote_integrity(
         self,
@@ -801,6 +827,9 @@ class GDriveAPIUploader(_BaseUploader):
 
         self._folder_lock = threading.Lock()
         self._folder_create_lock = threading.Lock()
+        self._state_push_lock = threading.Lock()
+        self._quota_lock = threading.Lock()
+        self._reserved_upload_bytes = 0
         self._folder_cache: dict[tuple[str, str], str] = {}
 
     def remote_path(self, subpath: str = "") -> str:
@@ -1868,39 +1897,40 @@ class GDriveAPIUploader(_BaseUploader):
         remote_tmp = self.remote_state_path("state.db.tmp")
         remote_cur = self.remote_state_path("state.db")
 
-        try:
-            state_db.create_snapshot(snapshot_path)
-            tmp_meta = self._upload_file_with_meta(snapshot_path, remote_tmp)
-            tmp_id = str(tmp_meta["id"])
+        with self._state_push_lock:
+            try:
+                state_db.create_snapshot(snapshot_path)
+                tmp_meta = self._upload_file_with_meta(snapshot_path, remote_tmp)
+                tmp_id = str(tmp_meta["id"])
 
-            state_parts, _ = self._split_remote_path(remote_cur)
-            state_folder_id = self._resolve_folder(state_parts, create=True)
-            if state_folder_id is None:
-                raise RuntimeError(f"Failed to resolve remote state folder for {remote_cur!r}")
+                state_parts, _ = self._split_remote_path(remote_cur)
+                state_folder_id = self._resolve_folder(state_parts, create=True)
+                if state_folder_id is None:
+                    raise RuntimeError(f"Failed to resolve remote state folder for {remote_cur!r}")
 
-            cur_files = self._list_files_in_folder(
-                state_folder_id, "state.db", exclude_folders=True
-            )
-            if cur_files:
-                cur_entry = _pick_latest_file(cur_files)
-                cur_id = str(cur_entry["id"])
-                bak_files = self._list_files_in_folder(
-                    state_folder_id, "state.db.bak", exclude_folders=True
+                cur_files = self._list_files_in_folder(
+                    state_folder_id, "state.db", exclude_folders=True
                 )
-                for bak_entry in bak_files:
-                    bak_id = str(bak_entry["id"])
-                    if bak_id != cur_id:
-                        self._delete_file_by_id(bak_id, label="state.db.bak")
-                self._patch_file(cur_id, "state.db.bak")
+                if cur_files:
+                    cur_entry = _pick_latest_file(cur_files)
+                    cur_id = str(cur_entry["id"])
+                    bak_files = self._list_files_in_folder(
+                        state_folder_id, "state.db.bak", exclude_folders=True
+                    )
+                    for bak_entry in bak_files:
+                        bak_id = str(bak_entry["id"])
+                        if bak_id != cur_id:
+                            self._delete_file_by_id(bak_id, label="state.db.bak")
+                    self._patch_file(cur_id, "state.db.bak")
 
-            self._patch_file(tmp_id, "state.db")
-            logger.info(
-                "Atomically backed up state.db via Drive API -> %s (previous -> state.db.bak)",
-                remote_cur,
-            )
-            return True
-        finally:
-            snapshot_path.unlink(missing_ok=True)
+                self._patch_file(tmp_id, "state.db")
+                logger.info(
+                    "Atomically backed up state.db via Drive API -> %s (previous -> state.db.bak)",
+                    remote_cur,
+                )
+                return True
+            finally:
+                snapshot_path.unlink(missing_ok=True)
 
 
 def create_uploader(

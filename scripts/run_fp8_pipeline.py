@@ -49,7 +49,7 @@ def main() -> int:
         default=None,
         help=(
             "Force pull of remote state.db / dino_pca.pt before start and push atomic "
-            "state.db backups after every shard (overrides state_sync.enabled)."
+            "state.db backups periodically and on exit (overrides state_sync.enabled)."
         ),
     )
     parser.add_argument(
@@ -75,6 +75,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
     try:
         summary = run_streaming_pipeline(

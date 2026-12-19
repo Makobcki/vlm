@@ -84,6 +84,7 @@ def fit_and_save_dino_pca(
 
     use_device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     if use_device == "cuda":
+        torch.backends.cudnn.benchmark = bool(cfg.runtime.cudnn_benchmark)
         torch.cuda.reset_peak_memory_stats()
 
     rng = np.random.default_rng(seed)
@@ -253,6 +254,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     fit_and_save_dino_pca(
         cfg_path=args.config,
         max_images=args.max_images,

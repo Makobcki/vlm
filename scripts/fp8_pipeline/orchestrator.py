@@ -53,12 +53,13 @@ class _MicroBucketItem:
 
 @dataclass
 class ShardUploadJob:
-    """In-memory shard + partitioned metadata payload queued for background `rclone rcat`."""
+    """In-memory shard + partitioned metadata payload queued for background upload."""
 
     packed: PackedShardBuffer
     metadata_part_name: str
     metadata_parquet_bytes: bytes
     completed_archives: list[tuple[str, str, str]] = field(default_factory=list)
+    seq: int = -1
 
 
 @dataclass
@@ -404,7 +405,12 @@ class _PrefetchProducer:
 
 
 class _AsyncUploadWorker:
-    """Background uploader backed by `Queue(maxsize=1)` for strict double-buffer RAM bounding."""
+    """Background uploader pool backed by `Queue(maxsize=upload_workers)` and batched state push.
+
+    Uploads `.tar` shards and `part_*.parquet` metadata in parallel across `upload_workers`
+    threads (each using its own thread-local `AuthorizedSession` in `GDriveAPIUploader`), while
+    serializing SQLite commits and periodic `push_remote_state` rotations under locks.
+    """
 
     def __init__(
         self,
@@ -413,24 +419,50 @@ class _AsyncUploadWorker:
         uploader: RcloneRcatUploader | GDriveAPIUploader,
         on_shard_uploaded: list[UploadedShardReport],
         sync_state: bool = False,
+        upload_workers: int | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg
         self.state_db = state_db
         self.uploader = uploader
         self.reports = on_shard_uploaded
         self.sync_state = sync_state
-        self._queue: queue.Queue[ShardUploadJob | None] = queue.Queue(maxsize=1)
+        self._upload_workers = max(
+            1, int(cfg.runtime.upload_workers if upload_workers is None else upload_workers)
+        )
+        self._push_every_n = max(1, int(cfg.state_sync.push_every_n_shards))
+        self._push_every_sec = max(0.0, float(cfg.state_sync.push_every_sec))
+        self._clock = clock_fn
+        self._queue: queue.Queue[ShardUploadJob | None] = queue.Queue(maxsize=self._upload_workers)
         self._error: BaseException | None = None
         self._error_lock = threading.Lock()
-        self._thread = threading.Thread(
-            target=self._worker_loop, name="rclone-rcat-worker", daemon=False
-        )
-        self._thread.start()
+        self._commit_lock = threading.Lock()
+        self._commit_seq = 0
+        self._pushed_seq = 0
+        self._last_push_t = self._clock()
+        self._push_in_progress = False
+        self._next_submit_seq = 0
+        self._committed_seqs: set[int] = set()
+        self._contiguous_committed_seq = -1
+        self._pending_archives_by_seq: dict[int, list[tuple[str, str, str]]] = {}
+        self._closed = False
+        self._threads: list[threading.Thread] = []
+        for idx in range(self._upload_workers):
+            t_name = (
+                "rclone-rcat-worker" if self._upload_workers == 1 else f"rclone-rcat-worker-{idx}"
+            )
+            t = threading.Thread(target=self._worker_loop, name=t_name, daemon=False)
+            t.start()
+            self._threads.append(t)
 
     def _set_error(self, exc: BaseException) -> None:
         with self._error_lock:
             if self._error is None:
                 self._error = exc
+
+    def _has_error(self) -> bool:
+        with self._error_lock:
+            return self._error is not None
 
     def check_error(self) -> None:
         """Re-raise any background upload failure (e.g. DailyUploadLimitReachedError)."""
@@ -439,9 +471,37 @@ class _AsyncUploadWorker:
         if err is not None:
             raise err
 
+    def has_unpushed_commits(self) -> bool:
+        """Return True if local `state.db` has committed shards not yet pushed remotely."""
+        with self._commit_lock:
+            return self._commit_seq > self._pushed_seq
+
+    def unpushed_shard_count(self) -> int:
+        """Return count of shards committed locally since the last remote `state.db` push."""
+        with self._commit_lock:
+            return max(0, self._commit_seq - self._pushed_seq)
+
+    def flush_remote_state(self, force: bool = False) -> bool:
+        """Push final atomic `state.db` backup if unpushed commits exist or `force=True`."""
+        if not self.sync_state:
+            return False
+        with self._commit_lock:
+            if not force and self._commit_seq <= self._pushed_seq:
+                return False
+            target_seq = self._commit_seq
+        pushed = self.uploader.push_remote_state(self.state_db)
+        if pushed:
+            with self._commit_lock:
+                self._pushed_seq = max(self._pushed_seq, target_seq)
+                self._last_push_t = self._clock()
+        return pushed
+
     def submit(self, job: ShardUploadJob) -> None:
-        """Enqueue a packed shard (blocks when 1 shard is already uploading -> RAM backpressure)."""
+        """Enqueue a packed shard (blocks when queue is full -> bounded RAM backpressure)."""
         self.check_error()
+        if job.seq < 0:
+            job.seq = self._next_submit_seq
+            self._next_submit_seq += 1
         while True:
             self.check_error()
             try:
@@ -457,6 +517,8 @@ class _AsyncUploadWorker:
                 self._queue.task_done()
                 return
             try:
+                if self._has_error():
+                    continue
                 remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
                     shard_name=job.packed.shard_name,
                     resolution_tier=job.packed.resolution_tier,
@@ -473,34 +535,78 @@ class _AsyncUploadWorker:
                         job.metadata_parquet_bytes
                     )
 
-                # Atomic SQLite commit ONLY AFTER confirmed remote upload
-                self.state_db.commit_uploaded_shard(
-                    shard_name=job.packed.shard_name,
-                    pool=job.packed.pool,
-                    resolution_tier=job.packed.resolution_tier,
-                    remote_path=remote_tar,
-                    metadata_remote_path=remote_meta,
-                    num_samples=job.packed.num_samples,
-                    size_bytes=job.packed.size_bytes,
-                    metadata_size_bytes=len(job.metadata_parquet_bytes),
-                    sha256=job.packed.sha256,
-                    sample_records=job.packed.sample_records,
-                    completed_archives=job.completed_archives,
-                )
-                # Atomic remote state.db backup inside the same background thread (non-blocking GPU)
-                if self.sync_state:
-                    self.uploader.push_remote_state(self.state_db)
-                self.reports.append(
-                    UploadedShardReport(
+                # Atomic SQLite commit + periodic state push scheduling protected by _commit_lock.
+                # Only mark `completed_archives` as finished once all earlier-submitted shards
+                # (`seq <= contiguous_committed_seq`) have also committed, preventing data loss
+                # if an earlier sibling worker fails under `upload_workers > 1`.
+                push_target_seq: int | None = None
+                with self._commit_lock:
+                    if job.completed_archives:
+                        self._pending_archives_by_seq[job.seq] = list(job.completed_archives)
+                    ready_archives: list[tuple[str, str, str]] = []
+                    if job.seq >= 0:
+                        self._committed_seqs.add(job.seq)
+                        while (self._contiguous_committed_seq + 1) in self._committed_seqs:
+                            self._contiguous_committed_seq += 1
+                            ready_archives.extend(
+                                self._pending_archives_by_seq.pop(
+                                    self._contiguous_committed_seq, []
+                                )
+                            )
+                    else:
+                        ready_archives = list(job.completed_archives)
+
+                    self.state_db.commit_uploaded_shard(
                         shard_name=job.packed.shard_name,
                         pool=job.packed.pool,
                         resolution_tier=job.packed.resolution_tier,
-                        num_samples=job.packed.num_samples,
-                        size_bytes=job.packed.size_bytes,
                         remote_path=remote_tar,
                         metadata_remote_path=remote_meta,
+                        num_samples=job.packed.num_samples,
+                        size_bytes=job.packed.size_bytes,
+                        metadata_size_bytes=len(job.metadata_parquet_bytes),
+                        sha256=job.packed.sha256,
+                        sample_records=job.packed.sample_records,
+                        completed_archives=ready_archives,
                     )
-                )
+                    self.reports.append(
+                        UploadedShardReport(
+                            shard_name=job.packed.shard_name,
+                            pool=job.packed.pool,
+                            resolution_tier=job.packed.resolution_tier,
+                            num_samples=job.packed.num_samples,
+                            size_bytes=job.packed.size_bytes,
+                            remote_path=remote_tar,
+                            metadata_remote_path=remote_meta,
+                        )
+                    )
+                    self._commit_seq += 1
+                    if self.sync_state and not self._push_in_progress:
+                        unpushed = self._commit_seq - self._pushed_seq
+                        elapsed_since_push = self._clock() - self._last_push_t
+                        due_by_count = unpushed >= self._push_every_n
+                        due_by_time = (
+                            self._push_every_sec > 0.0
+                            and elapsed_since_push >= self._push_every_sec
+                        )
+                        if due_by_count or due_by_time:
+                            self._push_in_progress = True
+                            push_target_seq = self._commit_seq
+
+                # Remote state.db backup runs outside _commit_lock (serialized by
+                # _push_in_progress and uploader._state_push_lock) so sibling workers
+                # aren't blocked from committing locally while snapshot uploads.
+                if push_target_seq is not None:
+                    try:
+                        pushed = self.uploader.push_remote_state(self.state_db)
+                        if pushed:
+                            with self._commit_lock:
+                                self._pushed_seq = max(self._pushed_seq, push_target_seq)
+                                self._last_push_t = self._clock()
+                    finally:
+                        with self._commit_lock:
+                            self._push_in_progress = False
+
                 logger.info(
                     "Confirmed upload & committed %s (%d samples, %.2f MB) -> %s",
                     job.packed.shard_name,
@@ -516,9 +622,13 @@ class _AsyncUploadWorker:
                 self._queue.task_done()
 
     def join_and_close(self) -> None:
-        """Wait for any active `rclone rcat` job to finish cleanly, then shut down worker thread."""
-        self._queue.put(None)
-        self._thread.join()
+        """Wait for all active upload worker threads to finish cleanly, then check errors."""
+        if not self._closed:
+            self._closed = True
+            for _ in self._threads:
+                self._queue.put(None)
+            for t in self._threads:
+                t.join()
         self.check_error()
 
 
@@ -550,6 +660,7 @@ def run_streaming_pipeline(
       - Graceful `SIGINT`/`SIGTERM` waits for active `rclone rcat` and drops un-uploaded tails.
     """
     t0 = time.monotonic()
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
     sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
     force_pull = sync_state is True
@@ -610,7 +721,7 @@ def run_streaming_pipeline(
             pending_archives.clear()
             return out
 
-    shard_min_bytes = cfg.runtime.shard_min_mb * 1024 * 1024
+    shard_target_bytes = cfg.runtime.shard_target_mb * 1024 * 1024
     shard_max_bytes = cfg.runtime.shard_max_mb * 1024 * 1024
     max_l512 = int(cfg.raw["dataset_mix"]["base_pool"]["max_text_len"])
     max_l1024 = int(cfg.raw["dataset_mix"]["golden_pool"]["max_text_len"])
@@ -618,7 +729,12 @@ def run_streaming_pipeline(
     try:
         with PipelineStateDB(cfg.state_db_path) as state_db:
             worker = _AsyncUploadWorker(
-                cfg, state_db, uploader, uploaded_reports, sync_state=sync_enabled
+                cfg,
+                state_db,
+                uploader,
+                uploaded_reports,
+                sync_state=sync_enabled,
+                upload_workers=cfg.runtime.upload_workers,
             )
             meta_part_idx = state_db.next_metadata_part_index()
 
@@ -640,10 +756,12 @@ def run_streaming_pipeline(
 
             def _maybe_roll_accumulator(acc: _ShardAccumulator, next_est: int) -> None:
                 if acc.samples and (
-                    acc.est_bytes + next_est > shard_max_bytes or acc.est_bytes >= shard_min_bytes
+                    acc.est_bytes + next_est > shard_max_bytes
+                    or acc.est_bytes >= shard_target_bytes
                 ):
                     _enqueue_shard(acc)
 
+            hit_daily_limit = False
             try:
                 try:
                     for cur_pool in pools_to_run:
@@ -867,15 +985,32 @@ def run_streaming_pipeline(
                             micro_queues.clear()
                             for acc in accs.values():
                                 acc.samples.clear()
+                except DailyUploadLimitReachedError:
+                    hit_daily_limit = True
+                    raise
                 finally:
-                    # Wait for any in-flight rclone rcat upload in Queue(maxsize=1) to complete
-                    worker.join_and_close()
+                    # Wait for all active uploads in Queue(maxsize=upload_workers) to complete
+                    try:
+                        worker.join_and_close()
+                    except DailyUploadLimitReachedError:
+                        hit_daily_limit = True
+                        raise
+                    finally:
+                        if sync_enabled and (worker.has_unpushed_commits() or hit_daily_limit):
+                            logger.info(
+                                "Pushing final atomic state.db backup "
+                                "(unpushed_shards=%d, daily_limit=%s, interrupted=%s)...",
+                                worker.unpushed_shard_count(),
+                                hit_daily_limit,
+                                stop_event.is_set(),
+                            )
+                            try:
+                                worker.flush_remote_state(force=hit_daily_limit)
+                            except Exception as push_exc:
+                                logger.error("Final push_remote_state failed: %s", push_exc)
+                                if not hit_daily_limit and not stop_event.is_set():
+                                    raise
             except DailyUploadLimitReachedError:
-                if sync_enabled:
-                    logger.info(
-                        "Daily upload limit reached — pushing final atomic state.db backup..."
-                    )
-                    uploader.push_remote_state(state_db)
                 raise
     finally:
         if in_main_thread:

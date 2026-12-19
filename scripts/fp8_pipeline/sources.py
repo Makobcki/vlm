@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import http.client
@@ -11,10 +12,11 @@ import logging
 import math
 import queue
 import random
+import re
 import tarfile
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,8 +33,13 @@ from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, hf_hub_url
 from PIL import Image
 
 from .bucketing import decode_and_validate_image
-from .config import HttpStreamConfig, PipelineConfig
-from .filtering import BooruRecord, filter_booru_records, normalize_booru_rating
+from .config import FilterConfig, HttpStreamConfig, PipelineConfig
+from .filtering import (
+    BooruGlobalStats,
+    BooruRecord,
+    filter_booru_records,
+    normalize_booru_rating,
+)
 from .state import PipelineStateDB
 from .text_format import format_booru_prompt, format_vlm_caption, make_token_counter
 
@@ -593,6 +600,231 @@ def build_danbooru_index_parquet(
     return index_output_path
 
 
+_DANBOORU_STATS_TAG_COLS = (
+    "tag_string_general",
+    "tag_string_character",
+    "tag_string_copyright",
+    "tag_string_artist",
+    "tag_string_meta",
+)
+_DANBOORU_STATS_COLS = (
+    "created_at",
+    "score",
+    "fav_count",
+    *_DANBOORU_STATS_TAG_COLS,
+)
+
+
+def _danbooru_stats_fingerprint(index_path: Path, filter_cfg: FilterConfig) -> str:
+    """Stable cache fingerprint tying global Danbooru stats to index file + filter settings."""
+    st = index_path.stat()
+    payload = {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "min_freq": int(filter_cfg.min_artist_character_freq),
+        "blacklist": sorted({t.strip().lower() for t in filter_cfg.technical_blacklist if t}),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def compute_danbooru_global_stats(
+    index_parquet_path: Path,
+    filter_cfg: FilterConfig,
+    cache_path: Path | None = None,
+) -> BooruGlobalStats:
+    """Compute global artist/character tag frequencies and per-year ranking quantiles once.
+
+    Streams ``index_parquet_path`` row-group by row-group with vectorized PyArrow blacklist
+    filtering so full-index (~8M+ rows) stats stay well below 200 MB RAM and cache to disk.
+    """
+    fingerprint = _danbooru_stats_fingerprint(index_parquet_path, filter_cfg)
+    if cache_path is not None and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("fingerprint") == fingerprint:
+                stats = BooruGlobalStats(
+                    keep_artists=set(cached.get("keep_artists", [])),
+                    keep_characters=set(cached.get("keep_characters", [])),
+                    year_quantiles={
+                        int(k): [float(v) for v in vals]
+                        for k, vals in cached.get("year_quantiles", {}).items()
+                    },
+                    total_clean_rows=int(cached.get("total_clean_rows", 0)),
+                )
+                logger.info(
+                    "Reusing cached global Danbooru stats %s (rows=%d, artists=%d, chars=%d, "
+                    "years=%d)",
+                    cache_path,
+                    stats.total_clean_rows,
+                    len(stats.keep_artists),
+                    len(stats.keep_characters),
+                    len(stats.year_quantiles),
+                )
+                return stats
+        except Exception as exc:
+            logger.warning(
+                "Failed to load cached Danbooru stats %s (%s); recomputing.",
+                cache_path,
+                exc,
+            )
+
+    pf = pq.ParquetFile(index_parquet_path)
+    col_names = set(pf.schema_arrow.names)
+    present = [c for c in _DANBOORU_STATS_COLS if c in col_names]
+    present_tag_cols = [c for c in _DANBOORU_STATS_TAG_COLS if c in col_names]
+
+    blacklist = sorted({t.strip().lower() for t in filter_cfg.technical_blacklist if t.strip()})
+    blacklist_set = set(blacklist)
+    blacklist_regex = (
+        r"(?:^|\s)(?:" + "|".join(re.escape(t) for t in blacklist) + r")(?:$|\s)"
+        if blacklist
+        else None
+    )
+
+    artist_counts: Counter[str] = Counter()
+    char_counts: Counter[str] = Counter()
+    year_chunks: dict[int, list[np.ndarray]] = defaultdict(list)
+    total_clean = 0
+
+    for rg_idx in range(pf.metadata.num_row_groups):
+        table = pf.read_row_group(rg_idx, columns=present)
+        if table.num_rows == 0:
+            continue
+
+        if blacklist_regex is not None and present_tag_cols:
+            bl_mask: pa.Array | None = None
+            non_str_tag_cols: list[str] = []
+            for tc in present_tag_cols:
+                col = table.column(tc)
+                if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+                    hit = pc.fill_null(
+                        pc.match_substring_regex(col, blacklist_regex, ignore_case=True),
+                        False,
+                    )
+                    bl_mask = hit if bl_mask is None else pc.or_(bl_mask, hit)
+                else:
+                    non_str_tag_cols.append(tc)
+
+            if non_str_tag_cols:
+                row_hits = [False] * table.num_rows
+                for tc in non_str_tag_cols:
+                    for i, raw_val in enumerate(table.column(tc).to_pylist()):
+                        if row_hits[i]:
+                            continue
+                        if any(t.lower() in blacklist_set for t in _split_tag_field(raw_val)):
+                            row_hits[i] = True
+                py_hit = pa.array(row_hits, type=pa.bool_())
+                bl_mask = py_hit if bl_mask is None else pc.or_(bl_mask, py_hit)
+
+            if bl_mask is not None:
+                table = table.filter(pc.invert(bl_mask))
+
+        n_rows = table.num_rows
+        if n_rows == 0:
+            continue
+        total_clean += n_rows
+
+        if "tag_string_artist" in col_names:
+            art_col = table.column("tag_string_artist")
+            if pa.types.is_string(art_col.type) or pa.types.is_large_string(art_col.type):
+                art_vals = art_col.to_pylist()
+                artist_counts.update(" ".join(s for s in art_vals if s).split())
+            else:
+                for raw_val in art_col.to_pylist():
+                    artist_counts.update(_split_tag_field(raw_val))
+
+        if "tag_string_character" in col_names:
+            ch_col = table.column("tag_string_character")
+            if pa.types.is_string(ch_col.type) or pa.types.is_large_string(ch_col.type):
+                ch_vals = ch_col.to_pylist()
+                char_counts.update(" ".join(s for s in ch_vals if s).split())
+            else:
+                for raw_val in ch_col.to_pylist():
+                    char_counts.update(_split_tag_field(raw_val))
+
+        if "fav_count" in col_names:
+            fav_arr = pc.fill_null(pc.cast(table.column("fav_count"), pa.int64(), safe=False), 0)
+        else:
+            fav_arr = pa.array([0] * n_rows, type=pa.int64())
+
+        if "score" in col_names:
+            score_arr = pc.fill_null(pc.cast(table.column("score"), pa.int64(), safe=False), 0)
+        else:
+            score_arr = pa.array([0] * n_rows, type=pa.int64())
+
+        metric_arr = pc.if_else(pc.greater(fav_arr, 0), fav_arr, score_arr)
+        metric_np = metric_arr.to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+
+        if "created_at" in col_names:
+            c_col = table.column("created_at")
+            if pa.types.is_timestamp(c_col.type) or pa.types.is_date(c_col.type):
+                y_arr = pc.fill_null(pc.cast(pc.year(c_col), pa.int32(), safe=False), 0)
+                years_np = y_arr.to_numpy(zero_copy_only=False)
+            else:
+                years_np = np.fromiter(
+                    (_extract_year(v) for v in c_col.to_pylist()),
+                    dtype=np.int32,
+                    count=n_rows,
+                )
+        else:
+            years_np = np.zeros(n_rows, dtype=np.int32)
+
+        for y_val in np.unique(years_np):
+            year_chunks[int(y_val)].append(metric_np[years_np == y_val])
+
+        del table
+
+    min_freq = int(filter_cfg.min_artist_character_freq)
+    keep_artists = {t for t, c in artist_counts.items() if c >= min_freq}
+    keep_characters = {t for t, c in char_counts.items() if c >= min_freq}
+
+    year_quantiles: dict[int, list[float]] = {}
+    q_grid = np.linspace(0.0, 1.0, 1001)
+    for y_val, chunks in sorted(year_chunks.items()):
+        vals = np.concatenate(chunks)
+        if vals.size == 0:
+            continue
+        if vals.size <= 1001:
+            year_quantiles[y_val] = np.sort(vals).astype(float).tolist()
+        else:
+            year_quantiles[y_val] = np.quantile(vals, q_grid).astype(float).tolist()
+
+    stats = BooruGlobalStats(
+        keep_artists=keep_artists,
+        keep_characters=keep_characters,
+        year_quantiles=year_quantiles,
+        total_clean_rows=total_clean,
+    )
+    logger.info(
+        "Computed global Danbooru stats over %d tech-clean rows: artists(>=%d)=%d, "
+        "characters(>=%d)=%d, years=%d",
+        total_clean,
+        min_freq,
+        len(keep_artists),
+        min_freq,
+        len(keep_characters),
+        len(year_quantiles),
+    )
+
+    if cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cache = cache_path.with_suffix(".json.tmp")
+            payload = {
+                "fingerprint": fingerprint,
+                "total_clean_rows": total_clean,
+                "keep_artists": sorted(keep_artists),
+                "keep_characters": sorted(keep_characters),
+                "year_quantiles": {str(k): v for k, v in year_quantiles.items()},
+            }
+            tmp_cache.write_text(json.dumps(payload), encoding="utf-8")
+            tmp_cache.replace(cache_path)
+        except Exception as exc:
+            logger.warning("Failed to write Danbooru global stats cache %s: %s", cache_path, exc)
+
+    return stats
+
+
 def load_booru_parquet_records(
     parquet_path: Path,
     source_name: str,
@@ -824,6 +1056,8 @@ def _stream_booru_bucket_archive(
     stats_out: dict[str, Any] | None = None,
     miss_warn_interval: int = 1000,
     defer_formatting: bool = False,
+    state_db: PipelineStateDB | None = None,
+    require_1024: bool = False,
 ) -> Iterator[RawStreamSample]:
     """Stream one booru `.tar` archive with per-archive hit-rate & consecutive-miss logging."""
     scanned = 0
@@ -902,6 +1136,21 @@ def _stream_booru_bucket_archive(
                     consecutive_misses = 0
                     next_warn_at = miss_warn_interval
 
+                    sample_uid = f"{pool}:{source_name}:{pid}"
+                    if state_db is not None and state_db.is_sample_complete(
+                        sample_uid, require_1024=require_1024
+                    ):
+                        _update_stream_stats(
+                            stats_out,
+                            base_scanned,
+                            base_matched,
+                            base_yielded,
+                            scanned,
+                            matched,
+                            yielded,
+                        )
+                        continue
+
                     fobj = tf.extractfile(member)
                     if fobj is None:
                         _update_stream_stats(
@@ -974,7 +1223,7 @@ def _stream_booru_bucket_archive(
                         fn_512 = None
                         fn_1024 = None
                     yield RawStreamSample(
-                        sample_uid=f"{pool}:{source_name}:{pid}",
+                        sample_uid=sample_uid,
                         orig_id=str(pid),
                         source=source_name,
                         pool=pool,
@@ -1121,9 +1370,42 @@ def stream_booru_tar_source(
         rng = random.Random(seed)
         if chosen_buckets is not None:
             pending_buckets = list(chosen_buckets)
+            rng.shuffle(pending_buckets)
         else:
-            pending_buckets = [b for b in range(1000) if b not in completed_buckets]
-        rng.shuffle(pending_buckets)
+            # Shuffle all 1000 buckets deterministically by seed before excluding completed ones
+            # so resume order stays strictly deterministic across restarts.
+            all_buckets = list(range(1000))
+            rng.shuffle(all_buckets)
+            pending_buckets = [b for b in all_buckets if b not in completed_buckets]
+
+        # Compute (or reuse cached) global artist/character frequencies & per-year percentiles
+        # once over the entire Danbooru index so reading only a subset of buckets never shrinks
+        # artist/character vocabularies or skews per-year quality thresholds.
+        stats_cache_path = index_to_load.with_name(f"{index_to_load.stem}_global_stats.json")
+        global_stats = compute_danbooru_global_stats(
+            index_parquet_path=index_to_load,
+            filter_cfg=cfg.filters,
+            cache_path=stats_cache_path,
+        )
+
+        already_done = (
+            state_db.get_source_counts(pool).get(source_name, 0) if state_db is not None else 0
+        )
+        require_1024 = pool == "golden" and bool(
+            cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("dual_encode_512", True)
+        )
+        remaining_quota = (
+            max(0, int(target_count) - already_done) if int(target_count) > 0 else None
+        )
+        if remaining_quota is not None and remaining_quota <= 0:
+            logger.info(
+                "Source %s already reached target_count=%d (committed=%d); skipping.",
+                source_name,
+                target_count,
+                already_done,
+            )
+            return
+        yielded_total = 0
 
         step = max(1, int(bucket_batch_size))
         for start in range(0, len(pending_buckets), step):
@@ -1146,19 +1428,17 @@ def stream_booru_tar_source(
                 )
                 continue
 
-            batch_target = (
-                max(1, math.ceil(target_count * len(batch_buckets) / 1000))
-                if (chosen_buckets is None and target_count > 0)
-                else target_count
-            )
+            # Keep 100% of records passing tech filters (+ 12% simple_bg cap and min_percentile)
+            # inside every opened .tar archive rather than subsampling ~10% per bucket.
             selected, stats = filter_booru_records(
                 records=batch_records,
                 filter_cfg=cfg.filters,
                 min_short_side=min_short_side,
                 priority_years=priority_years,
                 min_percentile=min_percentile,
-                target_count=batch_target,
+                target_count=None,
                 seed=seed + start,
+                global_stats=global_stats,
             )
             del batch_records
             logger.info(
@@ -1184,23 +1464,34 @@ def stream_booru_tar_source(
                 if tar_rel in completed:
                     logger.debug("Skipping completed archive %s for %s", tar_rel, source_name)
                     continue
+                quota_reached = False
                 try:
-                    yield from _stream_booru_bucket_archive(
-                        repo_id=repo_id,
-                        tar_rel=tar_rel,
-                        bucket=bucket,
-                        wanted_map=wanted_map,
-                        source_name=source_name,
-                        pool=pool,
-                        cfg=cfg,
-                        min_short_side=min_short_side,
-                        max_text_len_512=max_text_len_512,
-                        max_text_len_1024=max_text_len_1024,
-                        tok_counter=tok_counter,
-                        seed=seed,
-                        stats_out=stats_out,
-                        defer_formatting=defer_formatting,
-                    )
+                    with contextlib.closing(
+                        _stream_booru_bucket_archive(
+                            repo_id=repo_id,
+                            tar_rel=tar_rel,
+                            bucket=bucket,
+                            wanted_map=wanted_map,
+                            source_name=source_name,
+                            pool=pool,
+                            cfg=cfg,
+                            min_short_side=min_short_side,
+                            max_text_len_512=max_text_len_512,
+                            max_text_len_1024=max_text_len_1024,
+                            tok_counter=tok_counter,
+                            seed=seed,
+                            stats_out=stats_out,
+                            defer_formatting=defer_formatting,
+                            state_db=state_db,
+                            require_1024=require_1024,
+                        )
+                    ) as bucket_gen:
+                        for sample in bucket_gen:
+                            yield sample
+                            yielded_total += 1
+                            if remaining_quota is not None and yielded_total >= remaining_quota:
+                                quota_reached = True
+                                break
                 except Exception as exc:
                     logger.warning(
                         "Skipping failed %s archive %s (%s: %s); archive left uncommitted.",
@@ -1210,6 +1501,8 @@ def stream_booru_tar_source(
                         exc,
                     )
                     continue
+                if quota_reached:
+                    return
                 if on_archive_finished is not None:
                     on_archive_finished(pool, source_name, tar_rel)
             del by_bucket

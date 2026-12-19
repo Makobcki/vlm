@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import random
 import sqlite3
@@ -41,6 +42,7 @@ from fp8_pipeline.config import FilterConfig, load_config  # noqa: E402
 from fp8_pipeline.encoders import (  # noqa: E402
     EncodedBatchItem,
     UnifiedFP8Encoder,
+    _apply_weight_only_quant,
     extract_masked_hidden_states,
     flux2_bn_denormalize,
     flux2_bn_normalize,
@@ -48,7 +50,12 @@ from fp8_pipeline.encoders import (  # noqa: E402
 from fp8_pipeline.filtering import BooruRecord, filter_booru_records  # noqa: E402
 from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn, quantize_fp8_e4m3fn  # noqa: E402
 from fp8_pipeline.models import assert_flux2_vae_health, evaluate_latent_rf_stats  # noqa: E402
-from fp8_pipeline.orchestrator import _PrefetchProducer, run_streaming_pipeline  # noqa: E402
+from fp8_pipeline.orchestrator import (  # noqa: E402
+    ShardUploadJob,
+    _AsyncUploadWorker,
+    _PrefetchProducer,
+    run_streaming_pipeline,
+)
 from fp8_pipeline.packing import (  # noqa: E402
     EncodedSample,
     pack_samples_to_bytesio,
@@ -58,7 +65,9 @@ from fp8_pipeline.pca import FrozenDinoPCA, StreamingDinoPCABuilder, require_din
 from fp8_pipeline.sources import (  # noqa: E402
     RawStreamSample,
     ResumableHTTPStream,
+    compute_danbooru_global_stats,
     interleave_weighted_sources,
+    stream_booru_tar_source,
     stream_hf_parquet_image_source,
 )
 from fp8_pipeline.state import PipelineStateDB, build_metadata_parquet_bytes  # noqa: E402
@@ -2347,3 +2356,802 @@ def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> N
         up_b.download_file("gdrive:udit_fp8_dataset/corrupt.bin", target_file)
     assert target_file.read_bytes() == b"original-good"
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify A100/L4/8GB configs, qwen_quantization='none', compile_dino fallback & timing."""
+    cfg_8g = load_config(ROOT / "config.yaml")
+    assert cfg_8g.runtime.vram_ceiling_gb == 6.5
+    assert cfg_8g.runtime.batch_size_512 == 8
+    assert cfg_8g.runtime.batch_size_1024 == 2
+    assert cfg_8g.runtime.qwen_quantization == "torchao_int8_wo"
+    assert cfg_8g.runtime.compile_dino is False
+    assert cfg_8g.runtime.cudnn_benchmark is False
+    assert cfg_8g.runtime.upload_workers == 1
+    assert cfg_8g.runtime.shard_target_mb == 256
+    assert cfg_8g.runtime.shard_max_mb == 512
+    assert cfg_8g.state_sync.push_every_n_shards == 15
+    assert cfg_8g.state_sync.push_every_sec == 600.0
+
+    cfg_l4 = load_config(ROOT / "config_colab_l4.yaml")
+    assert cfg_l4.runtime.qwen_quantization == "none"
+    assert cfg_l4.runtime.compile_dino is True
+    assert cfg_l4.runtime.cudnn_benchmark is True
+    assert cfg_l4.state_sync.push_every_n_shards == 15
+    assert cfg_l4.state_sync.push_every_sec == 600.0
+
+    cfg_a100 = load_config(ROOT / "config_colab_a100.yaml")
+    assert cfg_a100.runtime.vram_ceiling_gb == 36.0
+    assert cfg_a100.runtime.batch_size_512 == 32
+    assert cfg_a100.runtime.batch_size_1024 == 8
+    assert cfg_a100.runtime.prefetch_queue_size == 256
+    assert cfg_a100.runtime.prefetch_per_source == 48
+    assert cfg_a100.runtime.decode_workers == 10
+    assert cfg_a100.runtime.max_buffered_rgb_items == 384
+    assert cfg_a100.runtime.shard_target_mb == 480
+    assert cfg_a100.runtime.shard_max_mb == 512
+    assert cfg_a100.runtime.qwen_quantization == "none"
+    assert cfg_a100.runtime.compile_vae is True
+    assert cfg_a100.runtime.compile_dino is True
+    assert cfg_a100.runtime.cudnn_benchmark is True
+    assert cfg_a100.runtime.upload_workers == 2
+    assert cfg_a100.state_sync.enabled is True
+    assert cfg_a100.state_sync.push_every_n_shards == 15
+    assert cfg_a100.state_sync.push_every_sec == 600.0
+    assert cfg_a100.rclone.backend == "gdrive_api"
+
+    # Colab notebook silences httpx spam
+    nb_txt = (ROOT / "colab" / "colab_l4_pipeline.ipynb").read_text(encoding="utf-8")
+    assert 'logging.getLogger(\\"httpx\\").setLevel(logging.WARNING)' in nb_txt
+
+    # qwen_quantization='none' must skip torchao completely even on CUDA
+    dummy_lin = torch.nn.Linear(8, 8)
+    assert _apply_weight_only_quant(dummy_lin, "none", "cuda") == "none"
+
+    # Verify encoders.py never uses max_autotune for vae.encoder
+    enc_src = (ROOT / "scripts" / "fp8_pipeline" / "encoders.py").read_text(encoding="utf-8")
+    assert '"max_autotune": True' not in enc_src
+    assert 'mode="max-autotune"' not in enc_src
+
+    # Verify compile_dino runtime fallback to eager + startup timing log (vae_ms/dino_ms/qwen_ms)
+    cfg_a100.runtime.batch_size_512 = 2
+    enc = object.__new__(UnifiedFP8Encoder)
+    enc.cfg = cfg_a100
+    enc.device = "cpu"
+    enc.vram_ceiling_gb = 36.0
+    enc.save_dino_1024 = False
+    enc.vae_channels_last = False
+    enc.vae_compiled = False
+    enc.dino_compiled = True
+    enc._timing_batches_logged = 0
+    enc.last_batch_timing_ms = None
+    enc.hidden_idx = -2
+    enc.d_txt_expected = 1024
+    enc._bn_mean = torch.zeros(1, 128, 1, 1)
+    enc._bn_std = torch.ones(1, 128, 1, 1)
+    enc.dino_backend = "timm"
+    enc.dino_num_prefix = 1
+    enc._dino_mean = torch.zeros(1, 3, 1, 1)
+    enc._dino_std = torch.ones(1, 3, 1, 1)
+    enc._pca_mean_bf16 = torch.zeros(16, dtype=torch.bfloat16)
+    enc._pca_comp_t_bf16 = torch.eye(16, 64, dtype=torch.bfloat16)
+
+    def _vae_eager(x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        return torch.zeros((b, 32, h // 8, w // 8), dtype=torch.float32)
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.encoder: Any = _vae_eager
+
+        def encode(self, x: torch.Tensor) -> Any:
+            out = self.encoder(x)
+            dist = type("Dist", (), {"mean": out})()
+            return type("Out", (), {"latent_dist": dist})()
+
+    dino_compiled_calls = 0
+    dino_eager_calls = 0
+
+    def _dino_compiled_fail(_x: torch.Tensor) -> torch.Tensor:
+        nonlocal dino_compiled_calls
+        dino_compiled_calls += 1
+        raise RuntimeError("simulated Inductor compile error for DINO")
+
+    def _dino_eager_ok(x: torch.Tensor) -> torch.Tensor:
+        nonlocal dino_eager_calls
+        dino_eager_calls += 1
+        b, _, h, w = x.shape
+        n_patches = (h // 16) * (w // 16)
+        return torch.zeros((b, 1 + n_patches, 16), dtype=torch.bfloat16)
+
+    enc.vae = _DummyVAE()
+    enc._vae_encoder_eager = _vae_eager
+    enc._vae_encoder_compiled = None
+    enc._dino_fn_eager = _dino_eager_ok
+    enc._dino_fn_compiled = _dino_compiled_fail
+
+    rgb = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+    with caplog.at_level(logging.INFO, logger="fp8_pipeline.encoders"):
+        items = enc.encode_batch(
+            rgb_batch_u8=rgb,
+            prompts=["", ""],
+            resolution_tier=512,
+            max_text_len=16,
+            encode_dino=True,
+        )
+    assert len(items) == 2
+    assert dino_compiled_calls == 1
+    assert dino_eager_calls == 1
+    assert enc.dino_compiled is False
+    assert enc._dino_fn_compiled is None
+    assert enc.last_batch_timing_ms is not None
+    assert set(enc.last_batch_timing_ms.keys()) >= {"vae_ms", "dino_ms", "qwen_ms", "total_ms"}
+    assert any(
+        "vae_ms=" in rec.message and "dino_ms=" in rec.message and "qwen_ms=" in rec.message
+        for rec in caplog.records
+    )
+
+    # Verify CUDA OOM inside compiled DINO propagates to encode_batch split & keeps compile active
+    dino_oom_calls = 0
+
+    def _dino_oom(_x: torch.Tensor) -> torch.Tensor:
+        nonlocal dino_oom_calls
+        dino_oom_calls += 1
+        raise RuntimeError("CUDA out of memory")
+
+    enc._dino_fn_compiled = _dino_oom
+    enc.dino_compiled = True
+    items_oom = enc.encode_batch(
+        rgb_batch_u8=rgb,
+        prompts=["", ""],
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=True,
+    )
+    assert len(items_oom) == 2
+    assert dino_oom_calls == 1
+    assert enc.dino_compiled is True
+    assert dino_eager_calls == 3  # 1 from fallback + 2 from split (1 + 1)
+
+
+def test_periodic_state_push_and_final_flush_on_exit_and_time(tmp_path: Path) -> None:
+    """Verify push_every_n_shards, push_every_sec, and guaranteed final push in finally."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.state_sync.enabled = True
+    cfg.state_sync.push_every_n_shards = 3
+    cfg.state_sync.push_every_sec = 0.0  # test shard-count trigger deterministically
+    cfg.runtime.upload_workers = 1
+
+    push_history: list[int] = []
+
+    class _CountingUploader:
+        def __init__(self) -> None:
+            self.uploaded_shards: list[str] = []
+
+        def upload_shard_and_metadata(
+            self,
+            shard_name: str,
+            resolution_tier: int,
+            tar_buffer: io.BytesIO,
+            metadata_part_name: str,
+            metadata_parquet_bytes: bytes,
+            state_db: PipelineStateDB,
+        ) -> tuple[str, str]:
+            self.uploaded_shards.append(shard_name)
+            return f"gdrive:root/shards_{resolution_tier}/{shard_name}", (
+                f"gdrive:root/metadata/{metadata_part_name}"
+            )
+
+        def push_remote_state(self, state_db: PipelineStateDB) -> bool:
+            committed = state_db.next_metadata_part_index()
+            push_history.append(committed)
+            return True
+
+    def _make_job(idx: int) -> ShardUploadJob:
+        buf = io.BytesIO(f"shard-{idx}".encode())
+        packed = pack_samples_to_bytesio(
+            samples=[
+                EncodedSample(
+                    sample_uid=f"base:s:{idx}",
+                    sample_key=f"k{idx:04d}_512",
+                    orig_id=str(idx),
+                    source="synthetic",
+                    pool="base",
+                    resolution_tier=512,
+                    bucket_hw=(512, 512),
+                    rating="general",
+                    year=2026,
+                    quality_tag="masterpiece",
+                    original_caption="c",
+                    formatted_caption="c",
+                    caption_len=1,
+                    latent=quantize_fp8_e4m3fn(torch.zeros(32, 4, 4)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.zeros(2, 2, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 1024)),
+                )
+            ],
+            shard_name=f"base_512px_{idx:06d}.tar",
+            pool="base",
+            resolution_tier=512,
+            shuffle_seed=42,
+        )
+        buf.close()
+        meta_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
+        return ShardUploadJob(
+            packed=packed,
+            metadata_part_name=f"part_{idx:06d}.parquet",
+            metadata_parquet_bytes=meta_bytes,
+        )
+
+    uploader = _CountingUploader()
+    reports: list[Any] = []
+    with PipelineStateDB(cfg.state_db_path) as db:
+        worker = _AsyncUploadWorker(
+            cfg,
+            db,
+            uploader,  # type: ignore[arg-type]
+            reports,
+            sync_state=True,
+            upload_workers=1,
+        )
+        for i in range(5):
+            worker.submit(_make_job(i))
+        worker.join_and_close()
+        # Local DB must have all 5 shards committed; only shard #3 triggered periodic push so far
+        assert db.next_metadata_part_index() == 5
+        assert push_history == [3]
+        assert worker.has_unpushed_commits() is True
+        assert worker.unpushed_shard_count() == 2
+
+        # Final flush pushes remaining 2 shards; calling again is a no-op
+        assert worker.flush_remote_state() is True
+        assert push_history == [3, 5]
+        assert worker.has_unpushed_commits() is False
+        assert worker.flush_remote_state() is False
+
+    # Also verify time-based push_every_sec trigger with injectable clock
+    push_history.clear()
+    cfg_time = load_config(ROOT / "config_colab_l4.yaml")
+    cfg_time.env.state_dir = tmp_path / "state_time"
+    cfg_time.state_sync.enabled = True
+    cfg_time.state_sync.push_every_n_shards = 100
+    cfg_time.state_sync.push_every_sec = 600.0
+    now_box = [1000.0]
+
+    with PipelineStateDB(cfg_time.state_db_path) as db_t:
+        worker_t = _AsyncUploadWorker(
+            cfg_time,
+            db_t,
+            uploader,  # type: ignore[arg-type]
+            [],
+            sync_state=True,
+            upload_workers=1,
+            clock_fn=lambda: now_box[0],
+        )
+        worker_t.submit(_make_job(0))
+        worker_t._queue.join()
+        assert push_history == []
+        # Advance clock beyond 600s before shard #2 commits
+        now_box[0] = 1605.0
+        worker_t.submit(_make_job(1))
+        worker_t.join_and_close()
+        assert push_history == [2]
+        assert worker_t.has_unpushed_commits() is False
+
+    # End-to-end run_streaming_pipeline: normal exit flushes final state.db when shards < N
+    cfg_e2e = load_config(ROOT / "config_colab_a100.yaml")
+    cfg_e2e.env.state_dir = tmp_path / "state_e2e"
+    cfg_e2e.runtime.batch_size_512 = 1
+    cfg_e2e.runtime.upload_workers = 1
+    cfg_e2e.state_sync.push_every_n_shards = 15
+    cfg_e2e.state_sync.push_every_sec = 600.0
+    FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test",
+    ).save(cfg_e2e.pca_path)
+
+    e2e_pushes: list[int] = []
+
+    class _E2EUploader(_CountingUploader):
+        def pull_remote_state(self, force: bool = False) -> dict[str, Any]:
+            return {"state_db_source": None, "dino_pca_restored": False}
+
+        def push_remote_state(self, state_db: PipelineStateDB) -> bool:
+            e2e_pushes.append(state_db.next_metadata_part_index())
+            return True
+
+    class _TinyEncoder:
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            b, bh, bw, _ = rgb_batch_u8.shape
+            return [
+                EncodedBatchItem(
+                    latent=quantize_fp8_e4m3fn(torch.zeros(32, bh // 8, bw // 8)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.zeros(bh // 16, bw // 16, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.zeros(4, 1024)),
+                    caption_len=4,
+                )
+                for _ in range(b)
+            ]
+
+    summary = run_streaming_pipeline(
+        cfg=cfg_e2e,
+        pool="base",
+        synthetic_samples=2,
+        sync_state=True,
+        encoder_override=_TinyEncoder(),
+        uploader_override=_E2EUploader(),  # type: ignore[arg-type]
+    )
+    assert len(summary.uploaded_shards) == 1
+    assert e2e_pushes == [1]
+
+    # Verify SIGINT mid-run still flushes unpushed committed shards in finally
+    import signal as _signal
+
+    e2e_pushes.clear()
+    cfg_sig = load_config(ROOT / "config_colab_a100.yaml")
+    cfg_sig.env.state_dir = tmp_path / "state_sigint"
+    cfg_sig.runtime.batch_size_512 = 1
+    cfg_sig.runtime.shard_target_mb = 0  # roll every sample into a shard
+    cfg_sig.runtime.shard_max_mb = 1
+    cfg_sig.runtime.upload_workers = 1
+    cfg_sig.state_sync.push_every_n_shards = 15
+    cfg_sig.state_sync.push_every_sec = 600.0
+    FrozenDinoPCA(
+        mean=torch.zeros(384),
+        components=torch.eye(64, 384),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0),
+        d_in=384,
+        d_out=64,
+        n_images=10,
+        n_patches=640,
+        model_id="test",
+    ).save(cfg_sig.pca_path)
+
+    class _SigintAfterTwoEncoder(_TinyEncoder):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            self.calls += 1
+            out = super().encode_batch(rgb_batch_u8, prompts, resolution_tier, max_text_len)
+            if self.calls == 2:
+                os.kill(os.getpid(), _signal.SIGINT)
+            return out
+
+    summary_sig = run_streaming_pipeline(
+        cfg=cfg_sig,
+        pool="base",
+        synthetic_samples=20,
+        sync_state=True,
+        flush_tail_on_shutdown=False,
+        encoder_override=_SigintAfterTwoEncoder(),
+        uploader_override=_E2EUploader(),  # type: ignore[arg-type]
+    )
+    assert summary_sig.interrupted is True
+    assert len(summary_sig.uploaded_shards) >= 1
+    assert e2e_pushes == [len(summary_sig.uploaded_shards)]
+
+
+def test_parallel_upload_workers_2_thread_local_sessions_and_lock(tmp_path: Path) -> None:
+    """Verify upload_workers=2 runs concurrent GDrive uploads via thread-local sessions safely."""
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.env.state_dir = tmp_path / "state_par"
+    cfg.runtime.upload_workers = 2
+    cfg.state_sync.enabled = True
+    cfg.state_sync.push_every_n_shards = 2
+    cfg.state_sync.push_every_sec = 0.0
+
+    srv = _FakeDriveServer()
+    srv_lock = threading.Lock()
+    sessions_created: list[int] = []
+    session_threads: set[int] = set()
+    active_uploads = 0
+    max_concurrent_uploads = 0
+    active_state_pushes = 0
+    max_concurrent_state_pushes = 0
+    state_lock = threading.Lock()
+
+    class _ThreadLocalFakeSession:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            nonlocal active_uploads, max_concurrent_uploads
+            is_chunk_put = method.upper() == "PUT"
+            if is_chunk_put:
+                with state_lock:
+                    active_uploads += 1
+                    max_concurrent_uploads = max(max_concurrent_uploads, active_uploads)
+                time.sleep(0.04)
+            try:
+                with srv_lock:
+                    return srv.request(method, url, **kwargs)
+            finally:
+                if is_chunk_put:
+                    with state_lock:
+                        active_uploads -= 1
+
+    def _session_factory() -> _ThreadLocalFakeSession:
+        with state_lock:
+            sid = len(sessions_created)
+            sessions_created.append(sid)
+            session_threads.add(threading.get_ident())
+        return _ThreadLocalFakeSession(sid)
+
+    uploader = GDriveAPIUploader(
+        cfg,
+        session_factory=_session_factory,
+        sleep_fn=lambda _: None,
+    )
+    orig_push = uploader.push_remote_state
+    push_calls = 0
+
+    def _tracked_push(state_db: PipelineStateDB) -> bool:
+        nonlocal active_state_pushes, max_concurrent_state_pushes, push_calls
+        with state_lock:
+            active_state_pushes += 1
+            max_concurrent_state_pushes = max(max_concurrent_state_pushes, active_state_pushes)
+        try:
+            time.sleep(0.02)
+            ok = orig_push(state_db)
+            if ok:
+                with state_lock:
+                    push_calls += 1
+            return ok
+        finally:
+            with state_lock:
+                active_state_pushes -= 1
+
+    uploader.push_remote_state = _tracked_push  # type: ignore[method-assign]
+
+    reports: list[Any] = []
+    with PipelineStateDB(cfg.state_db_path) as db:
+        worker = _AsyncUploadWorker(
+            cfg,
+            db,
+            uploader,
+            reports,
+            sync_state=True,
+            upload_workers=2,
+        )
+        assert worker._queue.maxsize == 2
+        for idx in range(5):
+            packed = pack_samples_to_bytesio(
+                samples=[
+                    EncodedSample(
+                        sample_uid=f"base:par:{idx}",
+                        sample_key=f"p{idx:04d}_512",
+                        orig_id=str(idx),
+                        source="synthetic",
+                        pool="base",
+                        resolution_tier=512,
+                        bucket_hw=(512, 512),
+                        rating="general",
+                        year=2026,
+                        quality_tag="masterpiece",
+                        original_caption="cap",
+                        formatted_caption="cap",
+                        caption_len=1,
+                        latent=quantize_fp8_e4m3fn(torch.zeros(32, 4, 4)),
+                        dino_pca=quantize_fp8_e4m3fn(torch.zeros(2, 2, 64)),
+                        text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 1024)),
+                    )
+                ],
+                shard_name=f"base_512px_{idx:06d}.tar",
+                pool="base",
+                resolution_tier=512,
+                shuffle_seed=42 + idx,
+            )
+            worker.submit(
+                ShardUploadJob(
+                    packed=packed,
+                    metadata_part_name=f"part_{idx:06d}.parquet",
+                    metadata_parquet_bytes=build_metadata_parquet_bytes(packed.metadata_rows),
+                )
+            )
+        worker.join_and_close()
+        worker.flush_remote_state()
+        assert db.next_metadata_part_index() == 5
+
+    assert len(reports) == 5
+    assert len(sessions_created) >= 2
+    assert len(session_threads) >= 2
+    assert max_concurrent_uploads == 2
+    assert max_concurrent_state_pushes == 1
+    assert push_calls >= 2
+    assert uploader.remote_exists(uploader.remote_state_path("state.db")) is True
+
+    # Verify out-of-order commit safety under upload_workers=2:
+    # Job 1 succeeds while Job 0 fails -> next indices must not collide with Job 1,
+    # and Job 1's completed_archives must NOT be committed because Job 0 failed.
+    cfg_ooo = load_config(ROOT / "config_colab_a100.yaml")
+    cfg_ooo.env.state_dir = tmp_path / "state_ooo"
+    cfg_ooo.runtime.upload_workers = 2
+
+    class _FailShard0Uploader:
+        def upload_shard_and_metadata(
+            self,
+            shard_name: str,
+            resolution_tier: int,
+            tar_buffer: io.BytesIO,
+            metadata_part_name: str,
+            metadata_parquet_bytes: bytes,
+            state_db: PipelineStateDB,
+        ) -> tuple[str, str]:
+            if shard_name.endswith("_000000.tar"):
+                time.sleep(0.08)
+                raise RuntimeError("simulated shard 0 network failure")
+            return f"gdrive:root/shards_{resolution_tier}/{shard_name}", (
+                f"gdrive:root/metadata/{metadata_part_name}"
+            )
+
+        def push_remote_state(self, state_db: PipelineStateDB) -> bool:
+            return True
+
+    def _job_for_ooo(idx: int, archives: list[tuple[str, str, str]]) -> ShardUploadJob:
+        packed = pack_samples_to_bytesio(
+            samples=[
+                EncodedSample(
+                    sample_uid=f"base:ooo:{idx}",
+                    sample_key=f"o{idx:04d}_512",
+                    orig_id=str(idx),
+                    source="danbooru2026",
+                    pool="base",
+                    resolution_tier=512,
+                    bucket_hw=(512, 512),
+                    rating="general",
+                    year=2026,
+                    quality_tag="masterpiece",
+                    original_caption="c",
+                    formatted_caption="c",
+                    caption_len=1,
+                    latent=quantize_fp8_e4m3fn(torch.zeros(32, 4, 4)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.zeros(2, 2, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 1024)),
+                )
+            ],
+            shard_name=f"base_512px_{idx:06d}.tar",
+            pool="base",
+            resolution_tier=512,
+            shuffle_seed=42 + idx,
+        )
+        return ShardUploadJob(
+            packed=packed,
+            metadata_part_name=f"part_{idx:06d}.parquet",
+            metadata_parquet_bytes=build_metadata_parquet_bytes(packed.metadata_rows),
+            completed_archives=archives,
+        )
+
+    with PipelineStateDB(cfg_ooo.state_db_path) as db_ooo:
+        worker_ooo = _AsyncUploadWorker(
+            cfg_ooo,
+            db_ooo,
+            _FailShard0Uploader(),  # type: ignore[arg-type]
+            [],
+            sync_state=False,
+            upload_workers=2,
+        )
+        worker_ooo.submit(_job_for_ooo(0, []))
+        worker_ooo.submit(_job_for_ooo(1, [("base", "danbooru2026", "original/data-0007.tar")]))
+        with pytest.raises(RuntimeError, match="shard 0 network failure"):
+            worker_ooo.join_and_close()
+
+        # Shard 1 committed, so next indices must be 2 (no collision with 000001 on resume!)
+        assert db_ooo.next_shard_index("base", 512) == 2
+        assert db_ooo.next_metadata_part_index() == 2
+        # Archive attached to Shard 1 must NOT be marked complete because Shard 0 failed!
+        assert not db_ooo.is_archive_completed("base", "danbooru2026", "original/data-0007.tar")
+
+
+def test_danbooru_high_hit_rate_and_global_stats_no_skip_spam(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify Danbooru2026 streams 100% valid posts/bucket (>50% hit_rate) with global tag stats."""
+    import fp8_pipeline.sources as sources_mod
+
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.env.state_dir = tmp_path / "state_danbooru"
+    cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+    cfg.filters.min_file_bytes = 100
+    cfg.filters.min_artist_character_freq = 25
+
+    # Build a 10-bucket danbooru_index_base.parquet (buckets 0..9, 40 posts/bucket = 400 rows).
+    # `global_star_artist` & `global_star_char` appear 3 times per bucket -> 30 globally (>= 25),
+    # even though inside a 2-bucket batch they only appear 6 times (< 25)!
+    # `rare_artist` appears once per bucket -> 10 globally (< 25 -> pruned).
+    rows: list[dict[str, Any]] = []
+    bucket_tars: dict[int, bytes] = {}
+
+    # Pre-encode one small valid 512x512 JPEG (~4 KB)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (512, 512), color=(120, 180, 210)).save(img_buf, format="JPEG", quality=85)
+    jpeg_bytes = img_buf.getvalue()
+    assert len(jpeg_bytes) >= cfg.filters.min_file_bytes
+
+    for bucket in range(10):
+        tar_bio = io.BytesIO()
+        with tarfile.open(fileobj=tar_bio, mode="w") as tf:
+            for slot in range(40):
+                post_id = (slot + 1) * 1000 + bucket
+                assert post_id % 1000 == bucket
+                is_blacklisted = slot < 4  # 10% technical trash -> filtered out
+                is_simple = 4 <= slot < 12  # 20% simple_bg -> capped at 12%
+                year = 2024 if slot % 2 == 0 else 2022
+                fav = (slot + 1) * 10
+                if is_blacklisted:
+                    gen_tags = "1girl sketch monochrome"
+                elif is_simple:
+                    gen_tags = "1girl solo white_background"
+                else:
+                    gen_tags = "1girl solo scenic_sky outdoors"
+
+                if not is_blacklisted and slot in (12, 13, 14):
+                    art_tags = "global_star_artist"
+                    ch_tags = "global_star_char"
+                elif not is_blacklisted and slot == 15:
+                    art_tags = "rare_artist"
+                    ch_tags = "rare_char"
+                else:
+                    art_tags = ""
+                    ch_tags = ""
+
+                rows.append(
+                    {
+                        "id": post_id,
+                        "created_at": f"{year}-06-15T12:00:00Z",
+                        "score": fav,
+                        "fav_count": fav,
+                        "rating": "g" if slot % 3 else "s",
+                        "image_width": 512,
+                        "image_height": 512,
+                        "file_size": len(jpeg_bytes),
+                        "file_ext": "jpg",
+                        "is_deleted": False,
+                        "is_banned": False,
+                        "tag_string_general": gen_tags,
+                        "tag_string_character": ch_tags,
+                        "tag_string_copyright": "original",
+                        "tag_string_artist": art_tags,
+                        "tag_string_meta": "highres",
+                    }
+                )
+                ti = tarfile.TarInfo(name=f"{post_id}.jpg")
+                ti.size = len(jpeg_bytes)
+                tf.addfile(ti, io.BytesIO(jpeg_bytes))
+
+            # Add 4 extra unindexed files in the tar (e.g. deleted posts)
+            for extra in range(4):
+                extra_id = (900 + extra) * 1000 + bucket
+                ti = tarfile.TarInfo(name=f"{extra_id}.jpg")
+                ti.size = len(jpeg_bytes)
+                tf.addfile(ti, io.BytesIO(jpeg_bytes))
+        bucket_tars[bucket] = tar_bio.getvalue()
+
+    index_path = cfg.env.state_dir / "danbooru_index_base.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), index_path)
+
+    # Verify global stats computation directly and cache persistence
+    stats_cache = index_path.with_name(f"{index_path.stem}_global_stats.json")
+    gstats = compute_danbooru_global_stats(index_path, cfg.filters, cache_path=stats_cache)
+    assert stats_cache.is_file()
+    assert "global_star_artist" in gstats.keep_artists
+    assert "global_star_char" in gstats.keep_characters
+    assert "rare_artist" not in gstats.keep_artists
+    assert "rare_char" not in gstats.keep_characters
+    assert set(gstats.year_quantiles.keys()) == {2022, 2024}
+
+    def _fake_open_stream(
+        repo_id: str,
+        filename: str,
+        hf_token: str | None,
+        http_cfg: Any,
+    ) -> io.BytesIO:
+        # filename looks like original/data-0003.tar
+        b_id = int(Path(filename).stem.split("-")[-1])
+        return io.BytesIO(bucket_tars[b_id])
+
+    monkeypatch.setattr(sources_mod, "open_hf_resumable_stream", _fake_open_stream)
+
+    # With old batch_target = ceil(target_count * 2 / 1000) = 2, hit_rate would have been ~2%.
+    # With 100% tech-clean + 12% simple_bg per bucket, hit_rate must exceed 50% (~70%+).
+    stream_stats: dict[str, Any] = {}
+    with caplog.at_level(logging.WARNING, logger="fp8_pipeline.sources"):
+        samples = list(
+            stream_booru_tar_source(
+                repo_id="nyanko-devs/danbooru2026",
+                metadata_file="metadata/posts-snapshot.parquet",
+                tar_pattern="original/data-{bucket:04d}.tar",
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                priority_years=(2018, 2026),
+                min_percentile=0.0,
+                target_count=1000,
+                state_db=None,
+                seed=42,
+                bucket_batch_size=2,
+                stats_out=stream_stats,
+            )
+        )
+
+    assert len(samples) > 250
+    assert stream_stats["hit_rate"] > 0.50
+    assert not any("consecutive skipped files" in rec.message for rec in caplog.records)
+
+    # Global artist/character >= 25 preserved despite 2-bucket batches; rare tags pruned
+    all_caps = [s.formatted_caption_512 for s in samples]
+    assert any("global star artist" in c or "global_star_artist" in c for c in all_caps)
+    assert any("global star char" in c or "global_star_char" in c for c in all_caps)
+    assert not any("rare artist" in c or "rare_artist" in c for c in all_caps)
+    assert not any("rare char" in c or "rare_char" in c for c in all_caps)
+
+    # 12% simple_bg cap strictly respected
+    simple_cnt = sum("white_background" in s.original_caption for s in samples)
+    assert (simple_cnt / len(samples)) <= 0.12 + 1e-6
+
+    # Resume with state_db: already-committed samples from an incomplete bucket must be skipped
+    # without consuming remaining_quota (prevents wedge on restart).
+    with PipelineStateDB(cfg.state_db_path) as db_res:
+        first_20 = samples[:20]
+        db_res.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="gdrive:root/shards_512/base_512px_000000.tar",
+            metadata_remote_path="gdrive:root/metadata/part_000000.parquet",
+            num_samples=len(first_20),
+            size_bytes=1024,
+            metadata_size_bytes=128,
+            sha256="b" * 64,
+            sample_records=[(s.sample_uid, s.orig_id, s.source, s.pool) for s in first_20],
+            completed_archives=[],
+        )
+        resumed = list(
+            stream_booru_tar_source(
+                repo_id="nyanko-devs/danbooru2026",
+                metadata_file="metadata/posts-snapshot.parquet",
+                tar_pattern="original/data-{bucket:04d}.tar",
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                priority_years=(2018, 2026),
+                min_percentile=0.0,
+                target_count=25,  # 20 committed -> remaining_quota = 5 new samples
+                state_db=db_res,
+                seed=42,
+                bucket_batch_size=2,
+            )
+        )
+    committed_uids = {s.sample_uid for s in first_20}
+    assert len(resumed) == 5
+    assert all(s.sample_uid not in committed_uids for s in resumed)

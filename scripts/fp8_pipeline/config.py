@@ -82,8 +82,9 @@ class HttpStreamConfig:
 
 @dataclass
 class RcloneConfig:
-    """Zero-disk `rclone rcat` settings, remote verification, and daily GDrive cap."""
+    """Upload backend settings (`rclone` or `gdrive_api`), verification, and daily GDrive cap."""
 
+    backend: str = "rclone"
     retries: int = 5
     low_level_retries: int = 10
     rcat_backoff_base_sec: float = 2.0
@@ -232,7 +233,13 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
     )
 
     rc = raw.get("rclone", {})
+    backend = str(rc.get("backend", "rclone")).strip().lower()
+    if backend not in {"rclone", "gdrive_api"}:
+        raise ValueError(
+            f"Unsupported rclone.backend '{backend}'; expected 'rclone' or 'gdrive_api'."
+        )
     rclone_cfg = RcloneConfig(
+        backend=backend,
         retries=int(rc.get("retries", 5)),
         low_level_retries=int(rc.get("low_level_retries", 10)),
         rcat_backoff_base_sec=float(rc.get("rcat_backoff_base_sec", 2.0)),

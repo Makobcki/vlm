@@ -33,7 +33,7 @@ from fp8_pipeline.sources import (  # noqa: E402
     generate_synthetic_stream,
     interleave_weighted_sources,
 )
-from fp8_pipeline.uploader import RcloneRcatUploader  # noqa: E402
+from fp8_pipeline.uploader import create_uploader  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +54,14 @@ def fit_and_save_dino_pca(
         cfg.state_sync.enabled if skip_if_remote_exists is None else bool(skip_if_remote_exists)
     )
     if check_remote and not force and not synthetic and upload and not dry_run:
-        uploader_chk = RcloneRcatUploader(cfg, dry_run=False, local_only=False)
+        uploader_chk = create_uploader(cfg, dry_run=False, local_only=False)
         remote_pca = uploader_chk.remote_pca_path()
         if uploader_chk.remote_exists(remote_pca):
             cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
             tmp_pca = cfg.pca_path.with_suffix(".pt.pull.tmp")
             tmp_pca.unlink(missing_ok=True)
             try:
-                uploader_chk.copyto(remote_pca, str(tmp_pca), checksum=True)
+                uploader_chk.download_file(remote_pca, tmp_pca)
                 tmp_pca.replace(cfg.pca_path)
             finally:
                 tmp_pca.unlink(missing_ok=True)
@@ -204,10 +204,10 @@ def fit_and_save_dino_pca(
     )
 
     if upload:
-        uploader = RcloneRcatUploader(cfg, dry_run=dry_run, local_only=False)
+        uploader = create_uploader(cfg, dry_run=dry_run, local_only=False)
         remote_subpath = str(pca_cfg.get("remote_subpath", "dino_pca.pt"))
         dst = uploader.upload_local_file_via_rcat(saved_path, remote_subpath)
-        logger.info("Uploaded dino_pca.pt via rclone rcat to %s", dst)
+        logger.info("Uploaded dino_pca.pt via %s to %s", cfg.rclone.backend, dst)
 
     return saved_path
 

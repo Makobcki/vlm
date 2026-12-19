@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import random
 import sqlite3
 import subprocess
@@ -69,8 +70,10 @@ from fp8_pipeline.text_format import (  # noqa: E402
 )
 from fp8_pipeline.uploader import (  # noqa: E402
     DailyUploadLimitReachedError,
+    GDriveAPIUploader,
     RcloneRcatUploader,
     build_rclone_rcat_cmd,
+    create_uploader,
     normalize_rclone_target,
 )
 
@@ -703,6 +706,8 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert cfg_8g.runtime.prefetch_per_source == 0
     assert cfg_8g.runtime.decode_workers == 2
     assert cfg_8g.state_sync.enabled is False
+    assert cfg_8g.rclone.backend == "rclone"
+    assert isinstance(create_uploader(cfg_8g, local_only=True), RcloneRcatUploader)
 
     cfg_l4 = load_config(ROOT / "config_colab_l4.yaml")
     assert cfg_l4.runtime.vram_ceiling_gb == 21.0
@@ -712,16 +717,24 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     assert cfg_l4.runtime.prefetch_per_source == 24
     assert cfg_l4.runtime.decode_workers == 8
     assert cfg_l4.state_sync.enabled is True
+    assert cfg_l4.rclone.backend == "gdrive_api"
+    assert isinstance(create_uploader(cfg_l4, local_only=True), GDriveAPIUploader)
 
     nb_path = ROOT / "colab" / "colab_l4_pipeline.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) == 6
     sources = ["".join(c["source"]) for c in nb["cells"]]
-    assert "nvidia-smi" in sources[0] and "rclone" in sources[0]
+    assert "nvidia-smi" in sources[0]
+    assert "rclone" not in sources[0]
+    assert "google-auth" in sources[0] and "requests" in sources[0]
     assert "transformers>=5.2.0" in sources[0] and "timm>=1.0.20" in sources[0]
-    assert "MyDrive/udit_secrets" in sources[1] and "rclone.conf" in sources[1]
+    assert "auth.authenticate_user()" in sources[1]
+    assert "google.auth.default" in sources[1]
+    assert "rclone" not in sources[1]
+    assert "drive.flush_and_unmount()" in sources[1]
     assert "test_rclone_live.py" in sources[2] and "setup_models.py" in sources[2]
+    assert "rclone" not in sources[2].replace("test_rclone_live.py", "")
     assert "fit_pca.py --config config_colab_l4.yaml" in sources[3]
     assert (
         "run_fp8_pipeline.py --config config_colab_l4.yaml --sync-state --pool base" in sources[4]
@@ -1767,3 +1780,570 @@ def test_prefetch_producer_closes_stream_and_stops_blocked_interleaver() -> None
         if t.name.startswith(("src-prefetch-", "http-pil-prefetch-"))
     }
     assert alive == base_threads
+
+
+class _FakeResponse:
+    """Minimal requests.Response stand-in for Drive API v3 unit tests."""
+
+    def __init__(
+        self,
+        status_code: int,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        content: bytes = b"",
+        text: str = "",
+    ) -> None:
+        self.status_code = status_code
+        self._json_body = json_body
+        self.headers = dict(headers or {})
+        self._content = content
+        self.text = text or (json.dumps(json_body) if json_body is not None else "")
+        self.closed = False
+
+    def json(self) -> Any:
+        if isinstance(self._json_body, Exception):
+            raise self._json_body
+        return self._json_body
+
+    def iter_content(self, chunk_size: int = 1024 * 1024) -> Any:
+        for i in range(0, len(self._content), chunk_size):
+            yield self._content[i : i + chunk_size]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeDriveServer:
+    """In-memory Google Drive REST API v3 simulator supporting resumable uploads & Range."""
+
+    def __init__(self) -> None:
+        self._next_id = 1
+        self._clock = 1
+        self.items: dict[str, dict[str, Any]] = {}
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.requests_log: list[tuple[str, str, dict[str, Any]]] = []
+        self.credentials = type(
+            "_FakeCreds",
+            (),
+            {
+                "valid": True,
+                "refresh_count": 0,
+                "refresh": lambda self_c, _req: (
+                    setattr(self_c, "refresh_count", self_c.refresh_count + 1),
+                    setattr(self_c, "valid", True),
+                ),
+            },
+        )()
+        self.hook: Any = None
+
+    def _alloc_id(self, prefix: str = "id") -> str:
+        val = f"{prefix}_{self._next_id}"
+        self._next_id += 1
+        return val
+
+    def _next_mtime(self) -> str:
+        ts = f"2026-12-19T00:00:{self._clock:02d}Z"
+        self._clock += 1
+        return ts
+
+    def add_item(
+        self,
+        name: str,
+        parent_id: str,
+        *,
+        is_folder: bool = False,
+        data: bytes = b"",
+        item_id: str | None = None,
+        modified_time: str | None = None,
+    ) -> str:
+        fid = item_id or self._alloc_id("dir" if is_folder else "file")
+        self.items[fid] = {
+            "id": fid,
+            "name": name,
+            "parents": [parent_id],
+            "mimeType": "application/vnd.google-apps.folder"
+            if is_folder
+            else "application/octet-stream",
+            "data": b"" if is_folder else bytes(data),
+            "size": "0" if is_folder else str(len(data)),
+            "md5Checksum": "" if is_folder else hashlib.md5(data).hexdigest(),
+            "modifiedTime": modified_time or self._next_mtime(),
+            "trashed": False,
+        }
+        return fid
+
+    def _parse_q(self, q: str) -> list[dict[str, Any]]:
+        import re
+
+        m_name = re.search(r"name='((?:\\.|[^'])*)'", q)
+        m_parent = re.search(r"'((?:\\.|[^'])*)'\s+in\s+parents", q)
+        assert m_name is not None and m_parent is not None, f"Unparseable q: {q}"
+        name = m_name.group(1).replace("\\'", "'").replace("\\\\", "\\")
+        parent = m_parent.group(1).replace("\\'", "'").replace("\\\\", "\\")
+        want_folder = "mimeType='application/vnd.google-apps.folder'" in q
+        exclude_folder = "mimeType!='application/vnd.google-apps.folder'" in q
+
+        out: list[dict[str, Any]] = []
+        for item in self.items.values():
+            if item["trashed"] or item["name"] != name or parent not in item["parents"]:
+                continue
+            is_dir = item["mimeType"] == "application/vnd.google-apps.folder"
+            if want_folder and not is_dir:
+                continue
+            if exclude_folder and is_dir:
+                continue
+            out.append(
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "size": item["size"],
+                    "md5Checksum": item["md5Checksum"],
+                    "modifiedTime": item["modifiedTime"],
+                }
+            )
+        out.sort(key=lambda e: e["modifiedTime"], reverse=True)
+        return out
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        self.requests_log.append((method, url, kwargs))
+        if self.hook is not None:
+            override = self.hook(method, url, kwargs, self)
+            if override is not None:
+                return override
+
+        params = kwargs.get("params") or {}
+        headers = kwargs.get("headers") or {}
+
+        # Resumable upload initiation
+        if url.startswith("https://www.googleapis.com/upload/drive/v3/files"):
+            body = kwargs.get("json") or {}
+            total = int(headers["X-Upload-Content-Length"])
+            sess_id = self._alloc_id("sess")
+            sess_uri = f"https://www.googleapis.com/upload/session/{sess_id}"
+            existing_id = None
+            if method == "PATCH":
+                existing_id = url.rsplit("/", 1)[-1]
+            self.sessions[sess_uri] = {
+                "name": body["name"],
+                "parents": body.get("parents"),
+                "existing_id": existing_id,
+                "total": total,
+                "buf": bytearray(),
+            }
+            return _FakeResponse(200, headers={"Location": sess_uri})
+
+        # Resumable upload chunk / status probe
+        if url.startswith("https://www.googleapis.com/upload/session/"):
+            sess = self.sessions.get(url)
+            if sess is None:
+                return _FakeResponse(404, text="session expired")
+            cr = headers.get("Content-Range", "")
+            data = kwargs.get("data") or b""
+            if cr.startswith("bytes */"):
+                total = sess["total"]
+                if total == 0 and len(sess["buf"]) == 0:
+                    fid = sess["existing_id"] or self._alloc_id("file")
+                    parent_id = (
+                        self.items[fid]["parents"][0] if sess["existing_id"] else sess["parents"][0]
+                    )
+                    self.add_item(sess["name"], parent_id, data=b"", item_id=fid)
+                    item = self.items[fid]
+                    self.sessions.pop(url, None)
+                    return _FakeResponse(
+                        200,
+                        json_body={
+                            "id": fid,
+                            "name": item["name"],
+                            "size": item["size"],
+                            "md5Checksum": item["md5Checksum"],
+                        },
+                    )
+                if len(sess["buf"]) == 0:
+                    return _FakeResponse(308)
+                return _FakeResponse(308, headers={"Range": f"bytes=0-{len(sess['buf']) - 1}"})
+
+            range_part = cr.split(" ", 1)[1]
+            span, total_str = range_part.split("/", 1)
+            start_s, end_s = span.split("-", 1)
+            start = int(start_s)
+            end = int(end_s)
+            total = int(total_str)
+            assert end - start + 1 == len(data)
+            if start <= len(sess["buf"]):
+                sess["buf"][start : end + 1] = data
+            else:
+                raise AssertionError(
+                    f"Non-contiguous upload start={start} > have={len(sess['buf'])}"
+                )
+
+            if len(sess["buf"]) < total:
+                return _FakeResponse(308, headers={"Range": f"bytes=0-{len(sess['buf']) - 1}"})
+
+            blob = bytes(sess["buf"])
+            if sess["existing_id"]:
+                fid = sess["existing_id"]
+                parent_id = self.items[fid]["parents"][0]
+            else:
+                fid = self._alloc_id("file")
+                parent_id = sess["parents"][0]
+            self.add_item(sess["name"], parent_id, data=blob, item_id=fid)
+            item = self.items[fid]
+            self.sessions.pop(url, None)
+            return _FakeResponse(
+                200,
+                json_body={
+                    "id": fid,
+                    "name": item["name"],
+                    "size": item["size"],
+                    "md5Checksum": item["md5Checksum"],
+                },
+            )
+
+        # Metadata / list / create / patch / delete / download
+        if url == "https://www.googleapis.com/drive/v3/files":
+            if method == "GET":
+                return _FakeResponse(200, json_body={"files": self._parse_q(params["q"])})
+            if method == "POST":
+                body = kwargs.get("json") or {}
+                is_dir = body.get("mimeType") == "application/vnd.google-apps.folder"
+                fid = self.add_item(body["name"], body["parents"][0], is_folder=is_dir)
+                return _FakeResponse(200, json_body={"id": fid, "name": body["name"]})
+
+        if url.startswith("https://www.googleapis.com/drive/v3/files/"):
+            fid = url.rsplit("/", 1)[-1]
+            item = self.items.get(fid)
+            if item is None:
+                return _FakeResponse(404, text="not found")
+            if method == "GET" and params.get("alt") == "media":
+                return _FakeResponse(200, content=item["data"])
+            if method == "PATCH":
+                body = kwargs.get("json") or {}
+                if "name" in body:
+                    item["name"] = body["name"]
+                if params.get("removeParents"):
+                    for rp in params["removeParents"].split(","):
+                        if rp in item["parents"]:
+                            item["parents"].remove(rp)
+                if params.get("addParents"):
+                    for ap in params["addParents"].split(","):
+                        if ap not in item["parents"]:
+                            item["parents"].append(ap)
+                item["modifiedTime"] = self._next_mtime()
+                return _FakeResponse(
+                    200,
+                    json_body={
+                        "id": fid,
+                        "name": item["name"],
+                        "parents": item["parents"],
+                    },
+                )
+            if method == "DELETE":
+                self.items.pop(fid, None)
+                return _FakeResponse(204)
+
+        raise AssertionError(f"Unhandled fake Drive request: {method} {url} {kwargs}")
+
+
+def test_gdrive_folder_resolve_escape_and_cache() -> None:
+    """Verify folder path resolution from root, apostrophe escaping, cache, and auto-create."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+    srv = _FakeDriveServer()
+    up = GDriveAPIUploader(cfg, session_factory=lambda: srv, sleep_fn=lambda _: None)
+
+    # Missing folder returns False without creating anything
+    assert up.remote_exists("gdrive:O'Brien's Folder/shards_512/a.tar") is False
+    assert srv.items == {}
+    list_qs = [
+        kw["params"]["q"]
+        for m, u, kw in srv.requests_log
+        if m == "GET" and u.endswith("/drive/v3/files")
+    ]
+    assert len(list_qs) == 1
+    assert "name='O\\'Brien\\'s Folder'" in list_qs[0]
+    assert "'root' in parents" in list_qs[0]
+
+    # Upload creates missing subfolders and caches them for subsequent calls
+    up.upload_bytes(b"hello", "gdrive:O'Brien's Folder/shards_512/a.tar")
+    assert up.remote_exists("gdrive:O'Brien's Folder/shards_512/a.tar") is True
+    folder_queries_before = sum(
+        1
+        for m, u, kw in srv.requests_log
+        if m == "GET"
+        and u.endswith("/drive/v3/files")
+        and "mimeType='application/vnd.google-apps.folder'" in kw["params"]["q"]
+    )
+    up.upload_bytes(b"world", "gdrive:O'Brien's Folder/shards_512/b.tar")
+    folder_queries_after = sum(
+        1
+        for m, u, kw in srv.requests_log
+        if m == "GET"
+        and u.endswith("/drive/v3/files")
+        and "mimeType='application/vnd.google-apps.folder'" in kw["params"]["q"]
+    )
+    assert folder_queries_after == folder_queries_before
+
+
+def test_gdrive_resumable_upload_chunks_503_range_resume_md5_and_smoke() -> None:
+    """Verify multi-chunk upload, 503 recovery via Range status, PATCH overwrite, and MD5 check."""
+    from test_rclone_live import run_live_rclone_smoke_test
+
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.rclone.retries = 3
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+    srv = _FakeDriveServer()
+    sleeps: list[float] = []
+    chunk_size = 256 * 1024
+    payload = os.urandom(600_000)  # 3 chunks: 256 KiB + 256 KiB + ~75 KiB
+    partial_chunk2_bytes = 102_400
+    injected_503 = False
+    chunk_put_offsets: list[int] = []
+    status_probes = 0
+
+    def _hook(method: str, url: str, kwargs: dict[str, Any], s: _FakeDriveServer) -> Any:
+        nonlocal injected_503, status_probes
+        if method == "PUT" and "/upload/session/" in url:
+            cr = kwargs.get("headers", {}).get("Content-Range", "")
+            if cr.startswith("bytes */"):
+                status_probes += 1
+                return None
+            span = cr.split(" ", 1)[1].split("/", 1)[0]
+            start = int(span.split("-", 1)[0])
+            chunk_put_offsets.append(start)
+            if not injected_503 and start == chunk_size:
+                injected_503 = True
+                # Simulate Drive persisting only the first 100 KiB of chunk 2 before returning 503
+                s.sessions[url]["buf"].extend(kwargs["data"][:partial_chunk2_bytes])
+                return _FakeResponse(503, text="backend error")
+        return None
+
+    srv.hook = _hook
+    up = GDriveAPIUploader(
+        cfg,
+        session_factory=lambda: srv,
+        sleep_fn=sleeps.append,
+        chunk_size=chunk_size,
+    )
+
+    remote = up.remote_shard_path("base_512px_000000.tar", 512)
+    written = up.upload_bytes(io.BytesIO(payload), remote)
+    assert written == len(payload)
+    assert injected_503 is True
+    assert status_probes == 1
+    assert chunk_put_offsets[0] == 0
+    assert chunk_put_offsets[1] == chunk_size
+    # Resumed precisely at buffered byte offset (262144 + 102400 = 364544)
+    assert chunk_put_offsets[2] == chunk_size + partial_chunk2_bytes
+    assert sleeps == [0.01]
+    assert up.cat_bytes(remote) == payload
+
+    # Overwriting existing file uses PATCH (no duplicate file created)
+    payload_v2 = b"updated-content"
+    srv.hook = None
+    up.upload_bytes(payload_v2, remote)
+    matching = [it for it in srv.items.values() if it["name"] == "base_512px_000000.tar"]
+    assert len(matching) == 1
+    assert matching[0]["data"] == payload_v2
+    assert any(m == "PATCH" and "/upload/drive/v3/files/" in u for m, u, _ in srv.requests_log)
+
+    # MD5 mismatch in 200 response triggers retries and raises RuntimeError
+    def _bad_md5_hook(method: str, url: str, kwargs: dict[str, Any], s: _FakeDriveServer) -> Any:
+        if method == "PUT" and "/upload/session/" in url:
+            cr = kwargs.get("headers", {}).get("Content-Range", "")
+            if not cr.startswith("bytes */"):
+                return _FakeResponse(
+                    200,
+                    json_body={
+                        "id": "bad_id",
+                        "name": "bad.bin",
+                        "size": str(len(kwargs["data"])),
+                        "md5Checksum": "0" * 32,
+                    },
+                )
+        return None
+
+    srv.hook = _bad_md5_hook
+    with pytest.raises(RuntimeError, match="MD5 mismatch"):
+        up.upload_bytes(b"check-me", up.remote_path("bad.bin"))
+
+    # Live smoke helper works end-to-end with GDriveAPIUploader (multi-chunk)
+    srv.hook = None
+    smoke_res = run_live_rclone_smoke_test(cfg, size_bytes=600_000, uploader=up)
+    assert smoke_res["backend"] == "gdrive_api"
+    assert smoke_res["exists_before_delete"] is True
+    assert smoke_res["roundtrip_match"] is True
+    assert smoke_res["deleted"] is True
+    assert smoke_res["exists_after_delete"] is False
+
+
+def test_gdrive_remote_exists_empty_vs_errors_and_retries() -> None:
+    """Verify GDriveAPIUploader.remote_exists returns False only on 200 empty, retries errors."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.rclone.retries = 3
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    # 1. Transient 403/429/500 followed by 200 hit -> retries and returns True
+    for err_code in (403, 429, 500):
+        srv = _FakeDriveServer()
+        root_dir = srv.add_item("udit_fp8_dataset", "root", is_folder=True)
+        state_dir = srv.add_item("state", root_dir, is_folder=True)
+        srv.add_item("state.db", state_dir, data=b"sqlite")
+        calls = 0
+        sleeps: list[float] = []
+
+        def _flaky(
+            method: str,
+            url: str,
+            kwargs: dict[str, Any],
+            _s: _FakeDriveServer,
+            _code: int = err_code,
+        ) -> Any:
+            nonlocal calls
+            if method == "GET" and url.endswith("/drive/v3/files"):
+                calls += 1
+                if calls == 1:
+                    return _FakeResponse(_code, text=f"transient {_code}")
+            return None
+
+        srv.hook = _flaky
+        up = GDriveAPIUploader(cfg, session_factory=lambda _s=srv: _s, sleep_fn=sleeps.append)
+        assert up.remote_exists("gdrive:udit_fp8_dataset/state/state.db") is True
+        assert sleeps == [0.01]
+
+    # 2. Persistent 500 -> raises RuntimeError (never returns False!)
+    srv_500 = _FakeDriveServer()
+    srv_500.hook = lambda m, u, _kw, _s: _FakeResponse(500, text="server error")
+    sleeps_500: list[float] = []
+    up_500 = GDriveAPIUploader(cfg, session_factory=lambda: srv_500, sleep_fn=sleeps_500.append)
+    with pytest.raises(RuntimeError, match="exhausted 3 attempts"):
+        up_500.remote_exists("gdrive:udit_fp8_dataset/state/state.db")
+    assert sleeps_500 == [0.01, 0.02]
+
+    # 3. Persistent 401 -> refreshes credentials under lock and raises after retries
+    srv_401 = _FakeDriveServer()
+    srv_401.hook = lambda m, u, _kw, _s: _FakeResponse(401, text="unauthorized")
+    up_401 = GDriveAPIUploader(
+        cfg,
+        session_factory=lambda: srv_401,
+        request_factory=lambda: object(),
+        sleep_fn=lambda _: None,
+    )
+    with pytest.raises(RuntimeError, match="exhausted 3 attempts"):
+        up_401.remote_exists("gdrive:udit_fp8_dataset/state/state.db")
+    assert srv_401.credentials.refresh_count == 2
+
+
+def test_gdrive_atomic_state_backup_duplicates_and_download(tmp_path: Path) -> None:
+    """Verify state.db.tmp -> delete old .bak -> PATCH .db->.bak -> PATCH .tmp->.db + pull."""
+    cfg = load_config(ROOT / "config_colab_l4.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    srv = _FakeDriveServer()
+    root_dir = srv.add_item("udit_fp8_dataset", "root", is_folder=True)
+    state_dir = srv.add_item("state", root_dir, is_folder=True)
+    old_db_id = srv.add_item(
+        "state.db",
+        state_dir,
+        data=b"stale-dup-db",
+        item_id="db_old",
+        modified_time="2026-12-18T00:00:01Z",
+    )
+    cur_db_id = srv.add_item(
+        "state.db",
+        state_dir,
+        data=b"current-db-v1",
+        item_id="db_cur",
+        modified_time="2026-12-19T00:00:01Z",
+    )
+    old_bak_id = srv.add_item(
+        "state.db.bak",
+        state_dir,
+        data=b"old-bak",
+        item_id="bak_old",
+        modified_time="2026-12-17T00:00:01Z",
+    )
+
+    up = GDriveAPIUploader(cfg, session_factory=lambda: srv, sleep_fn=lambda _: None)
+    with PipelineStateDB(cfg.state_db_path) as db:
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="gdrive:udit_fp8_dataset/shards_512/base_512px_000000.tar",
+            metadata_remote_path="gdrive:udit_fp8_dataset/metadata/part_000000.parquet",
+            num_samples=2,
+            size_bytes=1234,
+            metadata_size_bytes=56,
+            sha256="a" * 64,
+            sample_records=[],
+            completed_archives=[],
+        )
+        assert up.push_remote_state(db) is True
+
+    # Local snapshot must be deleted
+    assert not cfg.state_snapshot_path.exists()
+    # Old .bak must be deleted
+    assert old_bak_id not in srv.items
+    # Newest previous state.db became state.db.bak; stale dup untouched
+    assert srv.items[cur_db_id]["name"] == "state.db.bak"
+    assert srv.items[cur_db_id]["data"] == b"current-db-v1"
+    assert srv.items[old_db_id]["name"] == "state.db"
+
+    # Verify ordering: state.db.tmp uploaded -> DELETE bak_old -> PATCH db_cur -> PATCH tmp
+    upload_idx = next(
+        i
+        for i, (m, u, kw) in enumerate(srv.requests_log)
+        if m == "POST"
+        and "/upload/drive/v3/files" in u
+        and kw.get("json", {}).get("name") == "state.db.tmp"
+    )
+    del_bak_idx = next(
+        i
+        for i, (m, u, _kw) in enumerate(srv.requests_log)
+        if m == "DELETE" and u.endswith(f"/{old_bak_id}")
+    )
+    rename_cur_idx = next(
+        i
+        for i, (m, u, kw) in enumerate(srv.requests_log)
+        if m == "PATCH"
+        and u.endswith(f"/{cur_db_id}")
+        and kw.get("json", {}).get("name") == "state.db.bak"
+    )
+    rename_tmp_idx = next(
+        i
+        for i, (m, u, kw) in enumerate(srv.requests_log)
+        if m == "PATCH"
+        and u.startswith("https://www.googleapis.com/drive/v3/files/")
+        and not u.endswith(f"/{cur_db_id}")
+        and kw.get("json", {}).get("name") == "state.db"
+    )
+    assert upload_idx < del_bak_idx < rename_cur_idx < rename_tmp_idx
+
+    # Pull into fresh directory picks newest modifiedTime (the real SQLite snapshot) & strips WAL
+    cfg_b = load_config(ROOT / "config_colab_l4.yaml")
+    cfg_b.env.state_dir = tmp_path / "state_b"
+    cfg_b.env.state_dir.mkdir(parents=True, exist_ok=True)
+    wal_path = Path(f"{cfg_b.state_db_path}-wal")
+    shm_path = Path(f"{cfg_b.state_db_path}-shm")
+    wal_path.write_bytes(b"stale-wal")
+    shm_path.write_bytes(b"stale-shm")
+
+    up_b = GDriveAPIUploader(cfg_b, session_factory=lambda: srv, sleep_fn=lambda _: None)
+    restored = up_b.pull_remote_state(force=True)
+    assert restored["state_db_source"] == "state.db"
+    assert not wal_path.exists() and not shm_path.exists()
+    with PipelineStateDB(cfg_b.state_db_path) as db_b:
+        assert db_b.get_daily_uploaded_bytes() == 1234 + 56
+
+    # Download MD5 mismatch must fail without corrupting existing local file
+    target_file = tmp_path / "keep.bin"
+    target_file.write_bytes(b"original-good")
+    srv.add_item("corrupt.bin", root_dir, data=b"real-bytes", item_id="corrupt_id")
+    srv.items["corrupt_id"]["md5Checksum"] = "f" * 32
+    with pytest.raises(RuntimeError, match="MD5 mismatch"):
+        up_b.download_file("gdrive:udit_fp8_dataset/corrupt.bin", target_file)
+    assert target_file.read_bytes() == b"original-good"
+    assert not list(tmp_path.glob("*.tmp"))

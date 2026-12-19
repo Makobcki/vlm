@@ -203,6 +203,7 @@ http_stream:
   backoff_max_sec: 60.0
 
 rclone:
+  backend: "rclone"
   retries: 5
   low_level_retries: 10
   rcat_backoff_base_sec: 2.0

@@ -31,7 +31,12 @@ from .sources import (
 )
 from .state import PipelineStateDB, build_metadata_parquet_bytes
 from .text_format import make_token_counter
-from .uploader import DailyUploadLimitReachedError, RcloneRcatUploader
+from .uploader import (
+    DailyUploadLimitReachedError,
+    GDriveAPIUploader,
+    RcloneRcatUploader,
+    create_uploader,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,7 +410,7 @@ class _AsyncUploadWorker:
         self,
         cfg: PipelineConfig,
         state_db: PipelineStateDB,
-        uploader: RcloneRcatUploader,
+        uploader: RcloneRcatUploader | GDriveAPIUploader,
         on_shard_uploaded: list[UploadedShardReport],
         sync_state: bool = False,
     ) -> None:
@@ -528,7 +533,7 @@ def run_streaming_pipeline(
     flush_tail_on_shutdown: bool | None = None,
     sync_state: bool | None = None,
     encoder_override: Any | None = None,
-    uploader_override: RcloneRcatUploader | None = None,
+    uploader_override: RcloneRcatUploader | GDriveAPIUploader | None = None,
     stream_override: Any | None = None,
 ) -> PipelineRunSummary:
     """Run Zero-Disk streaming FP8 pipeline with prefetch thread, dual RAM-buffer & `rclone rcat`.
@@ -549,7 +554,7 @@ def run_streaming_pipeline(
     sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
     force_pull = sync_state is True
 
-    uploader = uploader_override or RcloneRcatUploader(cfg, dry_run=dry_run, local_only=local_only)
+    uploader = uploader_override or create_uploader(cfg, dry_run=dry_run, local_only=local_only)
     if sync_enabled:
         uploader.pull_remote_state(force=force_pull)
 

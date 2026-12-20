@@ -1015,3 +1015,560 @@ def test_train_udit_timer_checkpoint_and_sigint_mid_accum(
     assert summary_res["interrupted"] is False
     assert summary_res["steps_completed"] == 3
     assert summary_res["seen_images"] == 3 * 2 * 4
+
+
+def test_dual_cpu_ema_async_matches_sync_and_barriers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DualCPUEMA(async_update=True) matches sync output, auto-syncs, and closes safely."""
+    torch.manual_seed(99)
+    model = UDiTModel(UDiTConfig.micro_test()).to(dtype=torch.bfloat16)
+    ema_sync = DualCPUEMA(model, decays=(0.99, 0.999), update_every=1, async_update=False)
+    ema_async = DualCPUEMA(model, decays=(0.99, 0.999), update_every=1, async_update=True)
+    try:
+        for step in (1, 2, 3):
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.add_(0.01 * step)
+            assert ema_sync.maybe_update(model, step=step) is True
+            assert ema_async.maybe_update(model, step=step) is True
+            ema_async.wait_for_copy()
+
+        # state_dict() / export_ema_state_dict() / swap_to_model() must auto-wait safely
+        st_async = ema_async.state_dict()
+        st_sync = ema_sync.state_dict()
+        assert st_async["steps_since_update"] == st_sync["steps_since_update"]
+        for name in st_sync["fast"]:
+            assert torch.allclose(st_async["fast"][name], st_sync["fast"][name], atol=1e-6)
+            assert torch.allclose(st_async["slow"][name], st_sync["slow"][name], atol=1e-6)
+
+        exp_sync = ema_sync.export_ema_state_dict(which="fast", dtype=torch.bfloat16)
+        exp_async = ema_async.export_ema_state_dict(which="fast", dtype=torch.bfloat16)
+        for name in exp_sync:
+            assert torch.equal(exp_async[name], exp_sync[name])
+
+        ref_name = "stem_conv.weight"
+        live_before = dict(model.named_parameters())[ref_name].detach().clone()
+        with ema_async.swap_to_model(model, which="slow"):
+            swapped = dict(model.named_parameters())[ref_name].detach().clone()
+            assert torch.allclose(swapped.float(), st_sync["slow"][ref_name], atol=1e-2)
+        assert torch.equal(dict(model.named_parameters())[ref_name], live_before)
+
+        # close() while interpreter is finalizing must not raise
+        monkeypatch.setattr(sys, "is_finalizing", lambda: True)
+        ema_async.close()
+    finally:
+        monkeypatch.undo()
+        ema_async.close()
+
+
+def test_batched_muon_and_foreach_adamw_equivalence() -> None:
+    """Verify batched BF16Muon, foreach StochasticBF16AdamW, and sync-free clip_grad_norm."""
+    import math
+
+    from udit_train.optimizers import (
+        StochasticBF16AdamW,
+        newton_schulz_5_bf16,
+    )
+
+    # 1. BF16Muon equivalence (multi-slice + mixed shapes, both fp32_master modes)
+    for fp32_master in (False, True):
+        torch.manual_seed(321)
+        p_a1 = torch.nn.Parameter(torch.randn(192, 64, dtype=torch.bfloat16))
+        p_a2 = torch.nn.Parameter(torch.randn(192, 64, dtype=torch.bfloat16))
+        p_b = torch.nn.Parameter(torch.randn(64, 128, dtype=torch.bfloat16))
+        g_a1 = torch.randn_like(p_a1) * 0.1
+        g_a2 = torch.randn_like(p_a2) * 0.1
+        g_b = torch.randn_like(p_b) * 0.1
+
+        params = [(p_a1, g_a1, 3), (p_a2, g_a2, 3), (p_b, g_b, 1)]
+        lr, beta, wd = 1e-3, 0.95, 0.01
+
+        # Compute exact FP32-master reference manually via unbatched newton_schulz_5_bf16
+        ref_updates: list[torch.Tensor] = []
+        for p, g, n_sl in params:
+            gf = g.float()
+            bf = gf.mul(1.0 - beta)
+            u = gf.mul(1.0 - beta).add(bf, alpha=beta)
+            sl_rows = p.shape[0] // n_sl
+            orth = torch.cat(
+                [
+                    newton_schulz_5_bf16(u[s * sl_rows : (s + 1) * sl_rows], ns_steps=5).float()
+                    for s in range(n_sl)
+                ],
+                dim=0,
+            )
+            pf = p.detach().float() * (1.0 - lr * wd) - lr * orth
+            ref_updates.append(pf)
+
+        for p, g, _ in params:
+            p.grad = g.clone()
+        opt = BF16Muon(
+            [
+                {"params": [p_a1], "weight_decay": wd, "muon_num_slices": 3},
+                {"params": [p_a2], "weight_decay": wd, "muon_num_slices": 3},
+                {"params": [p_b], "weight_decay": wd, "muon_num_slices": 1},
+            ],
+            lr=lr,
+            momentum=beta,
+            ns_steps=5,
+            fp32_master_weights=fp32_master,
+        )
+        opt.step()
+
+        for (p, _, _), ref_pf in zip(params, ref_updates, strict=True):
+            if fp32_master:
+                assert torch.allclose(opt.state[p]["master_param"], ref_pf, atol=1e-6)
+                assert torch.equal(p.detach(), ref_pf.to(torch.bfloat16))
+            else:
+                # BF16 stochastic rounding deviates by at most 1 BF16 ULP from exact FP32 target
+                assert torch.allclose(p.detach().float(), ref_pf, rtol=1e-2, atol=1e-2)
+
+    # 2. Vectorized StochasticBF16AdamW with mixed grad=None and differing state["step"]
+    torch.manual_seed(654)
+    w1 = torch.nn.Parameter(torch.randn(32, dtype=torch.bfloat16))
+    w2 = torch.nn.Parameter(torch.randn(16, 8, dtype=torch.bfloat16))
+    g1_s1 = torch.randn_like(w1) * 0.2
+    g1_s2 = torch.randn_like(w1) * 0.2
+    g2_s2 = torch.randn_like(w2) * 0.2
+
+    adamw_fp32 = StochasticBF16AdamW(
+        [{"params": [w1, w2], "weight_decay": 0.02}],
+        lr=1e-3,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        fp32_master_weights=True,
+    )
+    w1_ref = w1.detach().float().clone()
+    w2_ref = w2.detach().float().clone()
+
+    # Step 1: only w1 has grad -> w1 step=1, w2 untouched
+    w1.grad = g1_s1.clone()
+    w2.grad = None
+    adamw_fp32.step()
+    assert adamw_fp32.state[w1]["step"] == 1
+    assert w2 not in adamw_fp32.state
+
+    # Step 2: both have grad -> w1 step=2, w2 step=1 (must be bucketed separately)
+    w1.grad = g1_s2.clone()
+    w2.grad = g2_s2.clone()
+    adamw_fp32.step()
+    assert adamw_fp32.state[w1]["step"] == 2
+    assert adamw_fp32.state[w2]["step"] == 1
+
+    # Reference computation for w1 (2 steps) and w2 (1 step)
+    lr_a, b1, b2, eps_a, wd_a = 1e-3, 0.9, 0.95, 1e-8, 0.02
+    m1 = torch.zeros_like(w1_ref)
+    v1 = torch.zeros_like(w1_ref)
+    for st_i, g in ((1, g1_s1.float()), (2, g1_s2.float())):
+        m1 = m1 * b1 + g * (1.0 - b1)
+        v1 = v1 * b2 + g * g * (1.0 - b2)
+        d1 = (v1.sqrt() / math.sqrt(1.0 - b2**st_i)) + eps_a
+        w1_ref = w1_ref * (1.0 - lr_a * wd_a) - (lr_a / (1.0 - b1**st_i)) * (m1 / d1)
+    g2f = g2_s2.float()
+    m2 = g2f * (1.0 - b1)
+    v2 = g2f * g2f * (1.0 - b2)
+    d2 = (v2.sqrt() / math.sqrt(1.0 - b2)) + eps_a
+    w2_ref = w2_ref * (1.0 - lr_a * wd_a) - (lr_a / (1.0 - b1)) * (m2 / d2)
+    assert torch.allclose(adamw_fp32.state[w1]["master_param"], w1_ref, atol=1e-6)
+    assert torch.allclose(adamw_fp32.state[w2]["master_param"], w2_ref, atol=1e-6)
+
+    # Also test BF16 SR branch (fp32_master_weights=False)
+    w3 = torch.nn.Parameter(torch.randn(64, dtype=torch.bfloat16))
+    w3_init = w3.detach().float().clone()
+    w3.grad = torch.randn_like(w3) * 0.5
+    adamw_sr = StochasticBF16AdamW(
+        [{"params": [w3], "weight_decay": 0.01}],
+        lr=1e-2,
+        fp32_master_weights=False,
+    )
+    adamw_sr.step()
+    assert (w3.detach().float() - w3_init).abs().mean().item() > 1e-4
+
+    # 3. clip_grad_norm_tensors() matches clip_grad_norm()
+    m_clip = UDiTModel(UDiTConfig.micro_test()).to(dtype=torch.bfloat16)
+    opt_clip = HybridOptimizer(m_clip, fp32_master_weights=False, use_8bit_adamw=False)
+    for p in m_clip.parameters():
+        p.grad = torch.randn_like(p) * 2.0
+    gn_m_t, gn_a_t = opt_clip.clip_grad_norm_tensors()
+    assert isinstance(gn_m_t, torch.Tensor) and gn_m_t.dtype == torch.float32
+    assert isinstance(gn_a_t, torch.Tensor) and gn_a_t.dtype == torch.float32
+    # Reset grads identically and compare scalar wrapper
+    for p in m_clip.parameters():
+        p.grad = torch.ones_like(p) * 0.1
+    gn_m_1, gn_a_1 = opt_clip.clip_grad_norm_tensors()
+    for p in m_clip.parameters():
+        p.grad = torch.ones_like(p) * 0.1
+    gn_m_2, gn_a_2 = opt_clip.clip_grad_norm()
+    assert float(gn_m_1.item()) == pytest.approx(gn_m_2, rel=1e-5)
+    assert float(gn_a_1.item()) == pytest.approx(gn_a_2, rel=1e-5)
+
+
+def test_decode_fp8_batch_frame_single_copy_roundtrip() -> None:
+    """Verify decode_fp8_batch_frame produces exact tensors with zero warnings."""
+    import warnings
+
+    from udit_train.lan_dataset import decode_fp8_batch_frame
+    from udit_train.wire import pack_fp8_batch_frame
+
+    s0 = _make_tiny_compact_sample(0, hw=(64, 64))
+    s1 = _make_tiny_compact_sample(1, hw=(64, 64))
+    frame = pack_fp8_batch_frame([s0, s1])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        decoded = decode_fp8_batch_frame(frame, pin_memory=False)
+    assert not any("not writable" in str(w.message) for w in caught)
+
+    assert decoded["latent_u8"].dtype == torch.uint8
+    assert decoded["latent_u8"].shape == (2, 32, 4, 4)
+    assert decoded["dino_u8"] is None and decoded["dino_scales"] is None
+    assert decoded["text_u8"].shape == (2, 1, 16)
+    assert decoded["text_mask"].tolist() == [[1], [1]]
+    assert decoded["latent_scales"].dtype == torch.float32
+    assert decoded["text_scales"].dtype == torch.float32
+    assert decoded["orig_ids"] == ["s_0", "s_1"]
+    assert decoded["bucket_hw"] == (64, 64)
+    assert torch.equal(decoded["latent_u8"], torch.zeros((2, 32, 4, 4), dtype=torch.uint8))
+
+
+def test_fast_fp8_linear_parity_nonsquare_and_ckpt(tmp_path: Path) -> None:
+    """Verify FastFP8Linear parity on non-square 640x416 (M%16!=0), eval exactness, & ckpt."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FastFP8Linear")
+
+    from udit_train.fp8_linear import FastFP8Linear
+
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    cfg = UDiTConfig(
+        latent_channels=32,
+        d_txt=512,
+        c_conv=512,
+        conv_expansion=2,
+        n_enc_conv=1,
+        n_dec_conv=1,
+        d_model=512,
+        n_heads=8,
+        d_head=64,
+        d_ffn=1024,
+        n_dit_blocks=2,
+        n_text_refiner=1,
+        time_sin_dim=128,
+        d_dino=64,
+        repa_tap_block=0,
+        grad_checkpointing="none",
+    )
+    m_bf16 = UDiTModel(cfg).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        m_bf16.out_conv.weight.normal_(0, 0.01)
+        m_bf16.adaln_dit.weight.normal_(0, 0.02)
+        m_bf16.adaln_conv.weight.normal_(0, 0.02)
+
+    m_fp8 = UDiTModel(cfg).to(device=device, dtype=torch.bfloat16)
+    m_fp8.load_state_dict(m_bf16.state_dict())
+    n_wrapped = m_fp8.enable_fp8_linear()
+    assert n_wrapped > 0
+    assert any(isinstance(m, FastFP8Linear) for m in m_fp8.modules())
+    # Non-persistent buffers must never pollute state_dict
+    sd_keys = list(m_fp8.state_dict().keys())
+    assert not any("_w_fp8" in k or "_w_scale" in k for k in sd_keys)
+    assert set(sd_keys) == set(m_bf16.state_dict().keys())
+
+    # 640x416 -> stride-32 grid 20x13 = 260 tokens; with mask_ratio=0.75 -> 65 visible tokens
+    # text_len=12 -> 77 tokens -> M=154 (154 % 16 != 0!) and conv M=2*40*26=2080
+    bs, h, w, seq_len = 2, 640, 416, 12
+    x_t = torch.randn(bs, 32, h // 8, w // 8, device=device, dtype=torch.bfloat16)
+    t = torch.rand(bs, device=device, dtype=torch.float32)
+    txt = torch.randn(bs, seq_len, cfg.d_txt, device=device, dtype=torch.bfloat16)
+    txt_mask = torch.ones(bs, seq_len, device=device, dtype=torch.uint8)
+    dino = torch.randn(bs, h // 16, w // 16, cfg.d_dino, device=device, dtype=torch.bfloat16)
+    v_tgt = torch.randn_like(x_t)
+
+    # eval() mode must fall back to exact BF16
+    m_bf16.eval()
+    m_fp8.eval()
+    with torch.no_grad():
+        g_e1 = torch.Generator(device=device).manual_seed(99)
+        g_e2 = torch.Generator(device=device).manual_seed(99)
+        out_eb = m_bf16(x_t, t, txt, txt_mask, mask_ratio=0.75, mask_generator=g_e1)
+        out_ef = m_fp8(x_t, t, txt, txt_mask, mask_ratio=0.75, mask_generator=g_e2)
+    assert torch.equal(out_eb.v_pred, out_ef.v_pred)
+
+    # train() mode parity vs BF16
+    m_bf16.train()
+    m_fp8.train()
+    g1 = torch.Generator(device=device).manual_seed(77)
+    ob = m_bf16(x_t, t, txt, txt_mask, mask_ratio=0.75, run_repa=True, mask_generator=g1)
+    lb = compute_weighted_rf_loss(
+        ob.v_pred, v_tgt, ob.vis_mask_32, 0.1
+    ) + 0.5 * compute_masked_repa_loss(ob.repa_pred, dino, ob.visible_indices)
+    lb.backward()
+
+    g2 = torch.Generator(device=device).manual_seed(77)
+    of = m_fp8(x_t, t, txt, txt_mask, mask_ratio=0.75, run_repa=True, mask_generator=g2)
+    lf = compute_weighted_rf_loss(
+        of.v_pred, v_tgt, of.vis_mask_32, 0.1
+    ) + 0.5 * compute_masked_repa_loss(of.repa_pred, dino, of.visible_indices)
+    lf.backward()
+
+    assert abs(float(lb.item()) - float(lf.item())) < 0.05
+    checked = 0
+    for (n, pb), (_, pf) in zip(m_bf16.named_parameters(), m_fp8.named_parameters(), strict=True):
+        if pb.grad is not None and pf.grad is not None and float(pb.grad.float().norm()) > 1e-5:
+            cos = torch.nn.functional.cosine_similarity(
+                pb.grad.float().flatten(), pf.grad.float().flatten(), dim=0
+            ).item()
+            assert cos >= 0.99, f"Gradient cosine too low for {n}: {cos:.5f}"
+            checked += 1
+    assert checked > 20
+
+    # Checkpoint save/load roundtrip with FastFP8Linear
+    opt = HybridOptimizer(m_fp8, fp32_master_weights=False, use_8bit_adamw=False)
+    ema = DualCPUEMA(m_fp8, update_every=10)
+    wsd = WSDSchedule(warmup_steps=10)
+    ckpt_p, _ = save_training_checkpoint(
+        tmp_path, m_fp8, opt, ema, wsd, step=1, seen_images=2, config={}, save_ema_export=False
+    )
+    m_reload = UDiTModel(cfg).to(device=device, dtype=torch.bfloat16)
+    m_reload.enable_fp8_linear()
+    load_training_checkpoint(ckpt_p, m_reload)
+    m_reload.refresh_fp8_weights()
+    for p1, p2 in zip(m_fp8.parameters(), m_reload.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+
+def test_muon_triton_ns5_accuracy() -> None:
+    """Verify Triton FP16-acc batched NS-5 matches FP32 reference and handles zeros."""
+    import math
+
+    from udit_train.optimizers import _newton_schulz_5_bf16_batched
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Triton NS-5")
+
+    device = torch.device("cuda")
+    torch.manual_seed(23)
+    for shape in ((2, 128, 256), (2, 256, 128), (2, 192, 192)):
+        g = torch.randn(shape, device=device, dtype=torch.float32)
+        out = _newton_schulz_5_bf16_batched(g, ns_steps=5).float()
+
+        rows, cols = shape[1], shape[2]
+        x = g.transpose(1, 2).contiguous() if rows > cols else g.clone()
+        x = x / x.flatten(1).norm(dim=1).clamp_min(1e-7).view(shape[0], 1, 1)
+        for _ in range(5):
+            gr = torch.bmm(x, x.transpose(1, 2))
+            gr2 = torch.bmm(gr, gr)
+            x = 3.4445 * x + torch.bmm(-4.7750 * gr + 2.0315 * gr2, x)
+        if rows > cols:
+            x = x.transpose(1, 2).contiguous()
+        ref = x * math.sqrt(max(1.0, float(rows) / float(cols)))
+
+        assert torch.isfinite(out).all()
+        cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+        assert cos >= 0.9999, f"NS-5 cosine {cos:.6f} < 0.9999 for {shape}"
+
+    zeros = torch.zeros((2, 128, 256), device=device, dtype=torch.float32)
+    z_out = _newton_schulz_5_bf16_batched(zeros, ns_steps=5)
+    assert torch.isfinite(z_out).all()
+    assert float(z_out.abs().max().item()) == 0.0
+
+
+def test_async_metrics_double_buffered_img_s() -> None:
+    """Regression test: async CUDA event double buffering yields sane img/s on every step."""
+    import train_udit
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for async CUDA event logging test")
+
+    cfg = {
+        "model": {
+            "micro_test": True,
+            "d_txt": 1024,
+            "enable_repa": True,
+            "grad_checkpointing": "none",
+            "compile_model": False,
+            "fp8_linear": False,
+        },
+        "data": {"source": "synthetic", "resolution": 128, "prefetch_batches": 4},
+        "train": {
+            "seed": 42,
+            "micro_batch_size": 2,
+            "grad_accum_steps": 2,
+            "max_steps": 3,
+            "mask_ratio_start": 0.5,
+            "mask_ratio_end": 0.5,
+            "repa_weight_start": 0.5,
+            "repa_weight_end": 0.5,
+            "log_every": 1,
+        },
+        "optimizer": {"fp32_master_weights": False, "use_8bit_adamw": False},
+        "ema": {"update_every": 10},
+        "checkpoint": {
+            "save_every_steps": 0,
+            "save_every_minutes": 0,
+            "cloud_backup_enabled": False,
+        },
+        "validation": {"every_steps": 0, "every_hours": 0},
+    }
+    args = train_udit.build_arg_parser().parse_args(
+        [
+            "--config",
+            "configs/train/stage1_512_mask75_8gb.yaml",
+            "--no-save",
+            "--skip-val",
+            "--no-cloud",
+        ]
+    )
+    summary = train_udit.train(cfg, args)
+    assert summary["steps_completed"] == 3
+    for key in ("first_step", "last_step"):
+        rec = summary[key]
+        assert rec is not None
+        assert 0.1 < float(rec["img_s"]) < 10000.0, f"Insane img_s in {key}: {rec['img_s']}"
+
+
+def test_hybrid_optimizer_adamw_backend_migration_resume() -> None:
+    """Verify loading a StochasticBF16AdamW checkpoint into AdamW8bit resets AdamW cleanly."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for AdamW8bit migration test")
+
+    device = torch.device("cuda")
+    torch.manual_seed(31)
+    model = UDiTModel(UDiTConfig.micro_test()).to(device=device, dtype=torch.bfloat16)
+
+    opt_src = HybridOptimizer(model, fp32_master_weights=False, use_8bit_adamw=False)
+    for p in model.parameters():
+        p.grad = torch.randn_like(p) * 0.01
+    opt_src.step()
+    src_sd = opt_src.state_dict()
+    assert src_sd["adamw_backend"] == "StochasticBF16AdamW"
+    saved_muon_buf = opt_src.muon.state[opt_src.muon_params[0]]["momentum_buffer"].clone()
+
+    opt_dst = HybridOptimizer(model, fp32_master_weights=False, use_8bit_adamw=True)
+    if opt_dst.adamw_backend != "AdamW8bit":
+        pytest.skip("bitsandbytes AdamW8bit unavailable in environment")
+
+    opt_dst.load_state_dict(src_sd)
+    loaded_muon_buf = opt_dst.muon.state[opt_dst.muon_params[0]]["momentum_buffer"]
+    assert torch.equal(loaded_muon_buf, saved_muon_buf)
+    assert len(opt_dst.adamw.state) == 0
+
+    for p in model.parameters():
+        p.grad = torch.randn_like(p) * 0.01
+    opt_dst.step()
+    for p in model.parameters():
+        assert torch.isfinite(p).all()
+
+
+def test_fast_fp8_linear_tiny_gradients_and_e5m2_backward() -> None:
+    """Verify hybrid E4M3/E5M2 FP8 preserves tiny (1e-12) gradients and exact zeros."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FastFP8Linear E5M2 test")
+
+    from udit_train.fp8_linear import FastFP8Linear
+
+    device = torch.device("cuda")
+    torch.manual_seed(41)
+
+    # 1. quant_fp8_e5m2_dual dtype, padding, transpose, and zero handling
+    x_odd = torch.randn(53, 512, device=device, dtype=torch.bfloat16) * 1e-12
+    qr, qt, sc = torch.ops.udit.quant_fp8_e5m2_dual(x_odd)
+    assert qr.dtype == torch.float8_e5m2 and qt.dtype == torch.float8_e5m2
+    assert qr.shape == (64, 512) and qt.shape == (512, 64)
+    assert torch.equal(qr.t().contiguous(), qt)
+    assert float(sc.item()) > 0.0 and float(sc.item()) < 1e-13
+    assert (qr[53:].float() == 0).all()
+
+    z_qr, z_qt, z_sc = torch.ops.udit.quant_fp8_e5m2_dual(
+        torch.zeros(32, 512, device=device, dtype=torch.bfloat16)
+    )
+    assert torch.isfinite(z_qr.float()).all() and float(z_qr.float().abs().max().item()) == 0.0
+    assert torch.isfinite(z_qt.float()).all() and float(z_sc.item()) == 1.0
+
+    # 2. Tiny gradient parity (dY ~ 1e-12 would underflow under a 1e-12 scale floor)
+    lin_ref = torch.nn.Linear(512, 512, bias=True, device=device, dtype=torch.bfloat16)
+    lin_fp8 = FastFP8Linear(
+        torch.nn.Linear(512, 512, bias=True, device=device, dtype=torch.bfloat16)
+    )
+    with torch.no_grad():
+        lin_fp8.weight.copy_(lin_ref.weight)
+        assert lin_fp8.bias is not None and lin_ref.bias is not None
+        lin_fp8.bias.copy_(lin_ref.bias)
+    lin_fp8.refresh_fp8_weight()
+
+    x_ref = torch.randn(4, 17, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+    x_fp8 = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(4, 17, 512, device=device, dtype=torch.bfloat16) * 1e-12
+
+    lin_ref(x_ref).backward(dy)
+    lin_fp8(x_fp8).backward(dy)
+
+    assert x_ref.grad is not None and x_fp8.grad is not None
+    assert lin_ref.weight.grad is not None and lin_fp8.weight.grad is not None
+    assert torch.isfinite(x_fp8.grad).all() and torch.isfinite(lin_fp8.weight.grad).all()
+    assert float(lin_fp8.weight.grad.float().norm().item()) > 0.0
+    cos_dx = torch.nn.functional.cosine_similarity(
+        x_ref.grad.double().flatten(), x_fp8.grad.double().flatten(), dim=0, eps=1e-38
+    ).item()
+    cos_dw = torch.nn.functional.cosine_similarity(
+        lin_ref.weight.grad.double().flatten(),
+        lin_fp8.weight.grad.double().flatten(),
+        dim=0,
+        eps=1e-38,
+    ).item()
+    assert cos_dx >= 0.985, f"Tiny-grad dX cosine too low: {cos_dx:.5f}"
+    assert cos_dw >= 0.985, f"Tiny-grad dW cosine too low: {cos_dw:.5f}"
+
+    # 3. Zero-weight + zero-grad produces exact zeros with no NaN
+    with torch.no_grad():
+        lin_fp8.weight.zero_()
+    lin_fp8.refresh_fp8_weight()
+    x_z = torch.randn(2, 16, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+    lin_fp8.zero_grad(set_to_none=True)
+    lin_fp8(x_z).backward(torch.zeros(2, 16, 512, device=device, dtype=torch.bfloat16))
+    assert x_z.grad is not None and torch.isfinite(x_z.grad).all()
+    assert float(x_z.grad.abs().max().item()) == 0.0
+    assert lin_fp8.weight.grad is not None and torch.isfinite(lin_fp8.weight.grad).all()
+    assert float(lin_fp8.weight.grad.abs().max().item()) == 0.0
+
+
+def test_async_adamw8bit_skips_per_param_cuda_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _AsyncAdamW8bit matches bnb.optim.AdamW8bit with zero cuda.synchronize() calls."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for _AsyncAdamW8bit sync test")
+
+    import bitsandbytes as bnb  # type: ignore[import-not-found]
+    from udit_train.optimizers import _build_adamw_optimizer
+
+    device = torch.device("cuda")
+    torch.manual_seed(55)
+    p_ref = torch.nn.Parameter(torch.randn(128, device=device, dtype=torch.bfloat16))
+    p_async = torch.nn.Parameter(p_ref.detach().clone())
+    g = torch.randn(128, device=device, dtype=torch.bfloat16) * 0.1
+    p_ref.grad = g.clone()
+    p_async.grad = g.clone()
+
+    opt_ref = bnb.optim.AdamW8bit([{"params": [p_ref]}], lr=1e-3, betas=(0.9, 0.95))
+    opt_async, backend = _build_adamw_optimizer(
+        [{"params": [p_async]}],
+        lr=1e-3,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+        fp32_master_weights=False,
+        use_8bit=True,
+    )
+    assert backend == "AdamW8bit"
+
+    opt_ref.step()
+    sync_calls = 0
+    orig_sync = torch.cuda.synchronize
+
+    def _counting_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _counting_sync)
+    opt_async.step()
+    assert sync_calls == 0, f"Expected 0 cuda.synchronize() calls, got {sync_calls}"
+    orig_sync()
+    assert torch.equal(p_ref.detach(), p_async.detach())

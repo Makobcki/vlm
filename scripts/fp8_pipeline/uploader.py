@@ -289,7 +289,14 @@ class _BaseUploader:
     def remote_exists(self, remote_path: str) -> bool:
         raise NotImplementedError
 
-    def upload_bytes(self, data: bytes | io.BytesIO, remote_path: str) -> int:
+    def upload_bytes(
+        self,
+        data: bytes | io.BytesIO,
+        remote_path: str,
+        *,
+        expected_md5: str | None = None,
+        use_folder_cache: bool = False,
+    ) -> int:
         raise NotImplementedError
 
     def upload_file(self, local_path: str | Path, remote_path: str) -> int:
@@ -511,6 +518,8 @@ class _BaseUploader:
         metadata_part_name: str,
         metadata_parquet_bytes: bytes,
         state_db: PipelineStateDB,
+        *,
+        tar_md5: str | None = None,
     ) -> tuple[str, str]:
         """Verify 700 GB/day quota and upload both `.tar` shard and `metadata/part_*.parquet`.
 
@@ -548,8 +557,17 @@ class _BaseUploader:
         remote_meta = self.remote_metadata_part_path(metadata_part_name)
 
         try:
-            self.upload_bytes(tar_buffer, remote_tar)
-            self.upload_bytes(metadata_parquet_bytes, remote_meta)
+            self.upload_bytes(
+                tar_buffer,
+                remote_tar,
+                expected_md5=tar_md5,
+                use_folder_cache=True,
+            )
+            self.upload_bytes(
+                metadata_parquet_bytes,
+                remote_meta,
+                use_folder_cache=True,
+            )
             return remote_tar, remote_meta
         finally:
             if quota_lock is not None:
@@ -869,16 +887,24 @@ class RcloneRcatUploader(_BaseUploader):
                     remote_path,
                 )
 
-    def upload_bytes(self, data: bytes | io.BytesIO, remote_path: str) -> int:
+    def upload_bytes(
+        self,
+        data: bytes | io.BytesIO,
+        remote_path: str,
+        *,
+        expected_md5: str | None = None,
+        use_folder_cache: bool = False,
+    ) -> int:
         """Stream in-memory bytes directly to `remote_path` via `rclone rcat --size` with retries.
 
         Retries up to `cfg.rclone.retries` (default 5) times with exponential backoff using the
         exact same in-memory buffer, then verifies remote size + SHA-256 via `rclone lsjson`.
         """
+        _ = use_folder_cache
         payload = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
         size_bytes = len(payload)
         expected_sha256 = hashlib.sha256(payload).hexdigest()
-        expected_md5 = hashlib.md5(payload).hexdigest()
+        expected_md5 = expected_md5 if expected_md5 else hashlib.md5(payload).hexdigest()
 
         if self.local_only:
             logger.info(
@@ -992,6 +1018,9 @@ class GDriveAPIUploader(_BaseUploader):
         self._quota_lock = threading.Lock()
         self._reserved_upload_bytes = 0
         self._folder_cache: dict[tuple[str, str], str] = {}
+        self._known_files_lock = threading.Lock()
+        self._known_files_by_folder: dict[str, set[str]] = {}
+        self._enable_folder_cache = session_factory is None
 
     def remote_path(self, subpath: str = "") -> str:
         """Join the configured remote root with a relative subpath."""
@@ -1472,13 +1501,71 @@ class GDriveAPIUploader(_BaseUploader):
         finally:
             self._close_response(resp)
 
+    def _folder_may_contain(self, parent_id: str, filename: str) -> bool:
+        """Return True if `filename` might already exist in `parent_id` (populates once lazily)."""
+        with self._known_files_lock:
+            known = self._known_files_by_folder.get(parent_id)
+            if known is not None:
+                return filename in known
+
+        # Lazily fetch existing filenames in this folder once (avoids 2 API calls per shard).
+        query = (
+            f"'{_escape_drive_query_value(parent_id)}' in parents "
+            f"and mimeType!='{GDRIVE_FOLDER_MIME}' and trashed=false"
+        )
+        names: set[str] = set()
+        page_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "q": query,
+                "fields": "nextPageToken,files(name)",
+                "pageSize": 1000,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            resp = self._request_with_retries(
+                "GET",
+                f"{GDRIVE_API_BASE}/files",
+                op_label=f"Drive preload folder listing {parent_id}",
+                params=params,
+                expected_statuses=frozenset({200}),
+                retry_403=True,
+            )
+            try:
+                payload = resp.json()
+            finally:
+                self._close_response(resp)
+            if isinstance(payload, dict) and isinstance(payload.get("files"), list):
+                for entry in payload["files"]:
+                    nm = str(entry.get("name") or "")
+                    if nm:
+                        names.add(nm)
+            page_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
+            if not page_token:
+                break
+
+        with self._known_files_lock:
+            existing_set = self._known_files_by_folder.setdefault(parent_id, set())
+            existing_set.update(names)
+            return filename in existing_set
+
+    def _record_known_file(self, parent_id: str, filename: str) -> None:
+        with self._known_files_lock:
+            known = self._known_files_by_folder.get(parent_id)
+            if known is not None:
+                known.add(filename)
+
     def _upload_resumable(
         self,
         remote_path: str,
         total_size: int,
         expected_md5: str,
-        read_chunk: Callable[[int, int], bytes],
+        read_chunk: Callable[[int, int], bytes | memoryview],
         content_type: str = "application/octet-stream",
+        *,
+        use_folder_cache: bool = False,
     ) -> dict[str, Any]:
         """Upload arbitrary bytes via Drive API v3 resumable protocol with Range recovery."""
         folder_parts, filename = self._split_remote_path(remote_path)
@@ -1497,8 +1584,18 @@ class GDriveAPIUploader(_BaseUploader):
 
         while attempts_used < max_attempts:
             try:
-                existing = self._list_files_in_folder(parent_id, filename, exclude_folders=True)
-                existing_id = str(_pick_latest_file(existing)["id"]) if existing else None
+                if (
+                    use_folder_cache
+                    and self._enable_folder_cache
+                    and attempts_used == 0
+                    and not self._folder_may_contain(parent_id, filename)
+                ):
+                    existing_id = None
+                else:
+                    existing = self._list_files_in_folder(
+                        parent_id, filename, exclude_folders=True
+                    )
+                    existing_id = str(_pick_latest_file(existing)["id"]) if existing else None
                 session_uri = self._initiate_resumable_upload(
                     parent_id=parent_id,
                     filename=filename,
@@ -1555,6 +1652,7 @@ class GDriveAPIUploader(_BaseUploader):
                             self._verify_upload_response(
                                 meta, remote_path, total_size, expected_md5
                             )
+                            self._record_known_file(parent_id, filename)
                             return dict(meta)
                         if status == 308:
                             new_offset = _parse_range_end(resp.headers.get("Range"))
@@ -1615,6 +1713,8 @@ class GDriveAPIUploader(_BaseUploader):
                         last_err = exc
                     finally:
                         self._close_response(resp)
+                        if isinstance(chunk, memoryview):
+                            chunk.release()
 
                     # Handle Drive API rate-limit (HTTP 429 or 403 rateLimitExceeded) without
                     # burning extra quota on a Range status probe (rejected pre-body at gateway).
@@ -1678,6 +1778,7 @@ class GDriveAPIUploader(_BaseUploader):
                             self._verify_upload_response(
                                 value, remote_path, total_size, expected_md5
                             )
+                            self._record_known_file(parent_id, filename)
                             return dict(value)
                         if state == "resume":
                             offset = int(value)
@@ -1719,13 +1820,20 @@ class GDriveAPIUploader(_BaseUploader):
             f"Drive upload exhausted {max_attempts} attempts for {remote_path}: {last_err}"
         ) from last_err
 
-    def upload_bytes(self, data: bytes | io.BytesIO, remote_path: str) -> int:
+    def upload_bytes(
+        self,
+        data: bytes | io.BytesIO,
+        remote_path: str,
+        *,
+        expected_md5: str | None = None,
+        use_folder_cache: bool = False,
+    ) -> int:
         """Upload in-memory bytes to Drive via resumable upload with size and MD5 verification."""
         if isinstance(data, io.BytesIO):
             view = data.getbuffer()
             try:
                 size_bytes = len(view)
-                expected_md5 = hashlib.md5(view).hexdigest()
+                resolved_md5 = expected_md5 if expected_md5 else hashlib.md5(view).hexdigest()
 
                 if self.local_only:
                     logger.info(
@@ -1745,8 +1853,9 @@ class GDriveAPIUploader(_BaseUploader):
                 self._upload_resumable(
                     remote_path=remote_path,
                     total_size=size_bytes,
-                    expected_md5=expected_md5,
-                    read_chunk=lambda off, length: bytes(view[off : off + length]),
+                    expected_md5=resolved_md5,
+                    read_chunk=lambda off, length: view[off : off + length],
+                    use_folder_cache=use_folder_cache,
                 )
                 return size_bytes
             finally:
@@ -1754,7 +1863,7 @@ class GDriveAPIUploader(_BaseUploader):
 
         payload = bytes(data)
         size_bytes = len(payload)
-        expected_md5 = hashlib.md5(payload).hexdigest()
+        resolved_md5 = expected_md5 if expected_md5 else hashlib.md5(payload).hexdigest()
 
         if self.local_only:
             logger.info(
@@ -1774,8 +1883,9 @@ class GDriveAPIUploader(_BaseUploader):
         self._upload_resumable(
             remote_path=remote_path,
             total_size=size_bytes,
-            expected_md5=expected_md5,
+            expected_md5=resolved_md5,
             read_chunk=lambda off, length: payload[off : off + length],
+            use_folder_cache=use_folder_cache,
         )
         return size_bytes
 

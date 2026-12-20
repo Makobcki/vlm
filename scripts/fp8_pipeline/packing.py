@@ -127,6 +127,7 @@ class PackedShardBuffer:
     num_samples: int
     sample_records: list[tuple[str, str, str, str]]  # (sample_uid, orig_id, source, pool)
     metadata_rows: list[dict[str, Any]]
+    md5: str = ""
 
 
 def _add_bytes_member(tf: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -191,7 +192,16 @@ def pack_samples_to_bytesio(
 
     raw_view = tar_buf.getbuffer()
     size_bytes = len(raw_view)
-    sha256 = hashlib.sha256(raw_view).hexdigest()
+    h_sha256 = hashlib.sha256()
+    h_md5 = hashlib.md5()
+    # Single cache-warm pass over 4 MiB chunks computes both SHA-256 (state.db) and MD5 (GDrive).
+    chunk_step = 4 * 1024 * 1024
+    for pos in range(0, size_bytes, chunk_step):
+        chunk = raw_view[pos : pos + chunk_step]
+        h_sha256.update(chunk)
+        h_md5.update(chunk)
+    sha256 = h_sha256.hexdigest()
+    md5_hex = h_md5.hexdigest()
     raw_view.release()
     tar_buf.seek(0)
 
@@ -205,6 +215,7 @@ def pack_samples_to_bytesio(
         num_samples=len(ordered),
         sample_records=sample_records,
         metadata_rows=metadata_rows,
+        md5=md5_hex,
     )
 
 

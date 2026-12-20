@@ -80,6 +80,7 @@ class _ReadyBatch:
     prompts: list[str]
     max_text_len: int
     pretokenized: dict[str, torch.Tensor] | None = None
+    bucket_hw: tuple[int, int] = (0, 0)
 
 
 @dataclass
@@ -634,6 +635,7 @@ class _BatchAssembler:
             maxsize=max(1, int(ready_queue_size))
         )
         self._free_pinned: dict[tuple[int, int, int], list[torch.Tensor]] = {}
+        self._free_np_bufs: dict[tuple[int, int, int], list[np.ndarray]] = {}
         self._pinned_lock = threading.Lock()
         self._error: BaseException | None = None
         self._error_lock = threading.Lock()
@@ -670,6 +672,25 @@ class _BatchAssembler:
             if len(bucket) < 2:
                 bucket.append(tensor)
 
+    def release_np_buf(self, arr: np.ndarray | None) -> None:
+        """Return a pre-allocated uint8 numpy staging array to avoid mmap/page-fault storms."""
+        if arr is None or self._use_pinned or arr.ndim != 4 or arr.shape[0] == 0:
+            return
+        key = (int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2]))
+        with self._pinned_lock:
+            bucket = self._free_np_bufs.setdefault(key, [])
+            if len(bucket) < 2:
+                bucket.append(arr)
+
+    def release_batch_buffer(self, batch: _ReadyBatch) -> None:
+        """Release whichever staging buffer (pinned tensor or reusable numpy) backs `batch`."""
+        if batch.pinned_tensor is not None:
+            self.release_pinned(batch.pinned_tensor)
+            batch.pinned_tensor = None
+        elif batch.rgb_arr is not None and batch.rgb_arr.size > 0:
+            self.release_np_buf(batch.rgb_arr)
+            batch.rgb_arr = np.empty((0, 0, 0, 3), dtype=np.uint8)
+
     def _acquire_pinned(self, b: int, bh: int, bw: int) -> torch.Tensor:
         key = (b, bh, bw)
         with self._pinned_lock:
@@ -677,6 +698,14 @@ class _BatchAssembler:
             if bucket:
                 return bucket.pop()
         return torch.empty((b, bh, bw, 3), dtype=torch.uint8, pin_memory=True)
+
+    def _acquire_np_buf(self, b: int, bh: int, bw: int) -> np.ndarray:
+        key = (b, bh, bw)
+        with self._pinned_lock:
+            bucket = self._free_np_bufs.get(key)
+            if bucket:
+                return bucket.pop()
+        return np.empty((b, bh, bw, 3), dtype=np.uint8)
 
     def _put_ready(self, batch: _ReadyBatch) -> bool:
         while not self._local_stop.is_set():
@@ -728,8 +757,10 @@ class _BatchAssembler:
                     rgb_arr[i] = it.rgb_u8
                     it.rgb_u8 = None
             else:
-                rgb_arr = np.stack([it.rgb_u8 for it in items], axis=0)  # type: ignore[arg-type]
-                for it in items:
+                rgb_arr = self._acquire_np_buf(b, bh, bw)
+                for i, it in enumerate(items):
+                    assert it.rgb_u8 is not None
+                    rgb_arr[i] = it.rgb_u8
                     it.rgb_u8 = None
 
             prompts = [it.prompt for it in items]
@@ -755,10 +786,11 @@ class _BatchAssembler:
                 prompts=prompts,
                 max_text_len=l_max,
                 pretokenized=pretoks,
+                bucket_hw=(bh, bw),
             )
             ok = self._put_ready(batch)
-            if not ok and pinned_t is not None:
-                self.release_pinned(pinned_t)
+            if not ok:
+                self.release_batch_buffer(batch)
             return ok
 
         try:
@@ -807,18 +839,19 @@ class _BatchAssembler:
             self._push_sentinel()
 
     def stop_and_join(self, timeout: float = 10.0) -> None:
-        """Stop the batch assembler cleanly and release any queued pinned buffers."""
+        """Stop the batch assembler cleanly and release any queued staging buffers."""
         self._local_stop.set()
         while True:
             try:
                 item = self.ready_queue.get_nowait()
-                if item is not None and item.pinned_tensor is not None:
-                    self.release_pinned(item.pinned_tensor)
+                if item is not None:
+                    self.release_batch_buffer(item)
             except queue.Empty:
                 break
         self._thread.join(timeout=timeout)
         with self._pinned_lock:
             self._free_pinned.clear()
+            self._free_np_bufs.clear()
 
 
 class _PostProcessWorker:
@@ -1076,14 +1109,25 @@ class _AsyncUploadWorker:
                     job.packed = packed
                     job.metadata_parquet_bytes = build_metadata_parquet_bytes(packed.metadata_rows)
 
-                remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
-                    shard_name=job.packed.shard_name,
-                    resolution_tier=job.packed.resolution_tier,
-                    tar_buffer=job.packed.tar_buffer,
-                    metadata_part_name=job.metadata_part_name,
-                    metadata_parquet_bytes=job.metadata_parquet_bytes,
-                    state_db=self.state_db,
-                )
+                if isinstance(self.uploader, (GDriveAPIUploader, RcloneRcatUploader)):
+                    remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
+                        shard_name=job.packed.shard_name,
+                        resolution_tier=job.packed.resolution_tier,
+                        tar_buffer=job.packed.tar_buffer,
+                        metadata_part_name=job.metadata_part_name,
+                        metadata_parquet_bytes=job.metadata_parquet_bytes,
+                        state_db=self.state_db,
+                        tar_md5=job.packed.md5 or None,
+                    )
+                else:
+                    remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
+                        shard_name=job.packed.shard_name,
+                        resolution_tier=job.packed.resolution_tier,
+                        tar_buffer=job.packed.tar_buffer,
+                        metadata_part_name=job.metadata_part_name,
+                        metadata_parquet_bytes=job.metadata_parquet_bytes,
+                        state_db=self.state_db,
+                    )
 
                 # Optional tiny local copy of partitioned metadata parquet
                 if self.cfg.rclone.save_local_metadata_parts:
@@ -1559,9 +1603,12 @@ def run_streaming_pipeline(
                             nonlocal pool_enc_512, pool_enc_1024, last_prog_t
                             nonlocal last_prog_count, win_gpu_s
                             batch_n = len(done_ready.items)
-                            if batch_n > 0 and done_ready.rgb_arr.ndim == 4:
-                                _, sh_h, sh_w, _ = done_ready.rgb_arr.shape
-                                _seen_shapes.add((done_ready.res_tier, int(sh_h), int(sh_w)))
+                            if batch_n > 0:
+                                sh_h, sh_w = done_ready.bucket_hw
+                                if sh_h <= 0 and done_ready.rgb_arr.ndim == 4:
+                                    _, sh_h, sh_w, _ = done_ready.rgb_arr.shape
+                                if sh_h > 0 and sh_w > 0:
+                                    _seen_shapes.add((done_ready.res_tier, int(sh_h), int(sh_w)))
                             _post_worker.submit(done_ready.res_tier, done_ready.items, encoded_list)
                             if done_ready.res_tier == 512:
                                 pool_enc_512 += batch_n
@@ -1626,12 +1673,15 @@ def run_streaming_pipeline(
                                             eof_seen = True
                                             break
                                         t_sub_0 = time.monotonic()
-                                        handle = encoder.submit_batch(
-                                            rgb_batch_u8=ready.rgb_arr,
-                                            prompts=ready.prompts,
-                                            resolution_tier=ready.res_tier,
-                                            max_text_len=ready.max_text_len,
-                                        )
+                                        try:
+                                            handle = encoder.submit_batch(
+                                                rgb_batch_u8=ready.rgb_arr,
+                                                prompts=ready.prompts,
+                                                resolution_tier=ready.res_tier,
+                                                max_text_len=ready.max_text_len,
+                                            )
+                                        finally:
+                                            assembler.release_batch_buffer(ready)
                                         win_gpu_s += time.monotonic() - t_sub_0
                                         pending_gpu.append((ready, handle))
 
@@ -1691,7 +1741,7 @@ def run_streaming_pipeline(
                                                 max_text_len=ready.max_text_len,
                                             )
                                     finally:
-                                        assembler.release_pinned(ready.pinned_tensor)
+                                        assembler.release_batch_buffer(ready)
                                     win_gpu_s += time.monotonic() - t_gpu_0
                                     _record_encoded_batch(ready, encoded_list)
                                     if (

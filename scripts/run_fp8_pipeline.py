@@ -90,7 +90,18 @@ def main() -> int:
 
             if torch.cuda.is_available():
                 gpu_name = torch.cuda.get_device_name(0)
-                if "A100" in gpu_name and cfg.runtime.vram_ceiling_gb <= 24.0:
+                if (
+                    "RTX PRO 6000" in gpu_name or "Blackwell" in gpu_name
+                ) and cfg.runtime.vram_ceiling_gb <= 40.0:
+                    logging.warning(
+                        "Detected %s while running %s (vram_ceiling_gb=%.1f, batch_size_512=%d). "
+                        "Use `--config config_colab_g4_10m.yaml` for peak throughput on G4!",
+                        gpu_name,
+                        args.config,
+                        cfg.runtime.vram_ceiling_gb,
+                        cfg.runtime.batch_size_512,
+                    )
+                elif "A100" in gpu_name and cfg.runtime.vram_ceiling_gb <= 24.0:
                     logging.warning(
                         "Detected %s while running %s (vram_ceiling_gb=%.1f, batch_size_512=%d). "
                         "Use `--config config_colab_a100_10m.yaml` for 100+ img/s on A100!",

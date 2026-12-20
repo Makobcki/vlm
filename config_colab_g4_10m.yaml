@@ -32,7 +32,7 @@ models:
     search_query: "Qwen3.5-0.8B"
     hidden_state_index: -2
     expected_hidden_size: 1024
-    # Pure BF16 on A100 (~1.5 GB VRAM, avoids torchao dequantization overhead)
+    # Pure BF16 on RTX PRO 6000 Blackwell (~1.5 GB VRAM, avoids torchao dequantization overhead)
     weight_only_quant: "none"
   dino:
     primary_repo: "timm/vit_small_patch16_dinov3.lvd1689m"
@@ -214,16 +214,16 @@ runtime:
   qwen_compile_mode: "reduce-overhead"
   cudnn_benchmark: true
   qwen_quantization: "none"
-  # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)
+  # Larger shards halve Drive API overhead (~480-512 MB per shard, 6 parallel pack+upload workers)
   shard_target_mb: 480
   shard_max_mb: 512
   # Must stay >= 8 buckets * batch_size_512 (768); 2.0x margin (1536) keeps rare ~4% buckets in CUDA Graphs
   max_buffered_rgb_items: 1536
-  prefetch_queue_size: 1024
-  prefetch_per_source: 128
-  decode_workers: 24
-  danbooru_stream_workers: 10
-  upload_workers: 4
+  prefetch_queue_size: 1536
+  prefetch_per_source: 192
+  decode_workers: 32
+  danbooru_stream_workers: 14
+  upload_workers: 6
   # Run GPU encoders in a dedicated spawn process (zero GIL contention from I/O/decode/pack threads)
   isolate_gpu_process: true
   # Bicubic with reducing_gap=2.0 is ~25% faster on CPU than Lanczos while avoiding ringing on anime

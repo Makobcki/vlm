@@ -237,9 +237,32 @@ def _gpu_worker_main(
     shm_out: shared_memory.SharedMemory | None = None
     in_mv: memoryview | None = None
     out_mv: memoryview | None = None
+    registered_ptrs: list[int] = []
+    shm_out_pinned = False
     encoder: Any | None = None
     cache_path_obj = Path(compile_cache_path) if compile_cache_path else None
     cache_saved_once = False
+
+    def _try_pin_shm(mv: memoryview) -> int | None:
+        """Pin a SharedMemory buffer with CUDA (`cudaHostRegisterPortable`) for direct DMA."""
+        try:
+            import torch
+
+            if device != "cuda" or not torch.cuda.is_available():
+                return None
+            arr = np.ndarray((len(mv),), dtype=np.uint8, buffer=mv)
+            ptr = int(arr.ctypes.data)
+            nbytes = int(arr.nbytes)
+            del arr
+            if ptr == 0 or nbytes == 0:
+                return None
+            rc = torch.cuda.cudart().cudaHostRegister(ptr, nbytes, 1)
+            if int(rc) == 0:
+                return ptr
+            logger.debug("cudaHostRegister returned %s; falling back to staged copies.", rc)
+        except Exception as exc:
+            logger.debug("cudaHostRegister unavailable (%s); falling back to staged copies.", exc)
+        return None
 
     try:
         shm_in = shared_memory.SharedMemory(name=shm_in_name)
@@ -259,6 +282,22 @@ def _gpu_worker_main(
             manifest = ModelsManifest.load(Path(manifest_path))
             pca = require_dino_pca(cfg.pca_path)
             encoder = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
+
+        # Pin SharedMemory segments AFTER CUDA context init for direct H2D & D2H DMA.
+        if device == "cuda":
+            in_ptr = _try_pin_shm(in_mv)
+            if in_ptr is not None:
+                registered_ptrs.append(in_ptr)
+            out_ptr = _try_pin_shm(out_mv)
+            if out_ptr is not None:
+                registered_ptrs.append(out_ptr)
+                shm_out_pinned = True
+            if registered_ptrs:
+                logger.info(
+                    "GPU worker pinned SharedMemory via cudaHostRegister (in=%s, out=%s)",
+                    in_ptr is not None,
+                    shm_out_pinned,
+                )
 
         eff_512 = (
             int(encoder.effective_batch_size(512))
@@ -320,18 +359,38 @@ def _gpu_worker_main(
                         buffer=in_slice_mv,
                     )
 
-                items = encoder.encode_batch(
-                    rgb_batch_u8=rgb_arr,
-                    prompts=prompts,
-                    resolution_tier=resolution_tier,
-                    max_text_len=max_text_len,
-                    encode_dino=encode_dino,
-                    return_debug=return_debug,
-                )
                 out_base = slot_idx * out_slot_bytes
                 out_slot_mv = out_mv[out_base : out_base + out_slot_bytes]
-                use_shm, metas = _pack_items_to_shm(items, out_slot_mv, return_debug=return_debug)
-                del items
+                direct_res: tuple[bool, list[tuple[Any, ...]]] | None = None
+                if (
+                    not return_debug
+                    and shm_out_pinned
+                    and hasattr(encoder, "encode_batch_into_shm")
+                ):
+                    direct_res = encoder.encode_batch_into_shm(
+                        rgb_batch_u8=rgb_arr,
+                        prompts=prompts,
+                        resolution_tier=resolution_tier,
+                        max_text_len=max_text_len,
+                        out_slot_mv=out_slot_mv,
+                        encode_dino=encode_dino,
+                        out_slot_pinned=True,
+                    )
+                if direct_res is not None:
+                    use_shm, metas = direct_res
+                else:
+                    items = encoder.encode_batch(
+                        rgb_batch_u8=rgb_arr,
+                        prompts=prompts,
+                        resolution_tier=resolution_tier,
+                        max_text_len=max_text_len,
+                        encode_dino=encode_dino,
+                        return_debug=return_debug,
+                    )
+                    use_shm, metas = _pack_items_to_shm(
+                        items, out_slot_mv, return_debug=return_debug
+                    )
+                    del items
 
                 eff_512 = (
                     int(encoder.effective_batch_size(512))
@@ -394,6 +453,20 @@ def _gpu_worker_main(
             resp_conn.send(("CLOSED", final_peak))
         except Exception:
             pass
+        if registered_ptrs:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    cudart = torch.cuda.cudart()
+                    for ptr in registered_ptrs:
+                        try:
+                            cudart.cudaHostUnregister(ptr)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            registered_ptrs.clear()
         if in_mv is not None:
             try:
                 in_mv.release()

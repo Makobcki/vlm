@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from .device import parse_accelerator
+
 
 def load_dotenv(env_path: str | Path = ".env") -> dict[str, str]:
     """Load simple KEY=VALUE pairs from a local .env file without overriding OS env."""
@@ -42,11 +44,14 @@ class EnvironmentConfig:
 
 @dataclass
 class RuntimeConfig:
-    """Simultaneous 3-encoder GPU batching, VRAM cap, and in-memory shard bounds."""
+    """Simultaneous 3-encoder accelerator batching, VRAM cap, and in-memory shard bounds."""
 
+    accelerator: str = "auto"
     vram_ceiling_gb: float = 6.5
     batch_size_512: int = 8
     batch_size_1024: int = 2
+    xla_static_text_len: int | None = None
+    xla_recompile_warn_sec: float = 10.0
     vae_channels_last: bool = True
     compile_vae: bool = True
     compile_dino: bool = False
@@ -69,6 +74,7 @@ class RuntimeConfig:
     shuffle_seed: int = 42
     flush_tail_on_shutdown: bool = False
     save_dino_1024: bool = False
+    daily_upload_limit_gb: float | None = None
 
 
 @dataclass
@@ -197,12 +203,12 @@ class PipelineConfig:
         return {k: float(v) / total for k, v in weights.items() if float(v) > 0}
 
 
-_VALID_COMPILE_MODES = ("default", "reduce-overhead")
+_VALID_COMPILE_MODES = ("none", "default", "reduce-overhead")
 _VALID_RESIZE_RESAMPLES = ("lanczos", "bicubic")
 
 
 def _parse_compile_mode(value: Any) -> str:
-    """Validate a `torch.compile` mode string for DINOv3 / Qwen (CUDA Graphs on or off)."""
+    """Validate `torch.compile` mode for DINOv3/Qwen (`none`, `default`, or `reduce-overhead`)."""
     mode = str(value).strip().lower()
     if mode not in _VALID_COMPILE_MODES:
         raise ValueError(
@@ -278,10 +284,20 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         shard_min_mb = int(rt.get("shard_min_mb", 256))
         shard_target_mb = shard_min_mb
 
+    raw_xla_text_len = rt.get("xla_static_text_len")
+    xla_static_text_len = max(1, int(raw_xla_text_len)) if raw_xla_text_len is not None else None
+    raw_rt_daily_limit = rt.get("daily_upload_limit_gb")
+    rt_daily_upload_limit_gb = (
+        float(raw_rt_daily_limit) if raw_rt_daily_limit is not None else None
+    )
+
     runtime_cfg = RuntimeConfig(
+        accelerator=parse_accelerator(rt.get("accelerator", "auto")),
         vram_ceiling_gb=float(rt.get("vram_ceiling_gb", 6.5)),
         batch_size_512=int(rt.get("batch_size_512", 8)),
         batch_size_1024=int(rt.get("batch_size_1024", 2)),
+        xla_static_text_len=xla_static_text_len,
+        xla_recompile_warn_sec=max(0.1, float(rt.get("xla_recompile_warn_sec", 10.0))),
         vae_channels_last=bool(rt.get("vae_channels_last", True)),
         compile_vae=bool(rt.get("compile_vae", True)),
         compile_dino=bool(rt.get("compile_dino", False)),
@@ -304,6 +320,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         shuffle_seed=int(rt.get("shuffle_seed", 42)),
         flush_tail_on_shutdown=bool(rt.get("flush_tail_on_shutdown", False)),
         save_dino_1024=bool(tc.get("save_dino_1024", False)),
+        daily_upload_limit_gb=rt_daily_upload_limit_gb,
     )
 
     hs = raw.get("http_stream", {})
@@ -321,6 +338,11 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         raise ValueError(
             f"Unsupported rclone.backend '{backend}'; expected 'rclone' or 'gdrive_api'."
         )
+    effective_daily_limit_gb = (
+        rt_daily_upload_limit_gb
+        if rt_daily_upload_limit_gb is not None
+        else float(rc.get("daily_upload_limit_gb", 700.0))
+    )
     rclone_cfg = RcloneConfig(
         backend=backend,
         retries=int(rc.get("retries", 5)),
@@ -328,7 +350,7 @@ def load_config(config_path: str | Path = "config.yaml") -> PipelineConfig:
         rcat_backoff_base_sec=float(rc.get("rcat_backoff_base_sec", 2.0)),
         verify_remote_size=bool(rc.get("verify_remote_size", True)),
         verify_remote_hash=bool(rc.get("verify_remote_hash", True)),
-        daily_upload_limit_gb=float(rc.get("daily_upload_limit_gb", 700.0)),
+        daily_upload_limit_gb=effective_daily_limit_gb,
         shards_512_subdir=str(rc.get("shards_512_subdir", "shards_512")),
         shards_1024_subdir=str(rc.get("shards_1024_subdir", "shards_1024")),
         metadata_subdir=str(rc.get("metadata_subdir", "metadata")),

@@ -22,6 +22,7 @@ from PIL import Image, ImageOps
 
 from .bucketing import assign_bucket_no_upscale, smart_crop_resize, smart_crop_resize_bgr_cv2
 from .config import PipelineConfig
+from .device import resolve_backend_name
 from .encoders import (
     UnifiedFP8Encoder,
     build_compile_cache_filename,
@@ -1240,7 +1241,7 @@ def run_streaming_pipeline(
     pool: str = "base",
     max_samples: int | None = None,
     synthetic_samples: int | None = None,
-    device: str = "cuda",
+    device: str = "auto",
     dry_run: bool = False,
     local_only: bool = False,
     flush_tail_on_shutdown: bool | None = None,
@@ -1268,9 +1269,13 @@ def run_streaming_pipeline(
     sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
     force_pull = sync_state is True
 
+    backend_name = resolve_backend_name(
+        requested_device=device,
+        accelerator=cfg.runtime.accelerator,
+    )
     uploader = uploader_override or create_uploader(cfg, dry_run=dry_run, local_only=local_only)
     compile_cache_name = (
-        build_compile_cache_filename(cfg, device=device) if encoder_override is None else None
+        build_compile_cache_filename(cfg, device=backend_name) if encoder_override is None else None
     )
     compile_cache_path = (
         cfg.env.state_dir / compile_cache_name if compile_cache_name is not None else None
@@ -1305,13 +1310,22 @@ def run_streaming_pipeline(
 
     if encoder_override is None:
         manifest = ModelsManifest.load(cfg.models_manifest_path)
-        if cfg.runtime.isolate_gpu_process and device == "cuda" and torch.cuda.is_available():
+        if backend_name == "xla" and cfg.runtime.isolate_gpu_process:
+            logger.info(
+                "Disabling isolate_gpu_process on XLA backend "
+                "(PJRT runtime runs single-process without fork/spawn)."
+            )
+        if (
+            cfg.runtime.isolate_gpu_process
+            and backend_name == "cuda"
+            and torch.cuda.is_available()
+        ):
             # Non-blocking spawn: GPU worker loads Inductor cache & weights concurrently with
             # state.db open, parquet metadata download/indexing, and PrefetchProducer startup.
             encoder: Any = ProcessIsolatedFP8Encoder(
                 manifest=manifest,
                 cfg=cfg,
-                device=device,
+                device=backend_name,
                 compile_cache_path=compile_cache_path,
                 defer_ready=True,
             )
@@ -1566,7 +1580,10 @@ def run_streaming_pipeline(
                             tokenizer_factory=tok_factory if is_unified_enc else None,
                             pad_to_max_len=bool(
                                 is_unified_enc
-                                and getattr(encoder, "_lm_compiled", None) is not None
+                                and (
+                                    getattr(encoder, "_lm_compiled", None) is not None
+                                    or getattr(encoder, "backend", None) == "xla"
+                                )
                             ),
                             pool_name=cur_pool,
                             ready_queue_size=3,

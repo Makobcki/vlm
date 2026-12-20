@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from fp8_pipeline.config import load_config  # noqa: E402
+from fp8_pipeline.device import resolve_backend_name  # noqa: E402
 from fp8_pipeline.orchestrator import run_streaming_pipeline  # noqa: E402
 from fp8_pipeline.uploader import DailyUploadLimitReachedError  # noqa: E402
 
@@ -65,7 +66,11 @@ def main() -> int:
         default=None,
         help="Flush partial tail buffer as a mini-shard on Ctrl+C / SIGTERM.",
     )
-    parser.add_argument("--device", default="cuda", help="Torch device (cuda or cpu).")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Accelerator device (auto, cuda, xla, tpu, or cpu).",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -84,7 +89,11 @@ def main() -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
-    if args.device == "cuda":
+    resolved_backend = resolve_backend_name(
+        requested_device=args.device,
+        accelerator=cfg.runtime.accelerator,
+    )
+    if resolved_backend == "cuda":
         try:
             import torch
 

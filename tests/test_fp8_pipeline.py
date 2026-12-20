@@ -4450,3 +4450,644 @@ def test_config_10m_weights_monet_caption_and_2m_to_10m_resume(tmp_path: Path) -
         assert sum(eff_w.values()) == pytest.approx(1.0, abs=1e-9)
         assert all(w > 0.0 for w in eff_w.values())
         assert eff_w["danbooru2026"] == pytest.approx(5_450_000 / 8_000_000, rel=1e-6)
+
+
+def test_colab_v6e_config_and_non_runtime_parity_with_a100() -> None:
+    """Verify config_colab_v6e_10m.yaml runtime tuning and exact non-runtime parity with A100."""
+    import yaml
+
+    raw_a100 = yaml.safe_load((ROOT / "config_colab_a100_10m.yaml").read_text(encoding="utf-8"))
+    raw_v6e = yaml.safe_load((ROOT / "config_colab_v6e_10m.yaml").read_text(encoding="utf-8"))
+
+    assert set(raw_v6e.keys()) == set(raw_a100.keys())
+    expected_non_runtime = (
+        "environment",
+        "models",
+        "pca",
+        "tensor_contract",
+        "dataset_mix",
+        "filters",
+        "state_sync",
+        "http_stream",
+        "rclone",
+    )
+    for section in expected_non_runtime:
+        assert raw_v6e[section] == raw_a100[section], (
+            f"Non-runtime section '{section}' diverged between v6e and A100 configs!"
+        )
+
+    cfg_a100 = load_config(ROOT / "config_colab_a100_10m.yaml")
+    cfg_v6e = load_config(ROOT / "config_colab_v6e_10m.yaml")
+
+    assert cfg_a100.runtime.accelerator == "auto"
+    assert cfg_a100.runtime.daily_upload_limit_gb is None
+    assert cfg_a100.rclone.daily_upload_limit_gb == 700.0
+
+    assert cfg_v6e.runtime.accelerator == "xla"
+    assert cfg_v6e.runtime.isolate_gpu_process is False
+    assert cfg_v6e.runtime.batch_size_512 == 64
+    assert cfg_v6e.runtime.batch_size_1024 == 16
+    assert cfg_v6e.runtime.max_buffered_rgb_items == 1024
+    assert cfg_v6e.runtime.max_buffered_rgb_items == 2 * 8 * cfg_v6e.runtime.batch_size_512
+    assert cfg_v6e.runtime.prefetch_queue_size == 768
+    assert cfg_v6e.runtime.prefetch_per_source == 96
+    assert cfg_v6e.runtime.decode_workers == 20
+    assert cfg_v6e.runtime.danbooru_stream_workers == 8
+    assert cfg_v6e.runtime.upload_workers == 4
+    assert cfg_v6e.runtime.dino_compile_mode == "none"
+    assert cfg_v6e.runtime.qwen_compile_mode == "none"
+    assert cfg_v6e.runtime.compile_vae is False
+    assert cfg_v6e.runtime.compile_dino is False
+    assert cfg_v6e.runtime.compile_qwen is False
+    assert cfg_v6e.runtime.vae_channels_last is False
+    assert cfg_v6e.runtime.cudnn_benchmark is False
+    assert cfg_v6e.runtime.qwen_quantization == "none"
+    assert cfg_v6e.runtime.daily_upload_limit_gb == 450.0
+    assert cfg_v6e.rclone.daily_upload_limit_gb == 450.0
+
+
+def test_xla_static_batch_padding_slicing_and_text_contract_equivalence() -> None:
+    """Verify static image/text padding + CPU slicing matches CUDA/CPU tensor_contract."""
+    from fp8_pipeline.device import (
+        pad_rgb_batch_static,
+        prepare_static_xla_text_inputs,
+        resolve_xla_static_text_len,
+    )
+
+    # 1. Static RGB padding (repeat_last, zeros, exact-size zero-copy)
+    rgb_partial = np.arange(3 * 32 * 32 * 3, dtype=np.uint8).reshape(3, 32, 32, 3)
+    padded_rep, n_real = pad_rgb_batch_static(rgb_partial, target_bs=8, mode="repeat_last")
+    assert n_real == 3
+    assert padded_rep.shape == (8, 32, 32, 3)
+    assert np.array_equal(padded_rep[:3], rgb_partial)
+    for i in range(3, 8):
+        assert np.array_equal(padded_rep[i], rgb_partial[2])
+
+    padded_zero, _ = pad_rgb_batch_static(rgb_partial, target_bs=8, mode="zeros")
+    assert np.array_equal(padded_zero[:3], rgb_partial)
+    assert int(padded_zero[3:].sum()) == 0
+
+    exact_arr, exact_n = pad_rgb_batch_static(rgb_partial, target_bs=3)
+    assert exact_n == 3 and np.array_equal(exact_arr, rgb_partial)
+
+    with pytest.raises(ValueError):
+        pad_rgb_batch_static(rgb_partial, target_bs=2)
+
+    # 2. Static text tokenization/padding with empty prompt + larger static_text_len
+    class _WordTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def __call__(
+            self,
+            texts: list[str],
+            *,
+            max_length: int,
+            padding: Any,
+            truncation: bool,
+            add_special_tokens: bool,
+            return_tensors: str,
+        ) -> dict[str, torch.Tensor]:
+            assert truncation is True
+            assert add_special_tokens is True
+            assert return_tensors == "pt"
+            encoded: list[list[int]] = []
+            for t in texts:
+                toks = [10 + (sum(ord(ch) for ch in w) % 50) for w in t.split()][:max_length]
+                encoded.append(toks)
+            seq_len = max_length if padding == "max_length" else max(len(x) for x in encoded)
+            ids = torch.full((len(texts), seq_len), self.pad_token_id, dtype=torch.long)
+            mask = torch.zeros((len(texts), seq_len), dtype=torch.long)
+            for row, toks in enumerate(encoded):
+                if toks:
+                    ids[row, : len(toks)] = torch.tensor(toks, dtype=torch.long)
+                    mask[row, : len(toks)] = 1
+            return {"input_ids": ids, "attention_mask": mask}
+
+    tok = _WordTokenizer()
+    assert resolve_xla_static_text_len(64, None) == 64
+    assert resolve_xla_static_text_len(64, 64) == 64
+    assert resolve_xla_static_text_len(64, 128) == 128
+    # Never silently truncate below max_text_len (e.g. golden 128 with base static 64)
+    assert resolve_xla_static_text_len(128, 64) == 128
+
+    prompts = ["one two three four", "", "alpha beta"]
+    static_tb = prepare_static_xla_text_inputs(
+        prompts=prompts,
+        tokenizer=tok,
+        target_bs=8,
+        max_text_len=16,
+        static_text_len=24,
+    )
+    assert tuple(static_tb.input_ids.shape) == (8, 24)
+    assert tuple(static_tb.attention_mask_xla.shape) == (8, 24)
+    assert static_tb.real_attention_mask_np.shape == (3, 24)
+    # Every row fed to XLA Qwen must have >= 1 active token (no all-zero softmax rows)
+    assert bool((static_tb.attention_mask_xla.sum(dim=1) >= 1).all())
+    # Real CPU masks: prompt 0 has 4 tokens, prompt 1 (empty) has 0, prompt 2 has 2 tokens
+    assert int(static_tb.real_attention_mask_np[0].sum()) == 4
+    assert int(static_tb.real_attention_mask_np[1].sum()) == 0
+    assert int(static_tb.real_attention_mask_np[2].sum()) == 2
+
+    # 3. End-to-end XLA vs Reference encoder contract parity on partial batch + empty prompt
+    d_txt = 16
+    seen_shapes: dict[str, list[tuple[int, ...]]] = {"vae": [], "dino": [], "qwen": []}
+    qwen_use_cache_flags: list[Any] = []
+    sync_calls = 0
+
+    def _make_dummy_encoder(mode: str) -> UnifiedFP8Encoder:
+        cfg = load_config(ROOT / "config_colab_v6e_10m.yaml")
+        cfg.runtime.batch_size_512 = 8
+        cfg.runtime.xla_static_text_len = 24
+        enc = object.__new__(UnifiedFP8Encoder)
+        enc.cfg = cfg
+        enc.backend = mode
+        enc.device = mode
+        enc.torch_device = "cpu"
+        enc.vram_ceiling_gb = 30.0
+        enc.save_dino_1024 = False
+        enc.vae_channels_last = False
+        enc.vae_compiled = False
+        enc.vae_fast_path = False
+        enc.dino_compiled = False
+        enc.qwen_compiled = False
+        enc._effective_bs_512 = 8
+        enc._effective_bs_1024 = 4
+        enc._timing_batches_logged = 10
+        enc._batches_encoded = 0
+        enc.last_batch_timing_ms = None
+        enc.hidden_idx = -2
+        enc.d_txt_expected = d_txt
+        enc._bn_mean = torch.zeros(1, 128, 1, 1)
+        enc._bn_std = torch.ones(1, 128, 1, 1)
+        enc.dino_backend = "timm"
+        enc.dino_num_prefix = 1
+        enc._dino_mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        enc._dino_std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+        enc._pca_mean_bf16 = torch.zeros(8, dtype=torch.bfloat16)
+        enc._pca_comp_t_bf16 = torch.eye(8, 64, dtype=torch.bfloat16)
+        enc._vae_encoder_compiled = None
+        enc._vae_fast_eager = None
+        enc._vae_fast_compiled = None
+        enc._dino_fn_compiled = None
+        enc._lm_compiled = None
+        enc._xla_compiled_buckets = set()
+        enc._xla_warmup_buckets_target = 8
+        enc._xla_recompile_warn_sec = 10.0
+        enc._xla_recompile_warnings = 0
+
+        def _vae_eager(x: torch.Tensor) -> torch.Tensor:
+            if mode == "xla":
+                seen_shapes["vae"].append(tuple(int(d) for d in x.shape))
+            b, _, h, w = x.shape
+            pooled = F.avg_pool2d(x.float(), kernel_size=8, stride=8)
+            base = pooled.mean(dim=1, keepdim=True).repeat(1, 32, 1, 1)
+            ch_offsets = torch.linspace(-0.5, 0.5, 32, dtype=torch.float32).view(1, 32, 1, 1)
+            return (base + ch_offsets).to(torch.bfloat16)
+
+        class _DummyVAE:
+            def __init__(self) -> None:
+                self.encoder: Any = _vae_eager
+
+            def encode(self, x: torch.Tensor) -> Any:
+                dist = type("Dist", (), {"mean": self.encoder(x)})()
+                return type("Out", (), {"latent_dist": dist})()
+
+        def _dino_eager(x: torch.Tensor) -> torch.Tensor:
+            if mode == "xla":
+                seen_shapes["dino"].append(tuple(int(d) for d in x.shape))
+            b, _, h, w = x.shape
+            n_p = (h // 16) * (w // 16)
+            pooled = F.avg_pool2d(x.float(), kernel_size=16, stride=16)
+            flat = pooled.permute(0, 2, 3, 1).reshape(b, n_p, 3)
+            feat = torch.cat([flat, flat, flat[:, :, :2]], dim=-1)
+            cls_tok = torch.zeros((b, 1, 8), dtype=torch.float32)
+            return torch.cat([cls_tok, feat], dim=1).to(torch.bfloat16)
+
+        def _lm_eager(
+            *,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor,
+            output_hidden_states: bool = True,
+            use_cache: bool = True,
+        ) -> Any:
+            assert output_hidden_states is True
+            if mode == "xla":
+                seen_shapes["qwen"].append(tuple(int(d) for d in input_ids.shape))
+                qwen_use_cache_flags.append(use_cache)
+            # Per-token deterministic causal-compatible representation
+            base = (input_ids.float() / 32.0).unsqueeze(-1)
+            dims = torch.linspace(0.1, 1.6, d_txt, dtype=torch.float32).view(1, 1, d_txt)
+            hs = (base * dims).to(torch.bfloat16)
+            return type("Out", (), {"hidden_states": (hs, hs)})()
+
+        enc.vae = _DummyVAE()
+        enc._vae_encoder_eager = _vae_eager
+        enc._dino_fn_eager = _dino_eager
+        enc.tokenizer = tok
+        enc.lm = _lm_eager
+        enc._lm_eager = _lm_eager
+        if mode == "xla":
+
+            def _count_sync() -> None:
+                nonlocal sync_calls
+                sync_calls += 1
+
+            enc._xla_sync_fn = _count_sync
+        return enc
+
+    enc_xla = _make_dummy_encoder("xla")
+    enc_ref = _make_dummy_encoder("cpu")
+
+    rgb_in = np.random.default_rng(7).integers(0, 256, size=(3, 64, 64, 3), dtype=np.uint8)
+    out_xla = enc_xla.encode_batch(
+        rgb_batch_u8=rgb_in,
+        prompts=prompts,
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=True,
+    )
+    out_ref = enc_ref.encode_batch(
+        rgb_batch_u8=rgb_in,
+        prompts=prompts,
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=True,
+    )
+
+    # XLA must have seen strictly static shapes (bs=8, text_len=24), use_cache=False, 1 sync!
+    assert seen_shapes["vae"] == [(8, 3, 64, 64)]
+    assert seen_shapes["dino"] == [(8, 3, 64, 64)]
+    assert seen_shapes["qwen"] == [(8, 24)]
+    assert qwen_use_cache_flags == [False]
+    assert sync_calls == 1
+
+    # Output count sliced back to N=3 and byte-for-byte identical tensor_contract vs reference!
+    assert len(out_xla) == 3 and len(out_ref) == 3
+    for i in range(3):
+        assert out_xla[i].caption_len == out_ref[i].caption_len
+        assert out_xla[i].latent.shape == out_ref[i].latent.shape == (32, 8, 8)
+        assert out_xla[i].latent.dtype == "float8_e4m3fn"
+        assert out_xla[i].latent.storage == "uint8"
+        # Reference BN is FP32 while XLA transfers BF16; dequantized FP8 matches within FP8 step
+        lat_xla = dequantize_fp8_e4m3fn(
+            out_xla[i].latent.raw_bytes, out_xla[i].latent.shape, out_xla[i].latent.scale
+        )
+        lat_ref = dequantize_fp8_e4m3fn(
+            out_ref[i].latent.raw_bytes, out_ref[i].latent.shape, out_ref[i].latent.scale
+        )
+        assert torch.allclose(lat_xla, lat_ref, atol=1e-2, rtol=1e-2)
+
+        assert out_xla[i].dino_pca is not None and out_ref[i].dino_pca is not None
+        assert out_xla[i].dino_pca.shape == out_ref[i].dino_pca.shape == (4, 4, 64)
+        assert out_xla[i].dino_pca.raw_bytes == out_ref[i].dino_pca.raw_bytes
+        assert out_xla[i].dino_pca.scale == pytest.approx(out_ref[i].dino_pca.scale, rel=0.0)
+
+        assert out_xla[i].text_emb.shape == out_ref[i].text_emb.shape
+        assert out_xla[i].text_emb.raw_bytes == out_ref[i].text_emb.raw_bytes
+        assert out_xla[i].text_emb.scale == pytest.approx(out_ref[i].text_emb.scale, rel=0.0)
+
+    # Empty prompt contract check
+    assert out_xla[1].caption_len == 0
+    assert out_xla[1].text_emb.shape == (0, d_txt)
+    assert out_xla[1].text_emb.raw_bytes == b""
+    assert out_xla[1].text_emb.scale == 1.0
+
+
+def test_xla_device_resolution_lazy_import_recompile_warning_oom_and_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify lazy torch_xla import, recompilation warning >10s, OOM 64->48, and smoke helper."""
+    import types
+
+    from fp8_pipeline import device as dev_mod
+    from fp8_pipeline import encoders as enc_mod
+    from smoke_tpu_v6e import run_tpu_smoke_check
+
+    # 1. CUDA / CPU resolution never imports torch_xla
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert dev_mod.resolve_backend_name("cuda", "auto") == "cuda"
+    assert dev_mod.resolve_backend_name("auto", "auto") == "cuda"
+    assert dev_mod.resolve_backend_name("cpu", "xla") == "cpu"
+    assert dev_mod.resolve_backend_name("auto", "xla") == "xla"
+    assert dev_mod.resolve_backend_name("tpu", "auto") == "xla"
+    assert "torch_xla" not in sys.modules
+
+    # 2. Modern torch_xla.device()/sync() and legacy xm.xla_device()/mark_step() fallbacks
+    calls: list[str] = []
+    fake_modern = types.ModuleType("torch_xla")
+    fake_modern.device = lambda: "xla:0"  # type: ignore[attr-defined]
+    fake_modern.sync = lambda: calls.append("sync")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_xla", fake_modern)
+    assert dev_mod.get_xla_device() == "xla:0"
+    dev_mod.xla_sync()
+    assert calls == ["sync"]
+
+    fake_legacy_root = types.ModuleType("torch_xla")
+    fake_legacy_core = types.ModuleType("torch_xla.core")
+    fake_legacy_xm = types.ModuleType("torch_xla.core.xla_model")
+    fake_legacy_xm.xla_device = lambda: "xla:legacy"  # type: ignore[attr-defined]
+    fake_legacy_xm.mark_step = lambda: calls.append("mark_step")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_xla", fake_legacy_root)
+    monkeypatch.setitem(sys.modules, "torch_xla.core", fake_legacy_core)
+    monkeypatch.setitem(sys.modules, "torch_xla.core.xla_model", fake_legacy_xm)
+    assert dev_mod.get_xla_device() == "xla:legacy"
+    dev_mod.xla_sync()
+    assert calls == ["sync", "mark_step"]
+
+    # 3. Bucket compile logging (8 buckets) + warning on post-warmup step > 10s + OOM 64->48
+    cfg = load_config(ROOT / "config_colab_v6e_10m.yaml")
+    cfg.runtime.batch_size_512 = 4
+    cfg.runtime.xla_static_text_len = 8
+    enc = object.__new__(UnifiedFP8Encoder)
+    enc.cfg = cfg
+    enc.backend = "xla"
+    enc.device = "xla"
+    enc.torch_device = "cpu"
+    enc.vram_ceiling_gb = 30.0
+    enc.save_dino_1024 = False
+    enc.vae_channels_last = False
+    enc.vae_compiled = False
+    enc.vae_fast_path = False
+    enc.dino_compiled = False
+    enc.qwen_compiled = False
+    enc._effective_bs_512 = 4
+    enc._effective_bs_1024 = 2
+    enc._timing_batches_logged = 0
+    enc._batches_encoded = 0
+    enc.last_batch_timing_ms = None
+    enc.hidden_idx = -2
+    enc.d_txt_expected = 16
+    enc._bn_mean = torch.zeros(1, 128, 1, 1)
+    enc._bn_std = torch.ones(1, 128, 1, 1)
+    enc.dino_backend = "timm"
+    enc.dino_num_prefix = 1
+    enc._dino_mean = torch.zeros(1, 3, 1, 1)
+    enc._dino_std = torch.ones(1, 3, 1, 1)
+    enc._pca_mean_bf16 = torch.zeros(8, dtype=torch.bfloat16)
+    enc._pca_comp_t_bf16 = torch.eye(8, 64, dtype=torch.bfloat16)
+    enc._vae_encoder_compiled = None
+    enc._vae_fast_eager = None
+    enc._vae_fast_compiled = None
+    enc._dino_fn_compiled = None
+    enc._lm_compiled = None
+    enc._xla_sync_fn = lambda: None
+    enc._xla_compiled_buckets = set()
+    enc._xla_warmup_buckets_target = 8
+    enc._xla_recompile_warn_sec = 10.0
+    enc._xla_recompile_warnings = 0
+
+    def _vae_eager(x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        gen = torch.Generator().manual_seed(h * 1000 + w)
+        return torch.randn((b, 32, h // 8, w // 8), generator=gen, dtype=torch.float32).to(
+            torch.bfloat16
+        )
+
+    class _DummyVAE:
+        def __init__(self) -> None:
+            self.encoder: Any = _vae_eager
+
+        def encode(self, x: torch.Tensor) -> Any:
+            dist = type("Dist", (), {"mean": self.encoder(x)})()
+            return type("Out", (), {"latent_dist": dist})()
+
+    def _dino_eager(x: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = x.shape
+        return torch.ones((b, 1 + (h // 16) * (w // 16), 8), dtype=torch.bfloat16)
+
+    def _tok(prompts: list[str], *, max_length: int, **_k: Any) -> dict[str, torch.Tensor]:
+        n = len(prompts)
+        ids = torch.ones((n, max_length), dtype=torch.long)
+        mask = torch.zeros((n, max_length), dtype=torch.long)
+        mask[:, :3] = 1
+        return {"input_ids": ids, "attention_mask": mask}
+
+    def _lm(*, input_ids: torch.Tensor, **_k: Any) -> Any:
+        b, s = input_ids.shape
+        h = torch.ones((b, s, 16), dtype=torch.bfloat16)
+        return type("Out", (), {"hidden_states": (h, h)})()
+
+    enc.vae = _DummyVAE()
+    enc._vae_encoder_eager = _vae_eager
+    enc._dino_fn_eager = _dino_eager
+    enc.tokenizer = _tok
+    enc.lm = _lm
+    enc._lm_eager = _lm
+
+    # Smoke check helper across 2 bucket shapes + repeat pass + partial tail batch
+    reports = run_tpu_smoke_check(
+        enc,
+        shapes=[(64, 64), (64, 96)],
+        batch_size=4,
+        max_text_len=8,
+        iters=2,
+        recompile_threshold_sec=10.0,
+        d_txt_expected=16,
+        dino_pca_dim=64,
+    )
+    assert len(reports) == 2
+    assert all(r.steady_img_per_sec > 0.0 for r in reports)
+    assert all(0.7 <= r.latent_std <= 1.3 for r in reports)
+    assert enc._xla_recompile_warnings == 0
+
+    # Warm remaining 6 buckets (total 8) and then simulate a 12.5s parasitic recompilation!
+    for idx in range(6):
+        h_b = 32 * (idx + 4)
+        enc.encode_batch(
+            np.zeros((4, h_b, 64, 3), dtype=np.uint8),
+            ["prompt"] * 4,
+            resolution_tier=512,
+            max_text_len=8,
+            encode_dino=True,
+        )
+    assert len(enc._xla_compiled_buckets) == 8
+    assert enc._xla_recompile_warnings == 0
+
+    fake_clock = iter([100.0, 112.5, 112.5, 112.51])
+    monkeypatch.setattr(enc_mod.time, "perf_counter", lambda: next(fake_clock))
+    with caplog.at_level(logging.WARNING):
+        enc.encode_batch(
+            np.zeros((4, 64, 64, 3), dtype=np.uint8),
+            ["prompt"] * 4,
+            resolution_tier=512,
+            max_text_len=8,
+            encode_dino=True,
+        )
+    assert enc._xla_recompile_warnings == 1
+    assert any("parasitic recompilation" in rec.message.lower() for rec in caplog.records)
+
+    # Restore clock and verify XLA HBM OOM sticky step-down 64 -> 48
+    monkeypatch.setattr(enc_mod.time, "perf_counter", time.perf_counter)
+    enc._effective_bs_512 = 64
+    oom_calls: list[int] = []
+
+    def _oom_at_64(
+        rgb_batch_u8: np.ndarray,
+        prompts: list[str],
+        resolution_tier: int,
+        **_kw: Any,
+    ) -> list[EncodedBatchItem]:
+        bs_now = enc.effective_batch_size(resolution_tier)
+        oom_calls.append(bs_now)
+        if bs_now == 64:
+            raise RuntimeError("RESOURCE_EXHAUSTED: TPU HBM out of memory")
+        return [
+            EncodedBatchItem(
+                latent=quantize_fp8_e4m3fn(torch.zeros(32, 4, 4)),
+                dino_pca=quantize_fp8_e4m3fn(torch.zeros(2, 2, 64)),
+                text_emb=quantize_fp8_e4m3fn(torch.zeros(2, 16)),
+                caption_len=2,
+            )
+            for _ in range(len(prompts))
+        ]
+
+    monkeypatch.setattr(enc, "_encode_microbatch_once_xla", _oom_at_64)
+    res_oom = enc.encode_batch(
+        np.zeros((50, 32, 32, 3), dtype=np.uint8),
+        ["p"] * 50,
+        resolution_tier=512,
+        max_text_len=8,
+        encode_dino=True,
+    )
+    assert len(res_oom) == 50
+    assert enc.effective_batch_size(512) == 48
+    assert oom_calls[0] == 64 and oom_calls[1:] == [48, 48]
+
+    # Verify smoke script CLI --help works cleanly without TPU
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "smoke_tpu_v6e.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "config_colab_v6e_10m.yaml" in proc.stdout
+
+    # 4. Additional edge-case coverage: device resolution, is_xla_oom, pretokenized XLA text,
+    #    encode_dino=False + return_debug + all-empty prompts, close/shm, and Qwen3.5 static mask!
+    assert dev_mod.resolve_backend_name("cuda", "xla") == "cuda"
+    with pytest.raises(ValueError):
+        dev_mod.resolve_backend_name("mps", "xla")
+    assert dev_mod.is_xla_oom(RuntimeError("RESOURCE_EXHAUSTED: HBM allocation failed"))
+    assert dev_mod.is_xla_oom(RuntimeError("Failed to allocate HBM buffer"))
+    assert not dev_mod.is_xla_oom(ValueError("out of memory"))
+    assert not dev_mod.is_xla_oom(RuntimeError("some unrelated error"))
+
+    # Pretokenized zero-copy fast path + defensive all-zero row guard + partial pretokenized copy
+    pre_full = {
+        "input_ids": torch.ones((4, 8), dtype=torch.long),
+        "attention_mask": torch.tensor(
+            [[1, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0, 0, 0], [1] * 8],
+            dtype=torch.long,
+        ),
+    }
+    tb_fast = dev_mod.prepare_static_xla_text_inputs(
+        prompts=["a", "b", "c", "d"],
+        tokenizer=_tok,
+        target_bs=4,
+        max_text_len=8,
+        static_text_len=8,
+        pretokenized=pre_full,
+    )
+    assert tuple(tb_fast.input_ids.shape) == (4, 8)
+    assert bool((tb_fast.attention_mask_xla.sum(dim=1) >= 1).all())
+    assert int(tb_fast.real_attention_mask_np[1].sum()) == 0
+
+    pre_part = {
+        "input_ids": torch.ones((2, 6), dtype=torch.long),
+        "attention_mask": torch.ones((2, 6), dtype=torch.long),
+    }
+    tb_part = dev_mod.prepare_static_xla_text_inputs(
+        prompts=["a", "b"],
+        tokenizer=_tok,
+        target_bs=4,
+        max_text_len=8,
+        static_text_len=8,
+        pretokenized=pre_part,
+    )
+    assert tuple(tb_part.input_ids.shape) == (4, 8)
+    assert int(tb_part.real_attention_mask_np[0].sum()) == 6
+    assert int(tb_part.real_attention_mask_np[1].sum()) == 6
+
+    # XLA encode_dino=False + return_debug=True + all-empty prompts + encode_batch_into_shm/close
+    monkeypatch.undo()
+    enc._effective_bs_512 = 4
+    dbg_items = enc.encode_batch(
+        np.zeros((2, 64, 64, 3), dtype=np.uint8),
+        ["", ""],
+        resolution_tier=1024,
+        max_text_len=8,
+        encode_dino=False,
+        return_debug=True,
+    )
+    assert len(dbg_items) == 2
+    assert all(it.dino_pca is None and it.debug_dino_f32 is None for it in dbg_items)
+    assert all(it.caption_len == 0 and it.text_emb.shape == (0, 16) for it in dbg_items)
+    assert all(
+        it.debug_latent_f32 is not None and it.debug_text_f32 is not None for it in dbg_items
+    )
+    assert enc.encode_batch_into_shm(
+        np.zeros((2, 64, 64, 3), dtype=np.uint8),
+        ["a", "b"],
+        resolution_tier=512,
+        max_text_len=8,
+        out_slot_mv=memoryview(bytearray(1024)),
+        out_slot_pinned=True,
+    ) is None
+    assert enc.close() == 0.0
+
+    # Real tiny Qwen3_5TextModel parity: pre-built static XLA mask dict matches 2D attention_mask
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
+    torch.manual_seed(0)
+    q_cfg = Qwen3_5TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention", "full_attention"],
+        use_cache=False,
+    )
+    q_model = Qwen3_5TextModel(q_cfg).to(dtype=torch.bfloat16).eval()
+    for mask_2d in (
+        torch.tensor([[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 0]], dtype=torch.long),
+        torch.ones((2, 6), dtype=torch.long),
+    ):
+        ids = torch.randint(1, 60, (2, 6), dtype=torch.long)
+        with torch.inference_mode():
+            out_2d = q_model(
+                input_ids=ids,
+                attention_mask=mask_2d,
+                output_hidden_states=True,
+                use_cache=False,
+            )
+            mask_dict = dev_mod.build_static_qwen_xla_attention_mask(
+                mask_2d, dtype=torch.bfloat16
+            )
+            out_dict = q_model(
+                input_ids=ids,
+                attention_mask=mask_dict,
+                output_hidden_states=True,
+                use_cache=False,
+            )
+        for row_i in range(2):
+            real_l = int(mask_2d[row_i].sum().item())
+            assert torch.allclose(
+                out_2d.hidden_states[-2][row_i, :real_l].float(),
+                out_dict.hidden_states[-2][row_i, :real_l].float(),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+
+

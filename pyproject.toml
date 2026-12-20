@@ -22,6 +22,7 @@ ml = [
     "pyyaml>=6.0",
     "scikit-learn>=1.5",
     "torchao>=0.9",
+    "bitsandbytes"
 ]
 
 [dependency-groups]

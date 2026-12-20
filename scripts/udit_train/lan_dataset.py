@@ -39,7 +39,20 @@ def _safe_join(thread: threading.Thread, timeout: float = 3.0) -> None:
             raise
 
 
-def decode_fp8_batch_frame(payload: bytes | bytearray | memoryview) -> dict[str, Any]:
+def _u8_tensor_from_mv(
+    mv: memoryview, shape: tuple[int, ...], *, pin_memory: bool = False
+) -> torch.Tensor:
+    """Copy raw bytes directly into a (optionally pinned) `uint8` tensor in a single memcpy."""
+    dst = torch.empty(shape, dtype=torch.uint8, pin_memory=pin_memory)
+    np.copyto(dst.view(-1).numpy(), np.frombuffer(mv, dtype=np.uint8))
+    return dst
+
+
+def decode_fp8_batch_frame(
+    payload: bytes | bytearray | memoryview,
+    *,
+    pin_memory: bool = False,
+) -> dict[str, Any]:
     """Decode a binary `UDITFP8B` frame into compact CPU `uint8` tensors (zero BF16 inflation)."""
     header, lat_mv, dino_mv, txt_mv, mask_mv = unpack_fp8_batch_frame(payload)
     bs = int(header["batch_size"])
@@ -48,25 +61,25 @@ def decode_fp8_batch_frame(payload: bytes | bytearray | memoryview) -> dict[str,
     max_text_len = int(header["max_text_len"])
     text_dim = int(header["text_dim"])
 
-    latent_u8 = torch.from_numpy(np.frombuffer(lat_mv, dtype=np.uint8).copy()).view(bs, *lat_shape)
+    latent_u8 = _u8_tensor_from_mv(lat_mv, (bs, *lat_shape), pin_memory=pin_memory)
     latent_scales = torch.tensor(header["latent_scales"], dtype=torch.float32)
+    if pin_memory:
+        latent_scales = latent_scales.pin_memory()
 
     dino_u8: torch.Tensor | None = None
     dino_scales: torch.Tensor | None = None
     if has_dino and dino_mv is not None and header.get("dino_shape") is not None:
         dino_shape = tuple(int(d) for d in header["dino_shape"])
-        dino_u8 = torch.from_numpy(np.frombuffer(dino_mv, dtype=np.uint8).copy()).view(
-            bs, *dino_shape
-        )
+        dino_u8 = _u8_tensor_from_mv(dino_mv, (bs, *dino_shape), pin_memory=pin_memory)
         dino_scales = torch.tensor(header["dino_scales"], dtype=torch.float32)
+        if pin_memory:
+            dino_scales = dino_scales.pin_memory()
 
-    text_u8 = torch.from_numpy(np.frombuffer(txt_mv, dtype=np.uint8).copy()).view(
-        bs, max_text_len, text_dim
-    )
+    text_u8 = _u8_tensor_from_mv(txt_mv, (bs, max_text_len, text_dim), pin_memory=pin_memory)
     text_scales = torch.tensor(header["text_scales"], dtype=torch.float32)
-    text_mask = torch.from_numpy(np.frombuffer(mask_mv, dtype=np.uint8).copy()).view(
-        bs, max_text_len
-    )
+    text_mask = _u8_tensor_from_mv(mask_mv, (bs, max_text_len), pin_memory=pin_memory)
+    if pin_memory:
+        text_scales = text_scales.pin_memory()
 
     return {
         "latent_u8": latent_u8,
@@ -305,7 +318,7 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                             )
                         wait_start = None
                         backoff_idx = 0
-                        yield self._pin_batch(decode_fp8_batch_frame(resp.content))
+                        yield decode_fp8_batch_frame(resp.content, pin_memory=self.pin_memory)
                         continue
                     if resp.status_code == 503:
                         reason = "HTTP 503 (warming up)"
@@ -438,7 +451,7 @@ class FP8BatchIterableDataset(IterableDataset[dict[str, Any]]):
                     stop_event.wait(0.05)
                     continue
                 frame = pack_fp8_batch_frame(samples)
-                yield self._pin_batch(decode_fp8_batch_frame(frame))
+                yield decode_fp8_batch_frame(frame, pin_memory=self.pin_memory)
         finally:
             pool.close()
             _safe_join(prod_thread, timeout=3.0)

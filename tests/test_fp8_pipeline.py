@@ -718,7 +718,7 @@ def test_uncensored_filtering_text_fp8_and_pca(tmp_path: Path) -> None:
 
 
 def test_colab_l4_config_and_notebook_structure() -> None:
-    """Verify config_colab_l4.yaml preserves 8 GB default while setting L4 24 GB & 6-cell nb."""
+    """Verify config_colab_l4.yaml preserves 8 GB default while setting L4 24 GB & 4-cell nb."""
     cfg_8g = load_config(ROOT / "config.yaml")
     assert cfg_8g.runtime.vram_ceiling_gb == 6.5
     assert cfg_8g.runtime.batch_size_512 == 8
@@ -744,24 +744,27 @@ def test_colab_l4_config_and_notebook_structure() -> None:
     nb_path = ROOT / "colab" / "colab_l4_pipeline.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) == 6
+    assert len(nb["cells"]) == 4
     sources = ["".join(c["source"]) for c in nb["cells"]]
-    assert "nvidia-smi" in sources[0]
-    assert "rclone" not in sources[0]
-    assert "google-auth" in sources[0] and "requests" in sources[0]
-    assert "flash-linear-attention" in sources[0]
-    assert "transformers>=5.2.0" in sources[0] and "timm>=1.0.20" in sources[0]
-    assert "auth.authenticate_user()" in sources[1]
-    assert "google.auth.default" in sources[1]
-    assert "rclone" not in sources[1]
-    assert "drive.flush_and_unmount()" in sources[1]
-    assert "test_rclone_live.py" in sources[2] and "setup_models.py" in sources[2]
-    assert "rclone" not in sources[2].replace("test_rclone_live.py", "")
-    assert "PIPELINE_CONFIG" in sources[0] and "config_colab_a100.yaml" in sources[0]
+    setup_src = sources[0]
+    assert "nvidia-smi" in setup_src
+    assert "google-auth" in setup_src and "requests" in setup_src
+    assert "flash-linear-attention" in setup_src
+    assert "hf-xet" in setup_src and "HF_XET_HIGH_PERFORMANCE" in setup_src
+    assert "transformers>=5.2.0" in setup_src and "timm>=1.0.20" in setup_src
+    assert "auth.authenticate_user()" in setup_src
+    assert "google.auth.default" in setup_src
+    assert "AuthorizedSession" in setup_src
+    assert "drive.mount" not in setup_src
+    assert "ThreadPoolExecutor" in setup_src
+    assert "test_rclone_live.py" in setup_src and "setup_models.py" in setup_src
+    assert "rclone" not in setup_src.replace("test_rclone_live.py", "")
+    assert "PIPELINE_CONFIG" in setup_src and "config_colab_a100_10m.yaml" in setup_src
+    assert "config_colab_l4_10m.yaml" in setup_src
     assert "${PIPELINE_CONFIG" not in "".join(sources)
-    assert "fit_pca.py --config {CFG}" in sources[3]
-    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool base" in sources[4]
-    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool golden" in sources[5]
+    assert "fit_pca.py --config {CFG}" in sources[1]
+    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool base" in sources[2]
+    assert "run_fp8_pipeline.py --config {CFG} --sync-state --pool golden" in sources[3]
 
 
 def test_state_db_backup_atomic_rotation_and_bak_fallback(tmp_path: Path) -> None:

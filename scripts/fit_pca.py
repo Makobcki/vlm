@@ -6,33 +6,20 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import os
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import numpy as np
-import torch
-from PIL import Image
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from fp8_pipeline.bucketing import assign_bucket_no_upscale, smart_crop_resize  # noqa: E402
 from fp8_pipeline.config import load_config  # noqa: E402
-from fp8_pipeline.encoders import (  # noqa: E402
-    extract_dinov3_spatial_patches,
-    load_dinov3_small,
-    release_cuda_memory,
-)
-from fp8_pipeline.models import ModelsManifest  # noqa: E402
-from fp8_pipeline.pca import StreamingDinoPCABuilder  # noqa: E402
-from fp8_pipeline.sources import (  # noqa: E402
-    build_pool_stream_iterators,
-    generate_synthetic_stream,
-    interleave_weighted_sources,
-)
 from fp8_pipeline.uploader import create_uploader  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -50,6 +37,18 @@ def fit_and_save_dino_pca(
 ) -> Path:
     """Zero-disk stream random mix images, fit IncrementalPCA -> 64, save & rclone rcat upload."""
     cfg = load_config(cfg_path)
+    if (
+        not force
+        and not synthetic
+        and cfg.pca_path.is_file()
+        and cfg.pca_path.stat().st_size > 0
+    ):
+        logger.info(
+            "Local dino_pca.pt already exists at %s; skipping remote download and re-fitting.",
+            cfg.pca_path,
+        )
+        return cfg.pca_path
+
     check_remote = (
         cfg.state_sync.enabled if skip_if_remote_exists is None else bool(skip_if_remote_exists)
     )
@@ -71,6 +70,24 @@ def fit_and_save_dino_pca(
                 cfg.pca_path,
             )
             return cfg.pca_path
+
+    # Lazy-import heavy ML stack only when actually fitting PCA (saves ~4-5s on fast skip).
+    import numpy as np
+    import torch
+    from fp8_pipeline.bucketing import assign_bucket_no_upscale, smart_crop_resize
+    from fp8_pipeline.encoders import (
+        extract_dinov3_spatial_patches,
+        load_dinov3_small,
+        release_cuda_memory,
+    )
+    from fp8_pipeline.models import ModelsManifest
+    from fp8_pipeline.pca import StreamingDinoPCABuilder
+    from fp8_pipeline.sources import (
+        build_pool_stream_iterators,
+        generate_synthetic_stream,
+        interleave_weighted_sources,
+    )
+    from PIL import Image
 
     manifest = ModelsManifest.load(cfg.models_manifest_path)
 
@@ -96,24 +113,26 @@ def fit_and_save_dino_pca(
 
     if synthetic:
         stream = generate_synthetic_stream("base", count=target_images, resolution=512, seed=seed)
+        dino_model, backend, num_prefix = load_dinov3_small(manifest, use_device)
     else:
         max_booru_candidates = max(50_000, int(target_images * 1.5))
-        iters, weights = build_pool_stream_iterators(
-            pool="base",
-            cfg=cfg,
-            state_db=None,
-            tokenizer=None,
-            seed=seed,
-            max_booru_candidates=max_booru_candidates,
-        )
-        stream = interleave_weighted_sources(
-            iters,
-            weights,
-            seed=seed,
-            prefetch_per_source=cfg.runtime.prefetch_per_source,
-        )
-
-    dino_model, backend, num_prefix = load_dinov3_small(manifest, use_device)
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pca-init") as init_pool:
+            fut_model = init_pool.submit(load_dinov3_small, manifest, use_device)
+            iters, weights = build_pool_stream_iterators(
+                pool="base",
+                cfg=cfg,
+                state_db=None,
+                tokenizer=None,
+                seed=seed,
+                max_booru_candidates=max_booru_candidates,
+            )
+            stream = interleave_weighted_sources(
+                iters,
+                weights,
+                seed=seed,
+                prefetch_per_source=cfg.runtime.prefetch_per_source,
+            )
+            dino_model, backend, num_prefix = fut_model.result()
     bucket_buf: dict[tuple[int, int], list[np.ndarray]] = {}
     processed = 0
     source_counts: Counter[str] = Counter()

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gc
+import gzip
 import importlib.util
 import logging
+import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -26,6 +29,101 @@ from .models import ModelsManifest
 from .pca import FrozenDinoPCA
 
 logger = logging.getLogger(__name__)
+
+
+def build_compile_cache_filename(cfg: PipelineConfig, device: str = "cuda") -> str | None:
+    """Return a deterministic TorchInductor cache archive filename for this GPU + config."""
+    rt = cfg.runtime
+    if not (rt.compile_vae or rt.compile_dino or rt.compile_qwen):
+        return None
+    if device != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        major, minor = torch.cuda.get_device_capability(0)
+        gpu_tag = f"sm{major}{minor}"
+    except Exception:
+        gpu_tag = "cuda"
+    pt_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", str(torch.__version__))
+    dm = "ro" if rt.dino_compile_mode == "reduce-overhead" else "def"
+    qm = "ro" if rt.qwen_compile_mode == "reduce-overhead" else "def"
+    qtag = re.sub(r"[^0-9A-Za-z]+", "", str(rt.qwen_quantization)) or "none"
+    flags = f"v{int(rt.compile_vae)}d{int(rt.compile_dino)}{dm}q{int(rt.compile_qwen)}{qm}"
+    return (
+        f"inductor_cache_{gpu_tag}_pt{pt_ver}_bs{rt.batch_size_512}_{rt.batch_size_1024}_"
+        f"{flags}_{qtag}_d1024_{int(rt.save_dino_1024)}.bin.gz"
+    )
+
+
+def load_torch_compile_cache(cache_path: Path | None) -> bool:
+    """Hot-load persisted TorchInductor/Triton cache artifacts before compiling models."""
+    if cache_path is None or not cache_path.is_file() or cache_path.stat().st_size == 0:
+        return False
+    loader = getattr(torch.compiler, "load_cache_artifacts", None)
+    if not callable(loader):
+        return False
+    t0 = time.monotonic()
+    try:
+        with gzip.open(cache_path, "rb") as fh:
+            raw = fh.read()
+        if not raw:
+            return False
+        info = loader(raw)
+        logger.info(
+            "Loaded TorchInductor compile cache %s (%.2f MB raw, %.2f MB gz) in %.2fs (%s)",
+            cache_path,
+            len(raw) / (1024**2),
+            cache_path.stat().st_size / (1024**2),
+            time.monotonic() - t0,
+            info,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to load TorchInductor cache %s (%s: %s); will recompile cleanly.",
+            cache_path,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+
+
+def save_torch_compile_cache(cache_path: Path | None, *, compresslevel: int = 6) -> bool:
+    """Serialize current TorchInductor/Triton cache artifacts to a gzipped file atomically."""
+    if cache_path is None:
+        return False
+    saver = getattr(torch.compiler, "save_cache_artifacts", None)
+    if not callable(saver):
+        return False
+    t0 = time.monotonic()
+    try:
+        res = saver()
+        if res is None:
+            return False
+        raw_bytes, info = res
+        if not raw_bytes:
+            return False
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp")
+        with gzip.open(tmp_path, "wb", compresslevel=max(1, min(9, int(compresslevel)))) as fh:
+            fh.write(raw_bytes)
+        os.replace(tmp_path, cache_path)
+        logger.info(
+            "Saved TorchInductor compile cache -> %s (%.2f MB raw, %.2f MB gz) in %.2fs (%s)",
+            cache_path,
+            len(raw_bytes) / (1024**2),
+            cache_path.stat().st_size / (1024**2),
+            time.monotonic() - t0,
+            info,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to save TorchInductor cache %s (%s: %s).",
+            cache_path,
+            type(exc).__name__,
+            exc,
+        )
+        return False
 
 
 def release_cuda_memory(label: str = "") -> float:
@@ -342,6 +440,14 @@ class UnifiedFP8Encoder:
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = bool(cfg.runtime.cudnn_benchmark)
             torch.cuda.reset_peak_memory_stats()
+            if cfg.runtime.compile_vae or cfg.runtime.compile_dino or cfg.runtime.compile_qwen:
+                os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+                try:
+                    import torch._inductor.config as inductor_cfg
+
+                    inductor_cfg.compile_threads = min(12, max(4, os.cpu_count() or 4))
+                except Exception:
+                    pass
 
         # 1. FLUX.2 VAE (BF16): strip decoder & post_quant_conv BEFORE moving to GPU
         vae_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}

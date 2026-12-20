@@ -419,6 +419,90 @@ class _BaseUploader:
 
         return result
 
+    def pull_state_artifact(
+        self,
+        remote_filename: str,
+        local_path: Path,
+        *,
+        gunzip: bool = False,
+        force: bool = False,
+    ) -> bool:
+        """Download an optional auxiliary artifact from remote `state/` into `local_path`."""
+        if self.local_only or self.dry_run:
+            return False
+        if not force and local_path.is_file() and local_path.stat().st_size > 0:
+            return True
+
+        remote_path = self.remote_state_path(remote_filename)
+        if not self.remote_exists(remote_path):
+            return False
+
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = local_path.with_name(f"{local_path.name}.pull.tmp")
+        tmp_gz = local_path.with_name(f"{local_path.name}.gz.pull.tmp")
+        tmp_dst.unlink(missing_ok=True)
+        tmp_gz.unlink(missing_ok=True)
+        try:
+            if gunzip:
+                self.download_file(remote_path, tmp_gz)
+                with gzip.open(tmp_gz, "rb") as src_fh, tmp_dst.open("wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=_STREAM_IO_CHUNK_SIZE)
+            else:
+                self.download_file(remote_path, tmp_dst)
+            os.replace(tmp_dst, local_path)
+            logger.info(
+                "Restored cached state artifact %s -> %s (%.2f MB)",
+                remote_path,
+                local_path,
+                local_path.stat().st_size / (1024**2),
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to pull cached state artifact %s: %s", remote_path, exc)
+            return False
+        finally:
+            tmp_dst.unlink(missing_ok=True)
+            tmp_gz.unlink(missing_ok=True)
+
+    def push_state_artifact(
+        self,
+        local_path: Path,
+        remote_filename: str,
+        *,
+        gzip_compress: bool = False,
+    ) -> bool:
+        """Upload an optional auxiliary artifact from `local_path` into remote `state/`."""
+        if self.local_only or self.dry_run or not local_path.is_file():
+            return False
+        remote_path = self.remote_state_path(remote_filename)
+        buf = io.BytesIO()
+        try:
+            if gzip_compress:
+                with local_path.open("rb") as src_fh, gzip.GzipFile(
+                    fileobj=buf,
+                    mode="wb",
+                    compresslevel=self.cfg.state_sync.gzip_level,
+                ) as gz_fh:
+                    shutil.copyfileobj(src_fh, gz_fh, length=_STREAM_IO_CHUNK_SIZE)
+            else:
+                with local_path.open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, buf, length=_STREAM_IO_CHUNK_SIZE)
+            size_mb = buf.tell() / (1024**2)
+            buf.seek(0)
+            self.upload_bytes(buf, remote_path)
+            logger.info(
+                "Uploaded cached state artifact %s -> %s (%.2f MB)",
+                local_path,
+                remote_path,
+                size_mb,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to push cached state artifact %s: %s", remote_path, exc)
+            return False
+        finally:
+            buf.close()
+
     def upload_shard_and_metadata(
         self,
         shard_name: str,

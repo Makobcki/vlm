@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import math
+import os
 import queue
 import random
 import re
@@ -18,6 +19,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -520,6 +522,61 @@ def _filter_danbooru_table_vectorized(
     return table.filter(mask)
 
 
+def _local_parquet_compression() -> str:
+    """Choose fast scratch compression (`lz4` -> `snappy`) for ephemeral local Parquet indexes."""
+    for codec in ("lz4", "snappy"):
+        try:
+            if pa.Codec.is_available(codec):
+                return codec
+        except Exception:
+            continue
+    return "snappy"
+
+
+def _fast_split_tags(raw: Any) -> list[str]:
+    """Fast path for space-separated tag strings before falling back to `_split_tag_field`."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return raw.split() if raw else []
+    return _split_tag_field(raw)
+
+
+_DANBOORU_RATING_LUT: dict[str, str] = {
+    "g": "general",
+    "general": "general",
+    "s": "sensitive",
+    "sensitive": "sensitive",
+    "safe": "sensitive",
+    "q": "questionable",
+    "questionable": "questionable",
+    "e": "explicit",
+    "explicit": "explicit",
+}
+_YANDERE_RATING_LUT: dict[str, str] = {
+    "g": "general",
+    "general": "general",
+    "s": "general",
+    "sensitive": "general",
+    "safe": "general",
+    "q": "questionable",
+    "questionable": "questionable",
+    "e": "explicit",
+    "explicit": "explicit",
+}
+
+
+def _fast_normalize_rating(raw: Any, is_yandere: bool) -> str:
+    """Fast O(1) rating normalization matching `normalize_booru_rating`."""
+    if not raw:
+        return "general"
+    lut = _YANDERE_RATING_LUT if is_yandere else _DANBOORU_RATING_LUT
+    val = lut.get(raw)
+    if val is not None:
+        return val
+    return normalize_booru_rating(str(raw), source="yandere2026" if is_yandere else "danbooru2026")
+
+
 def build_danbooru_index_parquet(
     parquet_path: Path,
     index_output_path: Path,
@@ -533,14 +590,16 @@ def build_danbooru_index_parquet(
 ) -> Path:
     """Stream `posts-snapshot.parquet` row-group by row-group and save a lightweight index.
 
-    Applies vectorized `pyarrow.compute` filtering on each row-group before writing directly
-    via `ParquetWriter`, keeping peak RAM bounded to a single row-group.
+    Applies vectorized `pyarrow.compute` filtering across parallel worker threads with a bounded
+    in-flight row-group window before writing via `ParquetWriter` (`lz4`/`snappy`), keeping peak
+    RAM bounded while saturating multi-core CPUs.
     When `target_buckets` is set, ALWAYS scans all row-groups so the selected `.tar` buckets
     receive 100% of their valid posts (preventing low hit-rate streaming).
     """
     pf = pq.ParquetFile(parquet_path)
     col_names = set(pf.schema_arrow.names)
     present = [c for c in _DANBOORU_WANTED_COLS if c in col_names]
+    compression = _local_parquet_compression()
 
     index_output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = index_output_path.with_suffix(".parquet.tmp")
@@ -552,49 +611,108 @@ def build_danbooru_index_parquet(
     num_rgs = pf.metadata.num_row_groups
     schema_out: pa.Schema | None = None
     effective_cap = None if target_buckets is not None else max_candidates
+    n_workers = min(8, max(1, os.cpu_count() or 4), max(1, num_rgs))
+
+    def _read_and_filter_rg(rg_idx: int, local_pf: pq.ParquetFile) -> tuple[int, pa.Table]:
+        table = local_pf.read_row_group(rg_idx, columns=present)
+        n_raw = table.num_rows
+        filtered = _filter_danbooru_table_vectorized(
+            table,
+            min_short_side=min_short_side,
+            min_file_bytes=min_file_bytes,
+            max_aspect_ratio=max_aspect_ratio,
+            min_score=min_score,
+            target_buckets=target_buckets,
+        )
+        del table
+        return n_raw, filtered
 
     try:
-        for rg_idx in range(num_rgs):
-            table = pf.read_row_group(rg_idx, columns=present)
-            total_rows_read += table.num_rows
-            if schema_out is None:
-                schema_out = table.schema
+        if n_workers <= 1 or num_rgs <= 2:
+            for rg_idx in range(num_rgs):
+                n_raw, filtered = _read_and_filter_rg(rg_idx, pf)
+                total_rows_read += n_raw
+                if schema_out is None:
+                    schema_out = filtered.schema
+                if effective_cap is not None and written_rows + filtered.num_rows > effective_cap:
+                    filtered = filtered.slice(0, max(0, effective_cap - written_rows))
+                if filtered.num_rows > 0:
+                    if writer is None:
+                        writer = pq.ParquetWriter(
+                            tmp_path, filtered.schema, compression=compression
+                        )
+                    writer.write_table(filtered)
+                    written_rows += filtered.num_rows
+                del filtered
+                if effective_cap is not None and written_rows >= effective_cap:
+                    logger.info(
+                        "Reached max_candidates=%d after row-group %d/%d (scanned %d rows); "
+                        "stopping early.",
+                        effective_cap,
+                        rg_idx + 1,
+                        num_rgs,
+                        total_rows_read,
+                    )
+                    break
+        else:
+            tls = threading.local()
 
-            filtered = _filter_danbooru_table_vectorized(
-                table,
-                min_short_side=min_short_side,
-                min_file_bytes=min_file_bytes,
-                max_aspect_ratio=max_aspect_ratio,
-                min_score=min_score,
-                target_buckets=target_buckets,
-            )
-            del table
+            def _worker_rg(rg_idx: int) -> tuple[int, pa.Table]:
+                w_pf = getattr(tls, "pf", None)
+                if w_pf is None:
+                    w_pf = pq.ParquetFile(parquet_path)
+                    tls.pf = w_pf
+                return _read_and_filter_rg(rg_idx, w_pf)
 
-            if effective_cap is not None and written_rows + filtered.num_rows > effective_cap:
-                filtered = filtered.slice(0, max(0, effective_cap - written_rows))
+            window = n_workers * 2
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="danbooru-idx") as ex:
+                pending: list[tuple[int, Any]] = []
+                next_rg = 0
+                while next_rg < num_rgs and len(pending) < window:
+                    pending.append((next_rg, ex.submit(_worker_rg, next_rg)))
+                    next_rg += 1
 
-            if filtered.num_rows > 0:
-                if writer is None:
-                    writer = pq.ParquetWriter(tmp_path, filtered.schema, compression="zstd")
-                writer.write_table(filtered)
-                written_rows += filtered.num_rows
+                while pending:
+                    rg_idx, fut = pending.pop(0)
+                    n_raw, filtered = fut.result()
+                    total_rows_read += n_raw
+                    if schema_out is None:
+                        schema_out = filtered.schema
+                    if (
+                        effective_cap is not None
+                        and written_rows + filtered.num_rows > effective_cap
+                    ):
+                        filtered = filtered.slice(0, max(0, effective_cap - written_rows))
+                    if filtered.num_rows > 0:
+                        if writer is None:
+                            writer = pq.ParquetWriter(
+                                tmp_path, filtered.schema, compression=compression
+                            )
+                        writer.write_table(filtered)
+                        written_rows += filtered.num_rows
+                    del filtered
 
-            del filtered
-            if effective_cap is not None and written_rows >= effective_cap:
-                logger.info(
-                    "Reached max_candidates=%d after row-group %d/%d (scanned %d rows); "
-                    "stopping early.",
-                    effective_cap,
-                    rg_idx + 1,
-                    num_rgs,
-                    total_rows_read,
-                )
-                break
+                    if effective_cap is not None and written_rows >= effective_cap:
+                        logger.info(
+                            "Reached max_candidates=%d after row-group %d/%d (scanned %d rows); "
+                            "stopping early.",
+                            effective_cap,
+                            rg_idx + 1,
+                            num_rgs,
+                            total_rows_read,
+                        )
+                        for _, rem_fut in pending:
+                            rem_fut.cancel()
+                        break
+
+                    if next_rg < num_rgs:
+                        pending.append((next_rg, ex.submit(_worker_rg, next_rg)))
+                        next_rg += 1
 
         if writer is None:
             empty_schema = schema_out or pa.schema([pf.schema_arrow.field(c) for c in present])
             empty_tbl = empty_schema.empty_table()
-            writer = pq.ParquetWriter(tmp_path, empty_schema, compression="zstd")
+            writer = pq.ParquetWriter(tmp_path, empty_schema, compression=compression)
             writer.write_table(empty_tbl)
     finally:
         if writer is not None:
@@ -602,11 +720,12 @@ def build_danbooru_index_parquet(
 
     tmp_path.replace(index_output_path)
     logger.info(
-        "Saved Danbooru filtered index to %s (%d kept / %d scanned rows, %d row-groups).",
+        "Saved Danbooru filtered index to %s (%d kept / %d scanned rows, %d row-groups, codec=%s).",
         index_output_path,
         written_rows,
         total_rows_read,
         num_rgs,
+        compression,
     )
     return index_output_path
 
@@ -627,11 +746,14 @@ _DANBOORU_STATS_COLS = (
 
 
 def _danbooru_stats_fingerprint(index_path: Path, filter_cfg: FilterConfig) -> str:
-    """Stable cache fingerprint tying global Danbooru stats to index file + filter settings."""
-    st = index_path.stat()
+    """Stable cache fingerprint tying global stats to index row count + filter settings.
+
+    Uses Parquet footer metadata (`num_rows`) instead of file mtime/size so a stats cache synced
+    from Google Drive stays valid across ephemeral Colab runtimes and codec changes.
+    """
+    num_rows = int(pq.ParquetFile(index_path).metadata.num_rows)
     payload = {
-        "size": st.st_size,
-        "mtime_ns": st.st_mtime_ns,
+        "num_rows": num_rows,
         "min_freq": int(filter_cfg.min_artist_character_freq),
         "blacklist": sorted({t.strip().lower() for t in filter_cfg.technical_blacklist if t}),
     }
@@ -645,8 +767,9 @@ def compute_danbooru_global_stats(
 ) -> BooruGlobalStats:
     """Compute global artist/character tag frequencies and per-year ranking quantiles once.
 
-    Streams ``index_parquet_path`` row-group by row-group with vectorized PyArrow blacklist
-    filtering so full-index (~8M+ rows) stats stay well below 200 MB RAM and cache to disk.
+    Streams ``index_parquet_path`` row-group by row-group across parallel worker threads with
+    vectorized PyArrow blacklist filtering so full-index (~8M+ rows) stats run fast and stay well
+    bounded in RAM.
     """
     fingerprint = _danbooru_stats_fingerprint(index_parquet_path, filter_cfg)
     if cache_path is not None and cache_path.is_file():
@@ -683,6 +806,7 @@ def compute_danbooru_global_stats(
     col_names = set(pf.schema_arrow.names)
     present = [c for c in _DANBOORU_STATS_COLS if c in col_names]
     present_tag_cols = [c for c in _DANBOORU_STATS_TAG_COLS if c in col_names]
+    num_rgs = pf.metadata.num_row_groups
 
     blacklist = sorted({t.strip().lower() for t in filter_cfg.technical_blacklist if t.strip()})
     blacklist_set = set(blacklist)
@@ -692,15 +816,12 @@ def compute_danbooru_global_stats(
         else None
     )
 
-    artist_counts: Counter[str] = Counter()
-    char_counts: Counter[str] = Counter()
-    year_chunks: dict[int, list[np.ndarray]] = defaultdict(list)
-    total_clean = 0
-
-    for rg_idx in range(pf.metadata.num_row_groups):
-        table = pf.read_row_group(rg_idx, columns=present)
+    def _scan_rg(
+        rg_idx: int, local_pf: pq.ParquetFile
+    ) -> tuple[int, Counter[str], Counter[str], dict[int, np.ndarray]]:
+        table = local_pf.read_row_group(rg_idx, columns=present)
         if table.num_rows == 0:
-            continue
+            return 0, Counter(), Counter(), {}
 
         if blacklist_regex is not None and present_tag_cols:
             bl_mask: pa.Array | None = None
@@ -732,26 +853,28 @@ def compute_danbooru_global_stats(
 
         n_rows = table.num_rows
         if n_rows == 0:
-            continue
-        total_clean += n_rows
+            return 0, Counter(), Counter(), {}
+
+        local_artists: Counter[str] = Counter()
+        local_chars: Counter[str] = Counter()
 
         if "tag_string_artist" in col_names:
             art_col = table.column("tag_string_artist")
             if pa.types.is_string(art_col.type) or pa.types.is_large_string(art_col.type):
                 art_vals = art_col.to_pylist()
-                artist_counts.update(" ".join(s for s in art_vals if s).split())
+                local_artists.update(" ".join(s for s in art_vals if s).split())
             else:
                 for raw_val in art_col.to_pylist():
-                    artist_counts.update(_split_tag_field(raw_val))
+                    local_artists.update(_split_tag_field(raw_val))
 
         if "tag_string_character" in col_names:
             ch_col = table.column("tag_string_character")
             if pa.types.is_string(ch_col.type) or pa.types.is_large_string(ch_col.type):
                 ch_vals = ch_col.to_pylist()
-                char_counts.update(" ".join(s for s in ch_vals if s).split())
+                local_chars.update(" ".join(s for s in ch_vals if s).split())
             else:
                 for raw_val in ch_col.to_pylist():
-                    char_counts.update(_split_tag_field(raw_val))
+                    local_chars.update(_split_tag_field(raw_val))
 
         if "fav_count" in col_names:
             fav_arr = pc.fill_null(pc.cast(table.column("fav_count"), pa.int64(), safe=False), 0)
@@ -780,10 +903,46 @@ def compute_danbooru_global_stats(
         else:
             years_np = np.zeros(n_rows, dtype=np.int32)
 
+        local_years: dict[int, np.ndarray] = {}
         for y_val in np.unique(years_np):
-            year_chunks[int(y_val)].append(metric_np[years_np == y_val])
+            local_years[int(y_val)] = metric_np[years_np == y_val]
 
         del table
+        return n_rows, local_artists, local_chars, local_years
+
+    artist_counts: Counter[str] = Counter()
+    char_counts: Counter[str] = Counter()
+    year_chunks: dict[int, list[np.ndarray]] = defaultdict(list)
+    total_clean = 0
+
+    n_workers = min(8, max(1, os.cpu_count() or 4), max(1, num_rgs))
+    if n_workers <= 1 or num_rgs <= 2:
+        for rg_idx in range(num_rgs):
+            n_r, la, lc, ly = _scan_rg(rg_idx, pf)
+            total_clean += n_r
+            artist_counts.update(la)
+            char_counts.update(lc)
+            for y_val, arr in ly.items():
+                year_chunks[y_val].append(arr)
+    else:
+        tls = threading.local()
+
+        def _worker_scan(
+            rg_idx: int,
+        ) -> tuple[int, Counter[str], Counter[str], dict[int, np.ndarray]]:
+            w_pf = getattr(tls, "pf", None)
+            if w_pf is None:
+                w_pf = pq.ParquetFile(index_parquet_path)
+                tls.pf = w_pf
+            return _scan_rg(rg_idx, w_pf)
+
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="danbooru-stats") as ex:
+            for n_r, la, lc, ly in ex.map(_worker_scan, range(num_rgs)):
+                total_clean += n_r
+                artist_counts.update(la)
+                char_counts.update(lc)
+                for y_val, arr in ly.items():
+                    year_chunks[y_val].append(arr)
 
     min_freq = int(filter_cfg.min_artist_character_freq)
     keep_artists = {t for t, c in artist_counts.items() if c >= min_freq}
@@ -836,6 +995,70 @@ def compute_danbooru_global_stats(
     return stats
 
 
+def _danbooru_table_to_records(
+    filtered: pa.Table,
+    present: list[str],
+    source_name: str,
+) -> list[BooruRecord]:
+    """Convert a filtered Danbooru PyArrow table into `BooruRecord` objects quickly."""
+    n = filtered.num_rows
+    if n == 0:
+        return []
+    cols = {c: filtered.column(c).to_pylist() for c in present}
+    ids = cols["id"]
+    ratings = cols.get("rating")
+    created = cols.get("created_at")
+    scores = cols.get("score")
+    favs = cols.get("fav_count")
+    widths = cols.get("image_width")
+    heights = cols.get("image_height")
+    sizes = cols.get("file_size")
+    t_gen = cols.get("tag_string_general")
+    t_char = cols.get("tag_string_character")
+    t_copy = cols.get("tag_string_copyright")
+    t_art = cols.get("tag_string_artist")
+    t_meta = cols.get("tag_string_meta")
+
+    if created is not None:
+        c_col = filtered.column("created_at")
+        if pa.types.is_timestamp(c_col.type) or pa.types.is_date(c_col.type):
+            years_list = pc.fill_null(
+                pc.cast(pc.year(c_col), pa.int32(), safe=False), 0
+            ).to_pylist()
+        else:
+            years_list = [_extract_year(v) for v in created]
+    else:
+        years_list = [0] * n
+
+    out: list[BooruRecord] = []
+    append = out.append
+    for i in range(n):
+        pid = ids[i]
+        if pid is None:
+            continue
+        append(
+            BooruRecord(
+                post_id=int(pid),
+                source=source_name,
+                rating=_fast_normalize_rating(
+                    ratings[i] if ratings is not None else "g", is_yandere=False
+                ),
+                year=int(years_list[i]),
+                score=int((scores[i] if scores is not None else 0) or 0),
+                fav_count=int((favs[i] if favs is not None else 0) or 0),
+                width=int((widths[i] if widths is not None else 0) or 0),
+                height=int((heights[i] if heights is not None else 0) or 0),
+                file_size=int((sizes[i] if sizes is not None else 0) or 0),
+                tags_general=_fast_split_tags(t_gen[i] if t_gen is not None else None),
+                tags_character=_fast_split_tags(t_char[i] if t_char is not None else None),
+                tags_copyright=_fast_split_tags(t_copy[i] if t_copy is not None else None),
+                tags_artist=_fast_split_tags(t_art[i] if t_art is not None else None),
+                tags_meta=_fast_split_tags(t_meta[i] if t_meta is not None else None),
+            )
+        )
+    return out
+
+
 def load_booru_parquet_records(
     parquet_path: Path,
     source_name: str,
@@ -850,8 +1073,10 @@ def load_booru_parquet_records(
 ) -> list[BooruRecord]:
     """Parse Danbooru2026 (`posts-snapshot.parquet`) or Yandere2026 (`metadata.parquet`).
 
-    For Danbooru, reads strictly row-group by row-group and applies vectorized `pyarrow.compute`
-    filtering BEFORE converting surviving rows into `BooruRecord` Python objects.
+    For Danbooru, reads strictly row-group by row-group (in parallel when streaming) and applies
+    vectorized `pyarrow.compute` filtering BEFORE converting surviving rows into `BooruRecord`s.
+    For Yandere, extracts only the needed fields directly from the Arrow `extra` struct without
+    materializing full 30-key Python dicts per row.
     """
     pf = pq.ParquetFile(parquet_path)
     col_names = set(pf.schema_arrow.names)
@@ -860,41 +1085,155 @@ def load_booru_parquet_records(
     records: list[BooruRecord] = []
     if is_yandere:
         needed = ["image_id", "image_created_at", "extra"]
-        for batch in pf.iter_batches(batch_size=8192, columns=needed):
+        extra_field = pf.schema_arrow.field("extra")
+        extra_is_struct = pa.types.is_struct(extra_field.type)
+        struct_names = (
+            {extra_field.type[i].name for i in range(extra_field.type.num_fields)}
+            if extra_is_struct
+            else set()
+        )
+
+        def _struct_col_pylist(ext_arr: pa.Array, name: str, n_rows: int) -> list[Any]:
+            if name in struct_names:
+                return pc.struct_field(ext_arr, name).to_pylist()
+            return [None] * n_rows
+
+        append_rec = records.append
+        for batch in pf.iter_batches(batch_size=32_768, columns=needed):
+            n_rows = batch.num_rows
+            if n_rows == 0:
+                continue
             ids = batch.column("image_id").to_pylist()
-            created = batch.column("image_created_at").to_pylist()
-            extras = batch.column("extra").to_pylist()
-            for img_id, ts, ext in zip(ids, created, extras, strict=True):
-                if ext is None or img_id is None:
-                    continue
-                tags_all = _split_tag_field(ext.get("tags"))
-                tags_char = _split_tag_field(ext.get("tags_character"))
-                tags_copy = _split_tag_field(ext.get("tags_copyright"))
-                tags_art = _split_tag_field(ext.get("tags_artist"))
-                special = set(tags_char) | set(tags_copy) | set(tags_art)
-                tags_gen = [t for t in tags_all if t not in special]
-                records.append(
-                    BooruRecord(
-                        post_id=int(img_id),
-                        source=source_name,
-                        rating=normalize_booru_rating(ext.get("rating"), source=source_name),
-                        year=_extract_year(ts),
-                        score=int(ext.get("score") or 0),
-                        fav_count=int(ext.get("fav_count") or ext.get("score") or 0),
-                        width=int(ext.get("width") or 0),
-                        height=int(ext.get("height") or 0),
-                        file_size=int(ext.get("file_size") or 0),
-                        tags_general=tags_gen,
-                        tags_character=tags_char,
-                        tags_copyright=tags_copy,
-                        tags_artist=tags_art,
+            c_col = batch.column("image_created_at")
+            if pa.types.is_timestamp(c_col.type) or pa.types.is_date(c_col.type):
+                years = pc.fill_null(pc.cast(pc.year(c_col), pa.int32(), safe=False), 0).to_pylist()
+            else:
+                years = [_extract_year(v) for v in c_col.to_pylist()]
+
+            ext_col = batch.column("extra")
+            if extra_is_struct:
+                ext_valid = pc.is_valid(ext_col).to_pylist()
+                ratings = _struct_col_pylist(ext_col, "rating", n_rows)
+                scores = _struct_col_pylist(ext_col, "score", n_rows)
+                favs = _struct_col_pylist(ext_col, "fav_count", n_rows)
+                widths = _struct_col_pylist(ext_col, "width", n_rows)
+                heights = _struct_col_pylist(ext_col, "height", n_rows)
+                sizes = _struct_col_pylist(ext_col, "file_size", n_rows)
+                t_all_col = _struct_col_pylist(ext_col, "tags", n_rows)
+                t_char_col = _struct_col_pylist(ext_col, "tags_character", n_rows)
+                t_copy_col = _struct_col_pylist(ext_col, "tags_copyright", n_rows)
+                t_art_col = _struct_col_pylist(ext_col, "tags_artist", n_rows)
+                for i in range(n_rows):
+                    img_id = ids[i]
+                    if img_id is None or not ext_valid[i]:
+                        continue
+                    tags_all = _fast_split_tags(t_all_col[i])
+                    tags_char = _fast_split_tags(t_char_col[i])
+                    tags_copy = _fast_split_tags(t_copy_col[i])
+                    tags_art = _fast_split_tags(t_art_col[i])
+                    if tags_char or tags_copy or tags_art:
+                        special = set(tags_char)
+                        if tags_copy:
+                            special.update(tags_copy)
+                        if tags_art:
+                            special.update(tags_art)
+                        tags_gen = [t for t in tags_all if t not in special]
+                    else:
+                        tags_gen = tags_all
+                    sc = int(scores[i] or 0)
+                    fv = int(favs[i] or sc or 0)
+                    append_rec(
+                        BooruRecord(
+                            post_id=int(img_id),
+                            source=source_name,
+                            rating=_fast_normalize_rating(ratings[i], is_yandere=True),
+                            year=int(years[i]),
+                            score=sc,
+                            fav_count=fv,
+                            width=int(widths[i] or 0),
+                            height=int(heights[i] or 0),
+                            file_size=int(sizes[i] or 0),
+                            tags_general=tags_gen,
+                            tags_character=tags_char,
+                            tags_copyright=tags_copy,
+                            tags_artist=tags_art,
+                        )
                     )
-                )
-                if max_rows is not None and len(records) >= max_rows:
-                    return records
+                    if max_rows is not None and len(records) >= max_rows:
+                        return records
+            else:
+                extras = ext_col.to_pylist()
+                for i in range(n_rows):
+                    img_id = ids[i]
+                    ext = extras[i]
+                    if ext is None or img_id is None:
+                        continue
+                    tags_all = _fast_split_tags(ext.get("tags"))
+                    tags_char = _fast_split_tags(ext.get("tags_character"))
+                    tags_copy = _fast_split_tags(ext.get("tags_copyright"))
+                    tags_art = _fast_split_tags(ext.get("tags_artist"))
+                    if tags_char or tags_copy or tags_art:
+                        special = set(tags_char)
+                        if tags_copy:
+                            special.update(tags_copy)
+                        if tags_art:
+                            special.update(tags_art)
+                        tags_gen = [t for t in tags_all if t not in special]
+                    else:
+                        tags_gen = tags_all
+                    append_rec(
+                        BooruRecord(
+                            post_id=int(img_id),
+                            source=source_name,
+                            rating=_fast_normalize_rating(ext.get("rating"), is_yandere=True),
+                            year=int(years[i]),
+                            score=int(ext.get("score") or 0),
+                            fav_count=int(ext.get("fav_count") or ext.get("score") or 0),
+                            width=int(ext.get("width") or 0),
+                            height=int(ext.get("height") or 0),
+                            file_size=int(ext.get("file_size") or 0),
+                            tags_general=tags_gen,
+                            tags_character=tags_char,
+                            tags_copyright=tags_copy,
+                            tags_artist=tags_art,
+                        )
+                    )
+                    if max_rows is not None and len(records) >= max_rows:
+                        return records
         return records
 
     present = [c for c in _DANBOORU_WANTED_COLS if c in col_names]
+    num_rgs = pf.metadata.num_row_groups
+    compression = _local_parquet_compression()
+
+    # Fast parallel read + vectorized filter path when streaming bucket batches (no disk write).
+    if index_output_path is None and max_rows is None and num_rgs > 2:
+        n_workers = min(8, max(1, os.cpu_count() or 4), num_rgs)
+        tls = threading.local()
+
+        def _worker_load_rg(rg_idx: int) -> list[BooruRecord]:
+            w_pf = getattr(tls, "pf", None)
+            if w_pf is None:
+                w_pf = pq.ParquetFile(parquet_path)
+                tls.pf = w_pf
+            table = w_pf.read_row_group(rg_idx, columns=present)
+            filtered = _filter_danbooru_table_vectorized(
+                table,
+                min_short_side=min_short_side,
+                min_file_bytes=min_file_bytes,
+                max_aspect_ratio=max_aspect_ratio,
+                min_score=min_score,
+                target_buckets=target_buckets,
+            )
+            del table
+            return _danbooru_table_to_records(filtered, present, source_name)
+
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="danbooru-load") as ex:
+            for chunk in ex.map(_worker_load_rg, range(num_rgs)):
+                if chunk:
+                    records.extend(chunk)
+        return records
+
     writer: pq.ParquetWriter | None = None
     tmp_index_path: Path | None = None
     if index_output_path is not None:
@@ -904,7 +1243,7 @@ def load_booru_parquet_records(
 
     schema_out: pa.Schema | None = None
     try:
-        for rg_idx in range(pf.metadata.num_row_groups):
+        for rg_idx in range(num_rgs):
             table = pf.read_row_group(rg_idx, columns=present)
             if schema_out is None:
                 schema_out = table.schema
@@ -927,59 +1266,20 @@ def load_booru_parquet_records(
 
             if tmp_index_path is not None:
                 if writer is None:
-                    writer = pq.ParquetWriter(tmp_index_path, filtered.schema, compression="zstd")
+                    writer = pq.ParquetWriter(
+                        tmp_index_path, filtered.schema, compression=compression
+                    )
                 writer.write_table(filtered)
 
-            cols = {c: filtered.column(c).to_pylist() for c in present}
-            n = filtered.num_rows
+            records.extend(_danbooru_table_to_records(filtered, present, source_name))
             del filtered
-
-            ids = cols["id"]
-            ratings = cols.get("rating")
-            created = cols.get("created_at")
-            scores = cols.get("score")
-            favs = cols.get("fav_count")
-            widths = cols.get("image_width")
-            heights = cols.get("image_height")
-            sizes = cols.get("file_size")
-            t_gen = cols.get("tag_string_general")
-            t_char = cols.get("tag_string_character")
-            t_copy = cols.get("tag_string_copyright")
-            t_art = cols.get("tag_string_artist")
-            t_meta = cols.get("tag_string_meta")
-
-            for i in range(n):
-                pid = ids[i]
-                if pid is None:
-                    continue
-                records.append(
-                    BooruRecord(
-                        post_id=int(pid),
-                        source=source_name,
-                        rating=normalize_booru_rating(
-                            ratings[i] if ratings is not None else "g",
-                            source=source_name,
-                        ),
-                        year=_extract_year(created[i] if created is not None else None),
-                        score=int((scores[i] if scores is not None else 0) or 0),
-                        fav_count=int((favs[i] if favs is not None else 0) or 0),
-                        width=int((widths[i] if widths is not None else 0) or 0),
-                        height=int((heights[i] if heights is not None else 0) or 0),
-                        file_size=int((sizes[i] if sizes is not None else 0) or 0),
-                        tags_general=_split_tag_field(t_gen[i] if t_gen is not None else ""),
-                        tags_character=_split_tag_field(t_char[i] if t_char is not None else ""),
-                        tags_copyright=_split_tag_field(t_copy[i] if t_copy is not None else ""),
-                        tags_artist=_split_tag_field(t_art[i] if t_art is not None else ""),
-                        tags_meta=_split_tag_field(t_meta[i] if t_meta is not None else ""),
-                    )
-                )
 
             if max_rows is not None and len(records) >= max_rows:
                 break
 
         if tmp_index_path is not None and writer is None:
             empty_schema = schema_out or pa.schema([pf.schema_arrow.field(c) for c in present])
-            writer = pq.ParquetWriter(tmp_index_path, empty_schema, compression="zstd")
+            writer = pq.ParquetWriter(tmp_index_path, empty_schema, compression=compression)
             writer.write_table(empty_schema.empty_table())
     finally:
         if writer is not None:
@@ -1320,6 +1620,7 @@ def stream_booru_tar_source(
     defer_decode: bool = False,
     archive_workers: int = 1,
     stop_event: threading.Event | None = None,
+    uploader: Any | None = None,
 ) -> Iterator[RawStreamSample]:
     """Filter cached Parquet metadata aligned to `.tar` buckets, then HTTP-stream (`mode='r|'`).
 
@@ -1418,11 +1719,44 @@ def stream_booru_tar_source(
         # once over the entire Danbooru index so reading only a subset of buckets never shrinks
         # artist/character vocabularies or skews per-year quality thresholds.
         stats_cache_path = index_to_load.with_name(f"{index_to_load.stem}_global_stats.json")
+        remote_stats_name = f"{stats_cache_path.name}.gz"
+        pulled_remote_stats = False
+        if (
+            chosen_buckets is None
+            and not stats_cache_path.is_file()
+            and uploader is not None
+            and hasattr(uploader, "pull_state_artifact")
+        ):
+            pulled_remote_stats = bool(
+                uploader.pull_state_artifact(
+                    remote_stats_name, stats_cache_path, gunzip=True
+                )
+            )
+        prev_stats_mtime = (
+            stats_cache_path.stat().st_mtime_ns if stats_cache_path.is_file() else -1
+        )
         global_stats = compute_danbooru_global_stats(
             index_parquet_path=index_to_load,
             filter_cfg=cfg.filters,
             cache_path=stats_cache_path,
         )
+        if (
+            chosen_buckets is None
+            and uploader is not None
+            and hasattr(uploader, "push_state_artifact")
+            and stats_cache_path.is_file()
+            and (
+                (not pulled_remote_stats)
+                or stats_cache_path.stat().st_mtime_ns != prev_stats_mtime
+            )
+        ):
+            threading.Thread(
+                target=uploader.push_state_artifact,
+                args=(stats_cache_path, remote_stats_name),
+                kwargs={"gzip_compress": True},
+                name="push-danbooru-stats",
+                daemon=True,
+            ).start()
 
         already_done = (
             state_db.get_source_counts(pool).get(source_name, 0) if state_db is not None else 0
@@ -2556,6 +2890,7 @@ def build_pool_stream_iterators(
     defer_formatting: bool = False,
     defer_decode: bool = False,
     stop_event: threading.Event | None = None,
+    uploader: Any | None = None,
 ) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
@@ -2602,6 +2937,7 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
+                uploader=uploader,
             )
         if "yandere2026" in eff_weights:
             yc = srcs["yandere2026"]
@@ -2747,6 +3083,7 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
+                uploader=uploader,
             )
         if "yandere2026" in eff_weights:
             yc = srcs["yandere2026"]

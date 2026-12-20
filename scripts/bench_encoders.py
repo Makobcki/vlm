@@ -4,7 +4,7 @@
 Run it on the target GPU (e.g. Colab A100) after `setup_models.py` and `fit_pca.py` to see
 where one batch spends its time and whether the GPU is device-bound or host-bound:
 
-    python scripts/bench_encoders.py --config config_colab_a100.yaml --profile
+    python scripts/bench_encoders.py --config config_colab_a100_10m.yaml --profile
 
 Compare variants by re-running with `--qwen-mode eager|default|reduce-overhead` and
 `--dino-mode default|reduce-overhead` (each run reloads the models and recompiles).
@@ -50,7 +50,7 @@ def _parse_shapes(text: str) -> list[tuple[int, int]]:
 def main() -> int:
     """Benchmark encoder stages per bucket shape and optionally profile one warm batch."""
     parser = argparse.ArgumentParser(description="Micro-benchmark UnifiedFP8Encoder stages.")
-    parser.add_argument("--config", type=Path, default=Path("config_colab_a100.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("config_colab_a100_10m.yaml"))
     parser.add_argument("--shapes", default="448x608,512x512", help="HxW list, comma separated.")
     parser.add_argument("--iters", type=int, default=8, help="Timed iterations per shape.")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch_size_512.")

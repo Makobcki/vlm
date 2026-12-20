@@ -7,6 +7,8 @@ import io
 import json
 import logging
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -178,106 +180,117 @@ def _discover_candidate_repo(
 def setup_and_cache_models(
     cfg: PipelineConfig,
     download: bool = True,
+    max_download_workers: int = 16,
 ) -> ModelsManifest:
-    """Discover, verify, and cache FLUX.2 VAE, Qwen3.5-0.8B, and DINOv3-Small via HF Hub."""
-    api = HfApi(token=cfg.env.hf_token)
+    """Discover, verify, and cache FLUX.2 VAE, Qwen3.5-0.8B, and DINOv3-Small in parallel."""
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     models_cfg = cfg.raw.get("models", {})
+    dl_workers = max(1, int(max_download_workers))
 
-    # 1. FLUX.2 VAE (vae/ subfolder only)
-    vae_cfg = models_cfg.get("flux2_vae", {})
-    vae_repo, vae_sha, vae_sub, vae_gated = _discover_candidate_repo(
-        api=api,
-        role="flux2_vae",
-        primary_repo=str(vae_cfg.get("primary_repo", "black-forest-labs/FLUX.2-klein-4B")),
-        fallback_repos=list(vae_cfg.get("fallback_repos", ["Comfy-Org/Flux-2-Klein-4B"])),
-        search_query=str(vae_cfg.get("search_query", "AutoencoderKLFlux2")),
-        token=cfg.env.hf_token,
-        subfolder=vae_cfg.get("subfolder", "vae"),
-        required_files=list(
-            vae_cfg.get("required_files", ["config.json", "diffusion_pytorch_model.safetensors"])
-        ),
-    )
-    vae_local = vae_repo
-    if download:
-        allow_patterns = [f"{vae_sub}/*"] if vae_sub else ["config.json", "*.safetensors"]
-        vae_local = snapshot_download(
-            repo_id=vae_repo,
-            revision=vae_sha,
-            allow_patterns=allow_patterns,
+    def _resolve_and_download_vae() -> ResolvedModel:
+        api = HfApi(token=cfg.env.hf_token)
+        vae_cfg = models_cfg.get("flux2_vae", {})
+        vae_repo, vae_sha, vae_sub, vae_gated = _discover_candidate_repo(
+            api=api,
+            role="flux2_vae",
+            primary_repo=str(vae_cfg.get("primary_repo", "black-forest-labs/FLUX.2-klein-4B")),
+            fallback_repos=list(vae_cfg.get("fallback_repos", ["Comfy-Org/Flux-2-Klein-4B"])),
+            search_query=str(vae_cfg.get("search_query", "AutoencoderKLFlux2")),
             token=cfg.env.hf_token,
+            subfolder=vae_cfg.get("subfolder", "vae"),
+            required_files=list(
+                vae_cfg.get(
+                    "required_files",
+                    ["config.json", "diffusion_pytorch_model.safetensors"],
+                )
+            ),
         )
-
-    # 2. Qwen3.5-0.8B text encoder
-    txt_cfg = models_cfg.get("text_encoder", {})
-    txt_repo, txt_sha, _, txt_gated = _discover_candidate_repo(
-        api=api,
-        role="text_encoder",
-        primary_repo=str(txt_cfg.get("primary_repo", "Qwen/Qwen3.5-0.8B")),
-        fallback_repos=list(txt_cfg.get("fallback_repos", ["Qwen/Qwen3.5-0.8B-Base"])),
-        search_query=str(txt_cfg.get("search_query", "Qwen3.5-0.8B")),
-        token=cfg.env.hf_token,
-        subfolder=None,
-        required_files=["config.json", "tokenizer.json"],
-    )
-    txt_local = txt_repo
-    if download:
-        txt_local = snapshot_download(
-            repo_id=txt_repo,
-            revision=txt_sha,
-            allow_patterns=[
-                "config.json",
-                "tokenizer*",
-                "vocab*",
-                "merges.txt",
-                "chat_template*",
-                "special_tokens_map.json",
-                "*.safetensors",
-                "*.safetensors.index.json",
-            ],
-            token=cfg.env.hf_token,
-        )
-
-    # 3. DINOv3-Small REPA visual teacher
-    dino_cfg = models_cfg.get("dino", {})
-    dino_repo, dino_sha, _, dino_gated = _discover_candidate_repo(
-        api=api,
-        role="dino",
-        primary_repo=str(dino_cfg.get("primary_repo", "timm/vit_small_patch16_dinov3.lvd1689m")),
-        fallback_repos=list(
-            dino_cfg.get("fallback_repos", ["facebook/dinov3-vits16-pretrain-lvd1689m"])
-        ),
-        search_query=str(dino_cfg.get("search_query", "vit_small_patch16_dinov3")),
-        token=cfg.env.hf_token,
-        subfolder=None,
-        required_files=["config.json", "model.safetensors"],
-    )
-    dino_local = dino_repo
-    if download:
-        dino_local = snapshot_download(
-            repo_id=dino_repo,
-            revision=dino_sha,
-            allow_patterns=["config.json", "model.safetensors", "preprocessor_config.json"],
-            token=cfg.env.hf_token,
-        )
-
-    manifest = ModelsManifest(
-        flux2_vae=ResolvedModel(
+        vae_local = vae_repo
+        if download:
+            allow_patterns = [f"{vae_sub}/*"] if vae_sub else ["config.json", "*.safetensors"]
+            vae_local = snapshot_download(
+                repo_id=vae_repo,
+                revision=vae_sha,
+                allow_patterns=allow_patterns,
+                token=cfg.env.hf_token,
+                max_workers=dl_workers,
+            )
+        return ResolvedModel(
             role="flux2_vae",
             repo_id=vae_repo,
             revision=vae_sha,
             subfolder=vae_sub,
             local_dir=str(vae_local),
             gated=vae_gated,
-        ),
-        text_encoder=ResolvedModel(
+        )
+
+    def _resolve_and_download_text() -> ResolvedModel:
+        api = HfApi(token=cfg.env.hf_token)
+        txt_cfg = models_cfg.get("text_encoder", {})
+        txt_repo, txt_sha, _, txt_gated = _discover_candidate_repo(
+            api=api,
+            role="text_encoder",
+            primary_repo=str(txt_cfg.get("primary_repo", "Qwen/Qwen3.5-0.8B")),
+            fallback_repos=list(txt_cfg.get("fallback_repos", ["Qwen/Qwen3.5-0.8B-Base"])),
+            search_query=str(txt_cfg.get("search_query", "Qwen3.5-0.8B")),
+            token=cfg.env.hf_token,
+            subfolder=None,
+            required_files=["config.json", "tokenizer.json"],
+        )
+        txt_local = txt_repo
+        if download:
+            txt_local = snapshot_download(
+                repo_id=txt_repo,
+                revision=txt_sha,
+                allow_patterns=[
+                    "config.json",
+                    "tokenizer*",
+                    "vocab*",
+                    "merges.txt",
+                    "chat_template*",
+                    "special_tokens_map.json",
+                    "*.safetensors",
+                    "*.safetensors.index.json",
+                ],
+                token=cfg.env.hf_token,
+                max_workers=dl_workers,
+            )
+        return ResolvedModel(
             role="text_encoder",
             repo_id=txt_repo,
             revision=txt_sha,
             subfolder=None,
             local_dir=str(txt_local),
             gated=txt_gated,
-        ),
-        dino=ResolvedModel(
+        )
+
+    def _resolve_and_download_dino() -> ResolvedModel:
+        api = HfApi(token=cfg.env.hf_token)
+        dino_cfg = models_cfg.get("dino", {})
+        dino_repo, dino_sha, _, dino_gated = _discover_candidate_repo(
+            api=api,
+            role="dino",
+            primary_repo=str(
+                dino_cfg.get("primary_repo", "timm/vit_small_patch16_dinov3.lvd1689m")
+            ),
+            fallback_repos=list(
+                dino_cfg.get("fallback_repos", ["facebook/dinov3-vits16-pretrain-lvd1689m"])
+            ),
+            search_query=str(dino_cfg.get("search_query", "vit_small_patch16_dinov3")),
+            token=cfg.env.hf_token,
+            subfolder=None,
+            required_files=["config.json", "model.safetensors"],
+        )
+        dino_local = dino_repo
+        if download:
+            dino_local = snapshot_download(
+                repo_id=dino_repo,
+                revision=dino_sha,
+                allow_patterns=["config.json", "model.safetensors", "preprocessor_config.json"],
+                token=cfg.env.hf_token,
+                max_workers=dl_workers,
+            )
+        return ResolvedModel(
             role="dino",
             repo_id=dino_repo,
             revision=dino_sha,
@@ -287,7 +300,21 @@ def setup_and_cache_models(
                 dino_cfg.get("timm_model_name", "vit_small_patch16_dinov3.lvd1689m")
             ),
             gated=dino_gated,
-        ),
+        )
+
+    # Resolve & download all three repos concurrently to saturate high-speed links.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="hf-model-setup") as pool:
+        fut_vae = pool.submit(_resolve_and_download_vae)
+        fut_txt = pool.submit(_resolve_and_download_text)
+        fut_dino = pool.submit(_resolve_and_download_dino)
+        resolved_vae = fut_vae.result()
+        resolved_txt = fut_txt.result()
+        resolved_dino = fut_dino.result()
+
+    manifest = ModelsManifest(
+        flux2_vae=resolved_vae,
+        text_encoder=resolved_txt,
+        dino=resolved_dino,
     )
     manifest.save(cfg.models_manifest_path)
     return manifest
@@ -441,6 +468,7 @@ def verify_flux2_vae_bn_roundtrip(
     num_images: int = 16,
     resolution: int = 512,
     images_parquet: Path | None = None,
+    preloaded_images: tuple[np.ndarray, str] | None = None,
 ) -> dict[str, Any]:
     """Verify FLUX.2 VAE `pixel_unshuffle(2)` + `vae.bn` stats, RF MSE, and PSNR on real images."""
     import torch
@@ -448,12 +476,15 @@ def verify_flux2_vae_bn_roundtrip(
 
     from .encoders import flux2_bn_denormalize, flux2_bn_normalize
 
-    rgb_u8, image_source = load_real_verification_images(
-        cfg=cfg,
-        num_images=num_images,
-        resolution=resolution,
-        parquet_path=images_parquet,
-    )
+    if preloaded_images is not None:
+        rgb_u8, image_source = preloaded_images
+    else:
+        rgb_u8, image_source = load_real_verification_images(
+            cfg=cfg,
+            num_images=num_images,
+            resolution=resolution,
+            parquet_path=images_parquet,
+        )
 
     use_device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     vae_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}

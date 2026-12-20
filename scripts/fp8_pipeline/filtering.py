@@ -9,7 +9,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from .bucketing import check_image_geometry
 from .config import FilterConfig
 
 # All booru ratings are explicitly permitted (ZERO censorship policy).
@@ -233,6 +232,21 @@ def prune_rare_artist_and_character_tags(
     return records, stats
 
 
+def _tag_lists_hit(rec: BooruRecord, needle_lower: frozenset[str]) -> bool:
+    """Return True if any tag matches `needle_lower` without allocating intermediate sets."""
+    for lst in (
+        rec.tags_general,
+        rec.tags_character,
+        rec.tags_copyright,
+        rec.tags_artist,
+        rec.tags_meta,
+    ):
+        for t in lst:
+            if t in needle_lower or (not t.islower() and t.lower() in needle_lower):
+                return True
+    return False
+
+
 def filter_booru_records(
     records: list[BooruRecord],
     filter_cfg: FilterConfig,
@@ -254,27 +268,33 @@ def filter_booru_records(
       6. Simple/white background samples capped at <= `filter_cfg.max_simple_bg_ratio` (12%).
       7. Artist & character tags with frequency < `min_artist_character_freq` (25) are pruned.
     """
-    blacklist = {t.strip().lower() for t in filter_cfg.technical_blacklist}
-    simple_bg_set = {t.strip().lower() for t in filter_cfg.simple_bg_tags}
+    blacklist = frozenset(t.strip().lower() for t in filter_cfg.technical_blacklist if t)
+    simple_bg_set = frozenset(t.strip().lower() for t in filter_cfg.simple_bg_tags if t)
+    min_bytes = int(filter_cfg.min_file_bytes)
+    max_ar = float(filter_cfg.max_aspect_ratio)
+    has_blacklist = bool(blacklist)
+    has_simple_bg = bool(simple_bg_set)
 
     survivors: list[BooruRecord] = []
     rejected_reasons: Counter[str] = Counter()
 
     for rec in records:
-        geo = check_image_geometry(
-            width=rec.width,
-            height=rec.height,
-            file_bytes=rec.file_size,
-            min_short_side=min_short_side,
-            min_file_bytes=filter_cfg.min_file_bytes,
-            max_aspect_ratio=filter_cfg.max_aspect_ratio,
-        )
-        if not geo.ok:
-            rejected_reasons[geo.reason] += 1
+        w = rec.width
+        h = rec.height
+        if w <= 0 or h <= 0:
+            rejected_reasons["invalid_dimensions"] += 1
+            continue
+        if rec.file_size < min_bytes:
+            rejected_reasons["file_too_small"] += 1
+            continue
+        if (w if w < h else h) < min_short_side:
+            rejected_reasons["low_resolution"] += 1
+            continue
+        if (w / h if w >= h else h / w) > max_ar:
+            rejected_reasons["extreme_aspect_ratio"] += 1
             continue
 
-        tags_lower = {t.lower() for t in rec.all_tags}
-        if has_technical_trash(tags_lower, blacklist):
+        if has_blacklist and _tag_lists_hit(rec, blacklist):
             rejected_reasons["technical_blacklist"] += 1
             continue
 
@@ -299,11 +319,14 @@ def filter_booru_records(
 
     rich_bg: list[BooruRecord] = []
     simple_bg: list[BooruRecord] = []
-    for rec in survivors:
-        if is_simple_background({t.lower() for t in rec.all_tags}, simple_bg_set):
-            simple_bg.append(rec)
-        else:
-            rich_bg.append(rec)
+    if has_simple_bg:
+        for rec in survivors:
+            if _tag_lists_hit(rec, simple_bg_set):
+                simple_bg.append(rec)
+            else:
+                rich_bg.append(rec)
+    else:
+        rich_bg = list(survivors)
 
     rich_bg.sort(key=_sort_key, reverse=True)
     simple_bg.sort(key=_sort_key, reverse=True)

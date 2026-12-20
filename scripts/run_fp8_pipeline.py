@@ -9,8 +9,11 @@ import os
 import sys
 from pathlib import Path
 
-# Avoid multi-bucket CUDA caching allocator fragmentation across 8 AR shapes on 40 GB A100.
+# Avoid multi-bucket CUDA caching allocator fragmentation across 8 AR shapes on 40 GB A100,
+# maximize HF Xet download bandwidth, and persist TorchInductor FX graph cache across restarts.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -90,7 +93,7 @@ def main() -> int:
                 if "A100" in gpu_name and cfg.runtime.vram_ceiling_gb <= 24.0:
                     logging.warning(
                         "Detected %s while running %s (vram_ceiling_gb=%.1f, batch_size_512=%d). "
-                        "Use `--config config_colab_a100.yaml` for 100+ img/s on A100!",
+                        "Use `--config config_colab_a100_10m.yaml` for 100+ img/s on A100!",
                         gpu_name,
                         args.config,
                         cfg.runtime.vram_ceiling_gb,

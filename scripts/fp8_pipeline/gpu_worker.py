@@ -31,7 +31,12 @@ from typing import Any
 import numpy as np
 
 from .config import PipelineConfig
-from .encoders import EncodedBatchItem, UnifiedFP8Encoder
+from .encoders import (
+    EncodedBatchItem,
+    UnifiedFP8Encoder,
+    load_torch_compile_cache,
+    save_torch_compile_cache,
+)
 from .fp8 import FP8TensorPayload
 from .models import ModelsManifest
 from .pca import require_dino_pca
@@ -211,11 +216,13 @@ def _gpu_worker_main(
     resp_conn: Any,
     worker_encoder_factory: str | None,
     extra_sys_paths: list[str],
+    compile_cache_path: str | None = None,
 ) -> None:
     """Dedicated single-threaded GPU worker process entrypoint (zero GIL contention)."""
     # Let only the parent process handle Ctrl+C so graceful shutdown & state.db sync run cleanly.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
     for p in extra_sys_paths:
         if p and p not in sys.path:
             sys.path.insert(0, p)
@@ -231,6 +238,8 @@ def _gpu_worker_main(
     in_mv: memoryview | None = None
     out_mv: memoryview | None = None
     encoder: Any | None = None
+    cache_path_obj = Path(compile_cache_path) if compile_cache_path else None
+    cache_saved_once = False
 
     try:
         shm_in = shared_memory.SharedMemory(name=shm_in_name)
@@ -238,6 +247,9 @@ def _gpu_worker_main(
         in_mv = shm_in.buf
         out_mv = shm_out.buf
         assert in_mv is not None and out_mv is not None
+
+        if cache_path_obj is not None and worker_encoder_factory is None:
+            load_torch_compile_cache(cache_path_obj)
 
         if worker_encoder_factory is not None:
             factory = _resolve_factory(worker_encoder_factory)
@@ -265,6 +277,16 @@ def _gpu_worker_main(
             msg = req_conn.recv()
             if msg is None or msg[0] == "CLOSE":
                 break
+            if msg[0] == "SAVE_COMPILE_CACHE":
+                ok = (
+                    save_torch_compile_cache(cache_path_obj)
+                    if cache_path_obj is not None
+                    else False
+                )
+                if ok:
+                    cache_saved_once = True
+                resp_conn.send(("CACHE_SAVED", bool(ok)))
+                continue
             if msg[0] != "ENCODE":
                 raise ValueError(f"Unknown GPU worker message tag: {msg[0]!r}")
 
@@ -355,6 +377,13 @@ def _gpu_worker_main(
         except Exception:
             pass
     finally:
+        if (
+            cache_path_obj is not None
+            and not cache_saved_once
+            and encoder is not None
+            and worker_encoder_factory is None
+        ):
+            save_torch_compile_cache(cache_path_obj)
         final_peak = 0.0
         if encoder is not None and hasattr(encoder, "close"):
             try:
@@ -416,6 +445,8 @@ class ProcessIsolatedFP8Encoder:
         worker_encoder_factory: str | None = None,
         extra_sys_paths: list[str] | None = None,
         startup_timeout_sec: float = 300.0,
+        compile_cache_path: Path | None = None,
+        defer_ready: bool = False,
     ) -> None:
         self.cfg = cfg
         self.device = device
@@ -424,6 +455,9 @@ class ProcessIsolatedFP8Encoder:
         self._effective_bs_1024 = max(1, int(cfg.runtime.batch_size_1024))
         self._peak_vram_gb = 0.0
         self._closed = False
+        self._ready = False
+        self._startup_timeout_sec = float(startup_timeout_sec)
+        self._compile_cache_path = Path(compile_cache_path) if compile_cache_path else None
         self._next_req_id = 0
         self._free_slots: deque[int] = deque(range(self.max_in_flight))
         self._pending_results: dict[int, tuple[Any, ...]] = {}
@@ -484,6 +518,7 @@ class ProcessIsolatedFP8Encoder:
                     resp_child,
                     worker_encoder_factory,
                     worker_paths,
+                    str(self._compile_cache_path) if self._compile_cache_path is not None else None,
                 ),
                 daemon=False,
             )
@@ -493,27 +528,8 @@ class ProcessIsolatedFP8Encoder:
             req_child = None
             resp_child = None
 
-            ready = self._recv_response(timeout_sec=startup_timeout_sec)
-            if ready[0] == "ERROR":
-                _, _, exc_type, exc_msg, tb = ready
-                raise RuntimeError(
-                    f"Isolated GPU worker failed during startup ({exc_type}: {exc_msg})\n{tb}"
-                )
-            if ready[0] != "READY":
-                raise RuntimeError(f"Unexpected startup reply from GPU worker: {ready[0]!r}")
-            _, eff_512, eff_1024, peak_gb = ready
-            self._effective_bs_512 = int(eff_512)
-            self._effective_bs_1024 = int(eff_1024)
-            self._peak_vram_gb = float(peak_gb)
-            logger.info(
-                "ProcessIsolatedFP8Encoder started (pid=%s, slots=%d, shm_in=%.1f MB, "
-                "shm_out=%.1f MB, peak_vram=%.2f GB)",
-                self._proc.pid,
-                self.max_in_flight,
-                (self.max_in_flight * self._in_slot_bytes) / (1024**2),
-                (self.max_in_flight * self._out_slot_bytes) / (1024**2),
-                self._peak_vram_gb,
-            )
+            if not defer_ready:
+                self.wait_ready(timeout_sec=self._startup_timeout_sec)
         except BaseException:
             for c in (req_child, resp_child):
                 if c is not None:
@@ -542,6 +558,56 @@ class ProcessIsolatedFP8Encoder:
                 raise TimeoutError(
                     f"Timed out waiting {timeout_sec:.1f}s for isolated GPU worker response."
                 )
+
+    def wait_ready(self, timeout_sec: float | None = None) -> None:
+        """Block until the spawned GPU worker finishes model loading (idempotent)."""
+        if self._ready:
+            return
+        if self._closed:
+            raise RuntimeError("ProcessIsolatedFP8Encoder is closed.")
+        use_timeout = self._startup_timeout_sec if timeout_sec is None else float(timeout_sec)
+        ready = self._recv_response(timeout_sec=use_timeout)
+        if ready[0] == "ERROR":
+            _, _, exc_type, exc_msg, tb = ready
+            raise RuntimeError(
+                f"Isolated GPU worker failed during startup ({exc_type}: {exc_msg})\n{tb}"
+            )
+        if ready[0] != "READY":
+            raise RuntimeError(f"Unexpected startup reply from GPU worker: {ready[0]!r}")
+        _, eff_512, eff_1024, peak_gb = ready
+        self._effective_bs_512 = int(eff_512)
+        self._effective_bs_1024 = int(eff_1024)
+        self._peak_vram_gb = float(peak_gb)
+        self._ready = True
+        logger.info(
+            "ProcessIsolatedFP8Encoder started (pid=%s, slots=%d, shm_in=%.1f MB, "
+            "shm_out=%.1f MB, peak_vram=%.2f GB)",
+            self._proc.pid if self._proc is not None else -1,
+            self.max_in_flight,
+            (self.max_in_flight * self._in_slot_bytes) / (1024**2),
+            (self.max_in_flight * self._out_slot_bytes) / (1024**2),
+            self._peak_vram_gb,
+        )
+
+    def save_compile_cache(self, timeout_sec: float = 60.0) -> bool:
+        """Ask the idle GPU worker to serialize TorchInductor cache artifacts to disk."""
+        if self._closed or self._compile_cache_path is None:
+            return False
+        self.wait_ready()
+        assert self._req_parent is not None
+        self._req_parent.send(("SAVE_COMPILE_CACHE",))
+        while True:
+            msg = self._recv_response(timeout_sec=timeout_sec)
+            if msg[0] == "CACHE_SAVED":
+                return bool(msg[1])
+            if msg[0] == "RESULT":
+                self._pending_results[int(msg[1])] = msg
+                continue
+            if msg[0] == "ERROR":
+                _, _, exc_type, exc_msg, tb = msg
+                logger.warning("SAVE_COMPILE_CACHE error (%s: %s)\n%s", exc_type, exc_msg, tb)
+                return False
+            return False
 
     def clone_tokenizer(self) -> Any:
         """Create an independent CPU tokenizer for `_PrefetchProducer` without touching CUDA."""
@@ -578,6 +644,8 @@ class ProcessIsolatedFP8Encoder:
         """Copy RGB batch into a free SharedMemory slot and dispatch asynchronously to GPU."""
         if self._closed:
             raise RuntimeError("ProcessIsolatedFP8Encoder is closed.")
+        if not self._ready:
+            self.wait_ready()
         b = int(rgb_batch_u8.shape[0])
         if len(prompts) != b:
             raise ValueError(f"Batch mismatch: {b} images vs {len(prompts)} prompts")

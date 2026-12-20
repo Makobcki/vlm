@@ -22,7 +22,12 @@ from PIL import Image, ImageOps
 
 from .bucketing import assign_bucket_no_upscale, smart_crop_resize, smart_crop_resize_bgr_cv2
 from .config import PipelineConfig
-from .encoders import UnifiedFP8Encoder
+from .encoders import (
+    UnifiedFP8Encoder,
+    build_compile_cache_filename,
+    load_torch_compile_cache,
+    save_torch_compile_cache,
+)
 from .gpu_worker import ProcessIsolatedFP8Encoder
 from .models import ModelsManifest
 from .packing import EncodedSample, PackedShardBuffer, pack_samples_to_bytesio
@@ -1220,25 +1225,91 @@ def run_streaming_pipeline(
     force_pull = sync_state is True
 
     uploader = uploader_override or create_uploader(cfg, dry_run=dry_run, local_only=local_only)
+    compile_cache_name = (
+        build_compile_cache_filename(cfg, device=device) if encoder_override is None else None
+    )
+    compile_cache_path = (
+        cfg.env.state_dir / compile_cache_name if compile_cache_name is not None else None
+    )
+    pulled_compile_cache = False
     if sync_enabled:
-        uploader.pull_remote_state(force=force_pull)
+        if (
+            compile_cache_name is not None
+            and compile_cache_path is not None
+            and not compile_cache_path.is_file()
+            and hasattr(uploader, "pull_state_artifact")
+        ):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="state-pull") as pull_pool:
+                fut_state = pull_pool.submit(uploader.pull_remote_state, force_pull)
+                fut_cache = pull_pool.submit(
+                    uploader.pull_state_artifact,
+                    compile_cache_name,
+                    compile_cache_path,
+                    gunzip=False,
+                )
+                fut_state.result()
+                pulled_compile_cache = bool(fut_cache.result())
+        else:
+            uploader.pull_remote_state(force=force_pull)
+    prev_compile_cache_size = (
+        compile_cache_path.stat().st_size
+        if (compile_cache_path is not None and compile_cache_path.is_file())
+        else 0
+    )
 
     pca = require_dino_pca(cfg.pca_path)
 
     if encoder_override is None:
         manifest = ModelsManifest.load(cfg.models_manifest_path)
         if cfg.runtime.isolate_gpu_process and device == "cuda" and torch.cuda.is_available():
+            # Non-blocking spawn: GPU worker loads Inductor cache & weights concurrently with
+            # state.db open, parquet metadata download/indexing, and PrefetchProducer startup.
             encoder: Any = ProcessIsolatedFP8Encoder(
                 manifest=manifest,
                 cfg=cfg,
                 device=device,
+                compile_cache_path=compile_cache_path,
+                defer_ready=True,
             )
         else:
+            if compile_cache_path is not None:
+                load_torch_compile_cache(compile_cache_path)
             encoder = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
         owns_encoder = True
     else:
         encoder = encoder_override
         owns_encoder = False
+
+    compile_cache_pushed = False
+
+    def _maybe_push_compile_cache(async_push: bool = True) -> None:
+        nonlocal compile_cache_pushed
+        if (
+            compile_cache_pushed
+            or not sync_enabled
+            or compile_cache_path is None
+            or compile_cache_name is None
+            or not compile_cache_path.is_file()
+            or not hasattr(uploader, "push_state_artifact")
+        ):
+            return
+        cur_size = compile_cache_path.stat().st_size
+        if cur_size <= 0 or (pulled_compile_cache and cur_size <= prev_compile_cache_size):
+            compile_cache_pushed = True
+            return
+        compile_cache_pushed = True
+        if async_push:
+            threading.Thread(
+                target=uploader.push_state_artifact,
+                args=(compile_cache_path, compile_cache_name),
+                kwargs={"gzip_compress": False},
+                name="push-inductor-cache",
+                daemon=True,
+            ).start()
+        else:
+            uploader.push_state_artifact(
+                compile_cache_path, compile_cache_name, gzip_compress=False
+            )
 
     flush_tail = (
         cfg.runtime.flush_tail_on_shutdown
@@ -1389,6 +1460,7 @@ def run_streaming_pipeline(
                                 defer_formatting=(tok_factory is not None),
                                 defer_decode=True,
                                 stop_event=pool_stop_event,
+                                uploader=uploader if sync_enabled else None,
                             )
                             stream = interleave_weighted_sources(
                                 iters,
@@ -1470,6 +1542,8 @@ def run_streaming_pipeline(
                         win_gpu_s = 0.0
                         pending_gpu: deque[tuple[_ReadyBatch, Any]] = deque()
                         eof_seen = False
+                        seen_compiled_shapes: set[tuple[int, int, int]] = set()
+                        compile_cache_saved_live = False
 
                         def _record_encoded_batch(
                             done_ready: _ReadyBatch,
@@ -1480,10 +1554,14 @@ def run_streaming_pipeline(
                             _base_1024: int = total_enc_1024,
                             _assembler: _BatchAssembler = assembler,
                             _producer: _PrefetchProducer = producer,
+                            _seen_shapes: set[tuple[int, int, int]] = seen_compiled_shapes,
                         ) -> None:
                             nonlocal pool_enc_512, pool_enc_1024, last_prog_t
                             nonlocal last_prog_count, win_gpu_s
                             batch_n = len(done_ready.items)
+                            if batch_n > 0 and done_ready.rgb_arr.ndim == 4:
+                                _, sh_h, sh_w, _ = done_ready.rgb_arr.shape
+                                _seen_shapes.add((done_ready.res_tier, int(sh_h), int(sh_w)))
                             _post_worker.submit(done_ready.res_tier, done_ready.items, encoded_list)
                             if done_ready.res_tier == 512:
                                 pool_enc_512 += batch_n
@@ -1567,6 +1645,16 @@ def run_streaming_pipeline(
                                     encoded_list = encoder.collect_batch(done_handle)
                                     win_gpu_s += time.monotonic() - t_col_0
                                     _record_encoded_batch(done_ready, encoded_list)
+                                    if (
+                                        not compile_cache_saved_live
+                                        and compile_cache_path is not None
+                                        and len(seen_compiled_shapes) >= (8 * len(resolutions))
+                                        and (not pulled_compile_cache or 1024 in resolutions)
+                                        and hasattr(encoder, "save_compile_cache")
+                                    ):
+                                        compile_cache_saved_live = True
+                                        if encoder.save_compile_cache():
+                                            _maybe_push_compile_cache(async_push=True)
                             else:
                                 while True:
                                     worker.check_error()
@@ -1606,6 +1694,15 @@ def run_streaming_pipeline(
                                         assembler.release_pinned(ready.pinned_tensor)
                                     win_gpu_s += time.monotonic() - t_gpu_0
                                     _record_encoded_batch(ready, encoded_list)
+                                    if (
+                                        not compile_cache_saved_live
+                                        and compile_cache_path is not None
+                                        and not pulled_compile_cache
+                                        and len(seen_compiled_shapes) >= 8
+                                    ):
+                                        compile_cache_saved_live = True
+                                        if save_torch_compile_cache(compile_cache_path):
+                                            _maybe_push_compile_cache(async_push=True)
                         except BaseException:
                             pool_had_error = True
                             raise
@@ -1665,8 +1762,13 @@ def run_streaming_pipeline(
                 signal.signal(signal.SIGTERM, prev_sigterm)
         if hasattr(encoder, "peak_vram_gb"):
             peak_vram = float(encoder.peak_vram_gb())
+        if owns_encoder and compile_cache_path is not None and not compile_cache_pushed:
+            if not hasattr(encoder, "save_compile_cache"):
+                save_torch_compile_cache(compile_cache_path)
         if owns_encoder and hasattr(encoder, "close"):
             peak_vram = max(peak_vram, float(encoder.close()))
+        if owns_encoder and compile_cache_path is not None and not compile_cache_pushed:
+            _maybe_push_compile_cache(async_push=False)
 
     return PipelineRunSummary(
         pool=pool,

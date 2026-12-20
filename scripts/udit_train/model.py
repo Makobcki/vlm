@@ -52,8 +52,9 @@ class UDiTConfig:
     rope_theta: float = 10000.0
     rope_scaling: str = "ntk"  # "none" | "ntk" | "yarn"
 
-    # Memory / checkpointing
+    # Memory / checkpointing / precision
     grad_checkpointing: str = "full"  # "full" | "dit_only" | "conv_only" | "conv_half" | "none"
+    fp8_linear: bool = False
 
     def validate(self) -> None:
         """Validate architectural invariants before allocating parameters."""
@@ -659,6 +660,21 @@ class UDiTModel(nn.Module):
             adamw_groups.append({"params": adamw_no_wd, "weight_decay": 0.0})
         return muon_groups, adamw_groups
 
+    def enable_fp8_linear(self) -> int:
+        """Replace eligible large `nn.Linear` layers with cached-weight `FastFP8Linear`."""
+        from .fp8_linear import enable_fp8_linear as _enable_fp8
+
+        self._fp8_linears = _enable_fp8(self)
+        return len(self._fp8_linears)
+
+    def refresh_fp8_weights(self) -> None:
+        """Refresh cached FP8 weights for all enabled `FastFP8Linear` layers."""
+        fp8_mods = getattr(self, "_fp8_linears", None)
+        if not fp8_mods:
+            return
+        for mod in fp8_mods:
+            mod.refresh_fp8_weight()
+
     def compile_blocks(self, *, dynamic: bool = True) -> None:
         """Apply regional `torch.compile` per repeated block without altering `state_dict` keys.
 
@@ -941,11 +957,8 @@ def compute_weighted_rf_loss(
     independent of `mask_ratio`.
     """
     mask_8 = vis_mask_32.repeat_interleave(4, dim=1).repeat_interleave(4, dim=2)  # [B, H/8, W/8]
-    weights = torch.where(
-        mask_8,
-        torch.ones((), device=v_pred.device, dtype=torch.float32),
-        torch.full((), float(mask_loss_weight), device=v_pred.device, dtype=torch.float32),
-    ).unsqueeze(1)  # [B, 1, H/8, W/8]
+    w_m = float(mask_loss_weight)
+    weights = (mask_8.to(torch.float32) * (1.0 - w_m) + w_m).unsqueeze(1)  # [B, 1, H/8, W/8]
     sq_err = (v_pred.float() - v_target.float()).pow(2)
     denom = (weights.sum() * float(v_pred.shape[1])).clamp_min(1.0)
     return (sq_err * weights).sum() / denom

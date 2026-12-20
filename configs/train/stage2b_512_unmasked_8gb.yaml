@@ -7,15 +7,16 @@ model:
   uskip_visual_only: true
   rope_base_grid: 16
   rope_scaling: "ntk"
-  grad_checkpointing: "full"
-  compile_model: false
+  grad_checkpointing: "none"
+  compile_model: true
+  fp8_linear: true
 
 data:
   source: "lan"
   lan_url: "http://127.0.0.1:8080"
   resolution: 512
   remote: "gdrive:udit_fp8_dataset"
-  prefetch_batches: 6
+  prefetch_batches: 16
   null_text_emb: "pipeline_state/null_text_emb.pt"
 
 train:

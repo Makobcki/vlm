@@ -79,10 +79,16 @@ def _apply_cfg_dropout(
         base_emb = text_emb
         base_mask = text_mask
 
-    null_padded = torch.zeros((1, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
-    null_padded[0, :l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
-    null_mask = torch.zeros((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
-    null_mask[0, :l_null] = 1
+    if l_null == target_l:
+        null_padded = null_emb_gpu.to(dtype=text_emb.dtype).unsqueeze(0)
+        null_mask = torch.ones((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
+    else:
+        null_padded = torch.zeros(
+            (1, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype
+        )
+        null_padded[0, :l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
+        null_mask = torch.zeros((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
+        null_mask[0, :l_null] = 1
 
     new_emb = torch.where(drop.view(bs, 1, 1), null_padded, base_emb)
     new_mask = torch.where(drop.view(bs, 1), null_mask, base_mask)
@@ -134,6 +140,7 @@ def _build_udit_config(cfg: dict[str, Any]) -> UDiTConfig:
         "rope_theta",
         "rope_scaling",
         "grad_checkpointing",
+        "fp8_linear",
     ):
         if key in mcfg:
             setattr(uc, key, mcfg[key])
@@ -169,8 +176,15 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         if args.compile is not None
         else bool(cfg.get("model", {}).get("compile_model", False))
     )
+    use_fp8_linear = (
+        bool(args.fp8_linear)
+        if args.fp8_linear is not None
+        else bool(cfg.get("model", {}).get("fp8_linear", False))
+    )
     if args.grad_checkpointing:
         cfg.setdefault("model", {})["grad_checkpointing"] = args.grad_checkpointing
+    if args.fp8_linear is not None:
+        cfg.setdefault("model", {})["fp8_linear"] = bool(args.fp8_linear)
     if args.mask_ratio is not None:
         train_cfg["mask_ratio_start"] = float(args.mask_ratio)
         train_cfg["mask_ratio_end"] = float(args.mask_ratio)
@@ -185,6 +199,9 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.cuda.reset_peak_memory_stats()
+        # Keep background DualCPUEMA lerp_ on 1 CPU thread so OpenMP never starves main/autograd
+        # kernel-launch threads on 4-core hosts (e.g. i3-12100F).
+        torch.set_num_threads(1)
 
     # Build canonical U-DiT-0.4B in BF16 (~0.78 GB VRAM)
     model_cfg = _build_udit_config(cfg)
@@ -202,6 +219,11 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         model_cfg.grad_checkpointing,
         raw_model.verify_zero_init(),
     )
+
+    n_fp8 = 0
+    if use_fp8_linear and device.type == "cuda":
+        n_fp8 = raw_model.enable_fp8_linear()
+        logger.info("Enabled Triton FastFP8Linear on %d linear layers", n_fp8)
 
     model: torch.nn.Module = raw_model
     if compile_model and device.type == "cuda":
@@ -234,12 +256,13 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         optimizer.adamw_backend,
     )
 
-    # Dual CPU EMA (0.999 & 0.9997, 0 GB VRAM)
+    # Dual CPU EMA (0.999 & 0.9997, 0 GB VRAM); async background worker on CUDA
     ema = DualCPUEMA(
         raw_model,
         decays=(float(ema_cfg.get("decay_fast", 0.999)), float(ema_cfg.get("decay_slow", 0.9997))),
         update_every=int(ema_cfg.get("update_every", 10)),
         dtype=torch.float32,
+        async_update=(device.type == "cuda"),
     )
 
     # WSD LR schedule + linear schedules for REPA weight & mask_ratio
@@ -274,6 +297,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         load_training_checkpoint(
             args.init_from, raw_model, optimizer=None, ema=ema, wsd=None, init_from_only=True
         )
+        raw_model.refresh_fp8_weights()
     elif args.resume:
         resume_path = (
             find_latest_checkpoint(ckpt_dir) if args.resume == "auto" else Path(args.resume)
@@ -284,6 +308,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             )
             step = int(resumed["step"])
             seen_images = int(resumed["seen_images"])
+            raw_model.refresh_fp8_weights()
         else:
             logger.info("No checkpoint found for --resume=%s; starting from step 0.", args.resume)
 
@@ -359,8 +384,116 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     last_backup_t = time.monotonic()
     last_val_t = time.monotonic()
     last_saved_step = step
-    step_metrics_history: list[dict[str, Any]] = []
+    first_step_rec: dict[str, Any] | None = None
+    last_step_rec: dict[str, Any] | None = None
+    max_peak_vram_gb = 0.0
     val_results: list[dict[str, Any]] = []
+
+    use_async_metrics = device.type == "cuda"
+    metrics_pinned: list[torch.Tensor] = []
+    metrics_events: list[Any] = []
+    step_start_evs: list[Any] = []
+    step_end_evs: list[Any] = []
+    next_metric_slot = 0
+    pending_log: dict[str, Any] | None = None
+    if use_async_metrics:
+        for _ in range(2):
+            try:
+                buf = torch.empty(5, dtype=torch.float32, pin_memory=True)
+            except RuntimeError:
+                buf = torch.empty(5, dtype=torch.float32)
+            metrics_pinned.append(buf)
+            metrics_events.append(torch.cuda.Event())
+            step_start_evs.append(torch.cuda.Event(enable_timing=True))
+            step_end_evs.append(torch.cuda.Event(enable_timing=True))
+
+    def _emit_log_record(
+        meta: dict[str, Any],
+        sum_rf: float,
+        sum_repa: float,
+        sum_total: float,
+        gn_muon: float,
+        gn_adamw: float,
+        dt: float,
+        vram_gb: float,
+        peak_gb: float,
+    ) -> None:
+        nonlocal first_step_rec, last_step_rec, max_peak_vram_gb
+        s_step = int(meta["step"])
+        s_seen = int(meta["seen_images"])
+        s_repa_count = int(meta["repa_count"])
+        s_imgs = int(meta["imgs_this_step"])
+        s_hw = meta["last_hw"]
+        avg_rf = sum_rf / float(grad_accum)
+        avg_repa = (sum_repa / float(s_repa_count)) if s_repa_count > 0 else 0.0
+        avg_total = sum_total / float(grad_accum)
+        dt_safe = max(1e-6, dt)
+        rec = {
+            "step": s_step,
+            "seen_images": s_seen,
+            "rf_loss": avg_rf,
+            "repa_loss": avg_repa if s_repa_count > 0 else None,
+            "total_loss": avg_total,
+            "gnorm_muon": gn_muon,
+            "gnorm_adamw": gn_adamw,
+            "lr_muon": float(meta["lr_muon"]),
+            "lr_adamw": float(meta["lr_adamw"]),
+            "mask_ratio": float(meta["mask_ratio"]),
+            "lambda_repa": float(meta["lambda_repa"]),
+            "bucket_hw": list(s_hw),
+            "img_s": s_imgs / dt_safe,
+            "vram_gb": vram_gb,
+            "peak_vram_gb": peak_gb,
+        }
+        if first_step_rec is None:
+            first_step_rec = rec
+        last_step_rec = rec
+        max_peak_vram_gb = max(max_peak_vram_gb, peak_gb)
+
+        repa_str = f"{avg_repa:.4f}" if s_repa_count > 0 else "n/a"
+        logger.info(
+            "step=%d seen=%d | total=%.4f rf=%.4f repa=%s | gn_m=%.3f gn_a=%.3f | "
+            "lr_m=%.2e lr_a=%.2e | mask=%.2f repa_w=%.2f | %dx%d | %.1f img/s | "
+            "vram=%.2fG peak=%.2fG",
+            s_step,
+            s_seen,
+            avg_total,
+            avg_rf,
+            repa_str,
+            gn_muon,
+            gn_adamw,
+            rec["lr_muon"],
+            rec["lr_adamw"],
+            rec["mask_ratio"],
+            rec["lambda_repa"],
+            s_hw[0],
+            s_hw[1],
+            rec["img_s"],
+            vram_gb,
+            peak_gb,
+        )
+
+    def _flush_pending_log() -> None:
+        nonlocal pending_log
+        if pending_log is None:
+            return
+        meta = pending_log
+        pending_log = None
+        slot = int(meta["slot"])
+        metrics_events[slot].synchronize()
+        vals = metrics_pinned[slot].tolist()
+        dt = float(step_start_evs[slot].elapsed_time(step_end_evs[slot])) / 1000.0
+        _emit_log_record(
+            meta,
+            sum_rf=vals[0],
+            sum_repa=vals[1],
+            sum_total=vals[2],
+            gn_muon=vals[3],
+            gn_adamw=vals[4],
+            dt=dt,
+            vram_gb=float(meta["vram_gb"]),
+            peak_gb=float(meta["peak_vram_gb"]),
+        )
 
     # Graceful SIGINT / SIGTERM handling (first signal aborts accum cleanly & saves; second exits).
     stop_requested = False
@@ -446,6 +579,14 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
 
             t_step_0 = time.perf_counter()
             cur_step = step + 1
+            should_log = (
+                cur_step == 1
+                or cur_step % log_every == 0
+                or (max_steps > 0 and cur_step == max_steps)
+            )
+            cur_slot = next_metric_slot
+            if use_async_metrics and should_log:
+                step_start_evs[cur_slot].record(torch.cuda.current_stream(device))
             cur_mask_ratio = mask_sched.value(step)
             cur_repa_w = repa_sched.value(step)
 
@@ -456,6 +597,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             imgs_this_step = 0
             last_hw: tuple[int, int] = (resolution, resolution)
             aborted_accum = False
+            flush_after_micro = min(4, max(0, grad_accum - 1))
 
             for _micro in range(grad_accum):
                 if stop_requested:
@@ -522,6 +664,10 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 sum_rf_t.add_(rf_loss.detach())
                 sum_total_t.add_(total_loss.detach())
 
+                if pending_log is not None and _micro == flush_after_micro:
+                    # Flush previous step's deferred log after micro-batches are queued on GPU.
+                    _flush_pending_log()
+
                 if stop_requested:
                     aborted_accum = True
                     break
@@ -531,75 +677,68 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 optimizer.zero_grad(set_to_none=True)
                 break
 
-            gn_muon, gn_adamw = optimizer.clip_grad_norm()
+            gn_muon_t, gn_adamw_t = optimizer.clip_grad_norm_tensors()
             lr_scale = wsd.lr_scale(step)
             lr_muon, lr_adamw = optimizer.set_lr_scale(lr_scale)
+            ema.wait_for_copy()
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            if n_fp8 > 0:
+                raw_model.refresh_fp8_weights()
 
             step = cur_step
             seen_images += imgs_this_step
             ema.maybe_update(raw_model, step)
 
-            # Read accumulated loss scalars once per step (not per micro-batch) before timing.
-            sum_rf = float(sum_rf_t.item())
-            sum_repa = float(sum_repa_t.item())
-            sum_total = float(sum_total_t.item())
-            dt = max(1e-6, time.perf_counter() - t_step_0)
-            avg_rf = sum_rf / float(grad_accum)
-            avg_repa = (sum_repa / float(repa_count)) if repa_count > 0 else 0.0
-            avg_total = sum_total / float(grad_accum)
-            vram_gb = (
-                float(torch.cuda.memory_allocated() / (1024**3)) if device.type == "cuda" else 0.0
-            )
-            peak_gb = (
-                float(torch.cuda.max_memory_allocated() / (1024**3))
-                if device.type == "cuda"
-                else 0.0
-            )
-
-            rec = {
-                "step": step,
-                "seen_images": seen_images,
-                "rf_loss": avg_rf,
-                "repa_loss": avg_repa if repa_count > 0 else None,
-                "total_loss": avg_total,
-                "gnorm_muon": gn_muon,
-                "gnorm_adamw": gn_adamw,
-                "lr_muon": lr_muon,
-                "lr_adamw": lr_adamw,
-                "mask_ratio": cur_mask_ratio,
-                "lambda_repa": cur_repa_w,
-                "bucket_hw": list(last_hw),
-                "img_s": imgs_this_step / dt,
-                "vram_gb": vram_gb,
-                "peak_vram_gb": peak_gb,
-            }
-            step_metrics_history.append(rec)
-
-            if step == 1 or step % log_every == 0 or (max_steps > 0 and step == max_steps):
-                repa_str = f"{avg_repa:.4f}" if repa_count > 0 else "n/a"
-                logger.info(
-                    "step=%d seen=%d | total=%.4f rf=%.4f repa=%s | gn_m=%.3f gn_a=%.3f | "
-                    "lr_m=%.2e lr_a=%.2e | mask=%.2f repa_w=%.2f | %dx%d | %.1f img/s | "
-                    "vram=%.2fG peak=%.2fG",
-                    step,
-                    seen_images,
-                    avg_total,
-                    avg_rf,
-                    repa_str,
-                    gn_muon,
-                    gn_adamw,
-                    lr_muon,
-                    lr_adamw,
-                    cur_mask_ratio,
-                    cur_repa_w,
-                    last_hw[0],
-                    last_hw[1],
-                    rec["img_s"],
-                    vram_gb,
-                    peak_gb,
+            if should_log:
+                vram_gb = (
+                    float(torch.cuda.memory_allocated() / (1024**3))
+                    if device.type == "cuda"
+                    else 0.0
                 )
+                peak_gb = (
+                    float(torch.cuda.max_memory_allocated() / (1024**3))
+                    if device.type == "cuda"
+                    else 0.0
+                )
+                log_meta = {
+                    "step": step,
+                    "seen_images": seen_images,
+                    "repa_count": repa_count,
+                    "imgs_this_step": imgs_this_step,
+                    "last_hw": last_hw,
+                    "lr_muon": lr_muon,
+                    "lr_adamw": lr_adamw,
+                    "mask_ratio": cur_mask_ratio,
+                    "lambda_repa": cur_repa_w,
+                    "vram_gb": vram_gb,
+                    "peak_vram_gb": peak_gb,
+                }
+                if use_async_metrics:
+                    step_end_evs[cur_slot].record(torch.cuda.current_stream(device))
+                    if pending_log is not None:
+                        _flush_pending_log()
+                    packed_metrics = torch.stack(
+                        [sum_rf_t, sum_repa_t, sum_total_t, gn_muon_t, gn_adamw_t]
+                    )
+                    metrics_pinned[cur_slot].copy_(packed_metrics, non_blocking=True)
+                    metrics_events[cur_slot].record(torch.cuda.current_stream(device))
+                    log_meta["slot"] = cur_slot
+                    pending_log = log_meta
+                    next_metric_slot ^= 1
+                else:
+                    dt = max(1e-6, time.perf_counter() - t_step_0)
+                    _emit_log_record(
+                        log_meta,
+                        sum_rf=float(sum_rf_t.item()),
+                        sum_repa=float(sum_repa_t.item()),
+                        sum_total=float(sum_total_t.item()),
+                        gn_muon=float(gn_muon_t.item()),
+                        gn_adamw=float(gn_adamw_t.item()),
+                        dt=dt,
+                        vram_gb=vram_gb,
+                        peak_gb=peak_gb,
+                    )
 
             now = time.monotonic()
 
@@ -614,6 +753,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 )
             )
             if do_val:
+                _flush_pending_log()
                 val_res = run_validation_step(
                     raw_model,
                     optimizer,
@@ -643,6 +783,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             due_step = save_every_steps > 0 and step % save_every_steps == 0
             due_timer = save_every_sec > 0 and (now - last_save_t) >= save_every_sec
             if not args.no_save and (due_step or due_timer):
+                _flush_pending_log()
                 reason = (
                     "step+timer" if (due_step and due_timer) else ("step" if due_step else "timer")
                 )
@@ -652,6 +793,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             if stop_requested:
                 break
 
+        _flush_pending_log()
         if stop_requested and not args.no_save and step > last_saved_step:
             _save_and_log_checkpoint("interrupt", trigger_cloud=False)
     finally:
@@ -661,16 +803,22 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 signal.signal(signal.SIGINT, prev_sigint)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
+        ema.close()
         cloud_backup.close()
+
+    if device.type == "cuda":
+        max_peak_vram_gb = max(
+            max_peak_vram_gb, float(torch.cuda.max_memory_allocated() / (1024**3))
+        )
 
     return {
         "steps_completed": step,
         "seen_images": seen_images,
         "last_saved_step": last_saved_step,
         "interrupted": stop_requested,
-        "first_step": step_metrics_history[0] if step_metrics_history else None,
-        "last_step": step_metrics_history[-1] if step_metrics_history else None,
-        "max_peak_vram_gb": max((r["peak_vram_gb"] for r in step_metrics_history), default=0.0),
+        "first_step": first_step_rec,
+        "last_step": last_step_rec,
+        "max_peak_vram_gb": max_peak_vram_gb,
         "val_results": val_results,
         "adamw_backend": optimizer.adamw_backend,
     }
@@ -713,6 +861,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cloud", action="store_true")
     p.add_argument("--compile", dest="compile", action="store_true", default=None)
     p.add_argument("--no-compile", dest="compile", action="store_false")
+    p.add_argument("--fp8-linear", dest="fp8_linear", action="store_true", default=None)
+    p.add_argument("--no-fp8-linear", dest="fp8_linear", action="store_false")
     p.add_argument("--synthetic-hw", default=None, help="Override synthetic HxW (e.g. 512x512).")
     p.add_argument("--synthetic-no-dino", action="store_true")
     p.add_argument("--log-every", type=int, default=None)

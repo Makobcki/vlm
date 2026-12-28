@@ -7351,3 +7351,102 @@ def test_fast_webp_header_and_fused_libwebp_decode() -> None:
             ref = smart_crop_resize(opened.convert("RGB"), target_h=448, target_w=608)
         mae = float(np.abs(out_fast.astype(np.float32) - ref.astype(np.float32)).mean())
         assert mae < 2.0, f"libwebp fused decode MAE too high: {mae:.2f}"
+
+
+def test_gdrive_poisoned_session_uri_403_restarts_session_and_quota_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify poisoned session_uri (cached 403) restarts cleanly and quota_project is honored."""
+    import sys
+    import types
+
+    from fp8_pipeline.uploader import _default_credentials_factory
+
+    cfg = load_config(ROOT / "config_colab_a100.yaml")
+    cfg.env.state_dir = tmp_path / "st_poison"
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+
+    # 1. Multi-chunk upload where the 1st session_uri is permanently poisoned on its final chunk
+    #    (replaying a frozen window_start_time 403 forever); uploader must restart with a fresh URI.
+    srv = _FakeDriveServer()
+    poisoned_uris: set[str] = set()
+    put_uris: list[str] = []
+    sleeps: list[float] = []
+    frozen_403 = (
+        '{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}],'
+        '"details":[{"metadata":{"window_start_time":"1798482068",'
+        '"quota_limit":"defaultPerMinutePerProject"}}]}}'
+    )
+
+    def _poison_first_session(method: str, url: str, kwargs: dict[str, Any], _s: Any) -> Any:
+        if method == "PUT" and "/upload/session/" in url:
+            put_uris.append(url)
+            if url in poisoned_uris:
+                return _FakeResponse(403, text=frozen_403)
+            cr = kwargs.get("headers", {}).get("Content-Range", "")
+            # Poison the very first session on its finalizing chunk (offset 262144)
+            if not poisoned_uris and cr.startswith("bytes 262144-"):
+                poisoned_uris.add(url)
+                return _FakeResponse(403, text=frozen_403)
+        return None
+
+    srv.hook = _poison_first_session
+    up = GDriveAPIUploader(
+        cfg,
+        session_factory=lambda: srv,
+        sleep_fn=sleeps.append,
+        chunk_size=256 * 1024,
+    )
+    payload_multi = os.urandom(300_000)
+    remote_multi = up.remote_shard_path("base_512px_005748.tar", 512)
+    assert up.upload_bytes(io.BytesIO(payload_multi), remote_multi) == len(payload_multi)
+    assert len(set(put_uris)) == 2, f"Expected fresh session_uri after poison, got {put_uris}"
+    assert up.cat_bytes(remote_multi) == payload_multi
+
+    # 2. Single-chunk upload (e.g. metadata parquet) restarts immediately on 1st 403
+    poisoned_uris.clear()
+    put_uris.clear()
+    sleeps.clear()
+
+    def _poison_single_chunk(method: str, url: str, kwargs: dict[str, Any], _s: Any) -> Any:
+        if method == "PUT" and "/upload/session/" in url:
+            put_uris.append(url)
+            if not poisoned_uris:
+                poisoned_uris.add(url)
+                return _FakeResponse(403, text=frozen_403)
+            if url in poisoned_uris:
+                return _FakeResponse(403, text=frozen_403)
+        return None
+
+    srv.hook = _poison_single_chunk
+    payload_small = os.urandom(16_384)
+    remote_small = up.remote_metadata_part_path("part_005754.parquet")
+    assert up.upload_bytes(io.BytesIO(payload_small), remote_small) == len(payload_small)
+    assert len(put_uris) == 2 and len(set(put_uris)) == 2
+    assert up.cat_bytes(remote_small) == payload_small
+
+    # 3. _default_credentials_factory honors GDRIVE_QUOTA_PROJECT
+    class _FakeCreds:
+        def __init__(self, qp: str | None = None) -> None:
+            self.quota_project_id = qp
+
+        def with_quota_project(self, qp: str) -> _FakeCreds:
+            return _FakeCreds(qp)
+
+    seen_calls: list[dict[str, Any]] = []
+    fake_google = types.ModuleType("google")
+    fake_auth = types.ModuleType("google.auth")
+
+    def _fake_default(scopes: list[str] | None = None, quota_project_id: str | None = None) -> Any:
+        seen_calls.append({"scopes": scopes, "quota_project_id": quota_project_id})
+        return _FakeCreds(None), quota_project_id
+
+    fake_auth.default = _fake_default  # type: ignore[attr-defined]
+    fake_google.auth = fake_auth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.auth", fake_auth)
+    monkeypatch.setenv("GDRIVE_QUOTA_PROJECT", "my-custom-gcp-proj")
+    creds = _default_credentials_factory(["https://www.googleapis.com/auth/drive"])
+    assert creds.quota_project_id == "my-custom-gcp-proj"
+    assert seen_calls[-1]["quota_project_id"] == "my-custom-gcp-proj"

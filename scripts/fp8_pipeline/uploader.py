@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -41,6 +42,13 @@ _SESSION_EXPIRED_STATUS_CODES = frozenset({404, 410})
 _RCLONE_SHORT_TIMEOUT_SEC = 120.0
 _RCLONE_TRANSFER_TIMEOUT_SEC = 600.0
 _RCLONE_MIN_TRANSFER_TIMEOUT_SEC = 300.0
+_WINDOW_START_RE = re.compile(r'"window_start_time"\s*:\s*"(\d+)"')
+
+
+def _extract_quota_window_start(body: str) -> str | None:
+    """Extract Google RPC ErrorInfo `window_start_time` epoch string from an error body."""
+    m = _WINDOW_START_RE.search(body)
+    return m.group(1) if m else None
 
 
 class DailyUploadLimitReachedError(RuntimeError):
@@ -172,8 +180,28 @@ def _compute_file_md5_and_size(local_path: Path) -> tuple[str, int]:
 
 
 def _default_credentials_factory(scopes: list[str]) -> Any:
-    """Acquire Application Default Credentials (Colab `auth.authenticate_user()` or ADC JSON)."""
+    """Acquire Application Default Credentials (Colab `auth.authenticate_user()` or ADC JSON).
+
+    Honors optional `GDRIVE_QUOTA_PROJECT` / `GOOGLE_CLOUD_QUOTA_PROJECT` env vars so Colab
+    notebooks can route Drive API quota to a dedicated GCP project (`X-Goog-User-Project`)
+    instead of Colab's shared `522309567947` project.
+    """
     import google.auth
+
+    quota_project = (
+        os.environ.get("GDRIVE_QUOTA_PROJECT") or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT") or ""
+    ).strip() or None
+    if quota_project:
+        try:
+            creds, _ = google.auth.default(scopes=scopes, quota_project_id=quota_project)
+        except TypeError:
+            creds, _ = google.auth.default(scopes=scopes)
+        if getattr(creds, "quota_project_id", None) != quota_project and hasattr(
+            creds, "with_quota_project"
+        ):
+            creds = creds.with_quota_project(quota_project)
+        logger.info("Using Google Drive API quota project: %s", quota_project)
+        return creds
 
     creds, _ = google.auth.default(scopes=scopes)
     return creds
@@ -1989,6 +2017,7 @@ class GDriveAPIUploader(_BaseUploader):
         max_rate_limit_hits = max(8, max_attempts * 2)
         attempts_used = 0
         rate_limit_hits = 0
+        session_restarts = 0
         last_err: Exception | None = None
 
         parent_id = self._resolve_folder(folder_parts, create=True)
@@ -2001,6 +2030,7 @@ class GDriveAPIUploader(_BaseUploader):
                     use_folder_cache
                     and self._enable_folder_cache
                     and attempts_used == 0
+                    and session_restarts == 0
                     and not self._folder_may_contain(parent_id, filename)
                 ):
                     existing_id = None
@@ -2025,10 +2055,13 @@ class GDriveAPIUploader(_BaseUploader):
                 restart_session = False
                 refreshed_401_for_offset = False
                 stalled_308_hits = 0
+                session_rl_hits = 0
+                last_rl_window: str | None = None
 
                 while not restart_session:
                     chunk: bytes | memoryview = b""
                     resp: Any = None
+                    last_err_body = ""
                     try:
                         if total_size == 0:
                             chunk = b""
@@ -2078,6 +2111,8 @@ class GDriveAPIUploader(_BaseUploader):
                                 )
                             if new_offset > offset:
                                 rate_limit_hits = 0
+                                session_rl_hits = 0
+                                last_rl_window = None
                                 refreshed_401_for_offset = False
                                 stalled_308_hits = 0
                                 offset = new_offset
@@ -2113,6 +2148,8 @@ class GDriveAPIUploader(_BaseUploader):
                                 f"for {remote_path}",
                             )
 
+                        raw_body = _response_text_snippet(resp, limit=8192)
+                        last_err_body = raw_body
                         snippet = _response_text_snippet(resp)
                         retry_after = _parse_retry_after(getattr(resp, "headers", None))
                         if status == 401:
@@ -2129,7 +2166,7 @@ class GDriveAPIUploader(_BaseUploader):
                             retry_after=retry_after,
                         )
                         if status not in _RETRYABLE_STATUS_CODES and not _is_rate_limit_403(
-                            status, snippet
+                            status, raw_body or snippet
                         ):
                             raise _NonRetryableUploadError(str(err)) from err
                         raise err
@@ -2156,7 +2193,7 @@ class GDriveAPIUploader(_BaseUploader):
                             restart_session = True
                             break
                         if exc.status_code not in _RETRYABLE_STATUS_CODES and not (
-                            _is_rate_limit_403(exc.status_code, str(exc))
+                            _is_rate_limit_403(exc.status_code, last_err_body or str(exc))
                         ):
                             raise _NonRetryableUploadError(str(exc)) from exc
                         last_err = exc
@@ -2169,23 +2206,59 @@ class GDriveAPIUploader(_BaseUploader):
 
                     # Handle Drive API rate-limit (HTTP 429 or 403 rateLimitExceeded) without
                     # burning extra quota on a Range status probe (rejected pre-body at gateway).
+                    # Note: Google's resumable upload backend can finalize/cache a 403 error on a
+                    # `session_uri` (replaying the exact same stale `window_start_time` forever).
+                    # Restarting with a fresh `session_uri` on single-chunk uploads, stale/repeated
+                    # quota windows, or a 2nd consecutive 403 on the same session escapes dead URLs.
                     is_rate_limit = isinstance(last_err, _HttpStatusError) and (
                         last_err.status_code == 429
-                        or _is_rate_limit_403(last_err.status_code, str(last_err))
+                        or _is_rate_limit_403(last_err.status_code, last_err_body or str(last_err))
                     )
                     if is_rate_limit:
                         rate_limit_hits += 1
+                        session_rl_hits += 1
                         if rate_limit_hits > max_rate_limit_hits:
                             raise RuntimeError(
                                 f"Drive upload exhausted {max_rate_limit_hits} rate-limit retries "
                                 f"for {remote_path}: {last_err}"
                             ) from last_err
+                        rl_window = _extract_quota_window_start(last_err_body or str(last_err))
+                        stale_or_repeated_window = False
+                        if rl_window is not None:
+                            if last_rl_window is not None and rl_window == last_rl_window:
+                                stale_or_repeated_window = True
+                            else:
+                                try:
+                                    win_ts = int(rl_window)
+                                    if win_ts > 1_600_000_000 and (time.time() - win_ts) >= 90.0:
+                                        stale_or_repeated_window = True
+                                except ValueError:
+                                    pass
+                            last_rl_window = rl_window
+                        is_single_chunk = total_size <= self.chunk_size
+                        should_restart = (
+                            is_single_chunk or stale_or_repeated_window or session_rl_hits >= 2
+                        )
                         ra = (
                             last_err.retry_after if isinstance(last_err, _HttpStatusError) else None
                         )
                         delay = self._backoff_delay(rate_limit_hits, retry_after=ra)
                         if float(self.cfg.rclone.rcat_backoff_base_sec) >= 0.5:
                             delay = max(delay, min(60.0, 5.0 * (2 ** min(rate_limit_hits - 1, 3))))
+                        if should_restart:
+                            session_restarts += 1
+                            logger.warning(
+                                "Drive API rate-limited on %s (%s); sleeping %.1fs and restarting "
+                                "resumable session (rate-limit retry %d/%d)...",
+                                remote_path,
+                                last_err,
+                                delay,
+                                rate_limit_hits,
+                                max_rate_limit_hits,
+                            )
+                            self._sleep(delay)
+                            restart_session = True
+                            break
                         logger.warning(
                             "Drive API rate-limited on %s (%s); sleeping %.1fs and retrying "
                             "offset %d (rate-limit retry %d/%d)...",

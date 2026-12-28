@@ -1905,15 +1905,17 @@ class _FakeDriveServer:
 
         m_name = re.search(r"name='((?:\\.|[^'])*)'", q)
         m_parent = re.search(r"'((?:\\.|[^'])*)'\s+in\s+parents", q)
-        assert m_name is not None and m_parent is not None, f"Unparseable q: {q}"
-        name = m_name.group(1).replace("\\'", "'").replace("\\\\", "\\")
+        assert m_parent is not None, f"Unparseable q: {q}"
+        name = m_name.group(1).replace("\\'", "'").replace("\\\\", "\\") if m_name else None
         parent = m_parent.group(1).replace("\\'", "'").replace("\\\\", "\\")
         want_folder = "mimeType='application/vnd.google-apps.folder'" in q
         exclude_folder = "mimeType!='application/vnd.google-apps.folder'" in q
 
         out: list[dict[str, Any]] = []
         for item in self.items.values():
-            if item["trashed"] or item["name"] != name or parent not in item["parents"]:
+            if item["trashed"] or parent not in item["parents"]:
+                continue
+            if name is not None and item["name"] != name:
                 continue
             is_dir = item["mimeType"] == "application/vnd.google-apps.folder"
             if want_folder and not is_dir:
@@ -7450,3 +7452,314 @@ def test_gdrive_poisoned_session_uri_403_restarts_session_and_quota_project(
     creds = _default_credentials_factory(["https://www.googleapis.com/auth/drive"])
     assert creds.quota_project_id == "my-custom-gcp-proj"
     assert seen_calls[-1]["quota_project_id"] == "my-custom-gcp-proj"
+
+
+def test_multi_machine_worker_partitioning_state_isolation_and_merge(tmp_path: Path) -> None:
+    """Verify multi-machine worker quotas, disjoint archives, isolated state_wXX, and merge."""
+    from fp8_pipeline.orchestrator import merge_worker_states
+    from fp8_pipeline.sources import compute_pool_source_quotas
+
+    cfg = load_config(ROOT / "config_colab_a100_10m.yaml")
+    cfg.env.state_dir = tmp_path / "state"
+    cfg.state_sync.enabled = True
+    cfg.rclone.retries = 2
+    cfg.rclone.rcat_backoff_base_sec = 0.01
+    cfg.runtime.shard_target_mb = 1
+    cfg.runtime.shard_max_mb = 2
+    cfg.runtime.upload_workers = 1
+    cfg.runtime.batch_size_512 = 2
+    cfg.runtime.decode_workers = 1
+    cfg.runtime.prefetch_queue_size = 8
+    cfg.runtime.max_buffered_rgb_items = 8
+    cfg.runtime.flush_tail_on_shutdown = True
+
+    # 1. Seed a shared remote state.db.gz with pre-existing single-machine progress + dino_pca.pt
+    srv = _FakeDriveServer()
+    base_uploader = GDriveAPIUploader(
+        cfg,
+        session_factory=lambda: srv,
+        sleep_fn=lambda _s: None,
+        chunk_size=256 * 1024,
+    )
+    pca_path = cfg.pca_path
+    pca_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "mean": torch.zeros(1024, dtype=torch.float32),
+            "components": torch.eye(64, 1024, dtype=torch.float32),
+            "explained_variance_ratio": torch.full((64,), 1.0 / 64.0, dtype=torch.float32),
+            "n_components": 64,
+            "input_dim": 1024,
+        },
+        pca_path,
+    )
+    base_uploader.upload_bytes(io.BytesIO(pca_path.read_bytes()), base_uploader.remote_pca_path())
+
+    with PipelineStateDB(cfg.state_db_path) as seed_db:
+        seed_db.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path=base_uploader.remote_shard_path("base_512px_000000.tar", 512),
+            metadata_remote_path=base_uploader.remote_metadata_part_path("part_000000.parquet"),
+            num_samples=2,
+            size_bytes=2048,
+            metadata_size_bytes=512,
+            sha256="0" * 64,
+            sample_records=[
+                ("base:danbooru2026:100", "100", "danbooru2026", "base"),
+                ("base:danbooru2026:101", "101", "danbooru2026", "base"),
+            ],
+            completed_archives=[("base", "danbooru2026", "original/data-0001.tar")],
+            archive_cursors={("base", "danbooru2026", "original/data-0002.tar"): 1024},
+            utc_date="2026-12-28",
+        )
+        assert base_uploader.push_remote_state(seed_db) is True
+
+    # 2. Verify exact quota split across N=3 workers + invariance across restart + mismatch guard
+    q_total = compute_pool_source_quotas("base", cfg, state_db=None)
+    base_counts = {"danbooru2026": 3_737_461, "curated_danbooru_2026": 323_617}
+    rems_danbooru = []
+    rems_curated = []
+    for wid in range(3):
+        w_db_path = tmp_path / f"quota_w{wid}.db"
+        with PipelineStateDB(w_db_path) as wdb:
+            with wdb._conn:
+                wdb._conn.executemany(
+                    "INSERT INTO source_counters (pool, source, count) VALUES (?, ?, ?)",
+                    [("base", k, v) for k, v in base_counts.items()],
+                )
+            b_src, _ = wdb.get_or_init_worker_partition("base", worker_id=wid, num_workers=3)
+            q_w = compute_pool_source_quotas(
+                "base", cfg, state_db=wdb, worker_id=wid, num_workers=3, base_source_counts=b_src
+            )
+            rems_danbooru.append(q_w["danbooru2026"]["remaining"])
+            rems_curated.append(q_w["curated_danbooru_2026"]["remaining"])
+            if wid == 0:
+                # Simulate progress + restart: remaining must decrease by exact delta (1000)
+                with wdb._conn:
+                    wdb._conn.execute(
+                        "UPDATE source_counters SET count = count + 1000 "
+                        "WHERE pool = 'base' AND source = 'danbooru2026'"
+                    )
+                b_src2, _ = wdb.get_or_init_worker_partition("base", worker_id=0, num_workers=3)
+                q_w2 = compute_pool_source_quotas(
+                    "base", cfg, state_db=wdb, worker_id=0, num_workers=3, base_source_counts=b_src2
+                )
+                assert q_w2["danbooru2026"]["remaining"] == q_w["danbooru2026"]["remaining"] - 1000
+                # Changing num_workers on an existing worker DB must fail fast
+                with pytest.raises(ValueError, match="--merge-worker-states"):
+                    wdb.get_or_init_worker_partition("base", worker_id=0, num_workers=4)
+
+    assert sum(rems_danbooru) == q_total["danbooru2026"]["target"] - base_counts["danbooru2026"]
+    assert sum(rems_curated) == (
+        q_total["curated_danbooru_2026"]["target"] - base_counts["curated_danbooru_2026"]
+    )
+
+    # 3. Run 2 independent machines (separate local state_dirs, same remote Drive server)
+    def _make_stream(prefix: str, archive: str, cursor_off: int) -> list[RawStreamSample]:
+        out_samples: list[RawStreamSample] = []
+        for idx in range(2):
+            img_arr = np.full((512, 512, 3), 40 + idx * 30, dtype=np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(img_arr, mode="RGB").save(buf, format="PNG")
+            out_samples.append(
+                RawStreamSample(
+                    sample_uid=f"base:danbooru2026:{prefix}_{idx}",
+                    orig_id=f"{prefix}_{idx}",
+                    source="danbooru2026",
+                    pool="base",
+                    raw_bytes=buf.getvalue(),
+                    width=512,
+                    height=512,
+                    rating="general",
+                    year=2025,
+                    quality_tag="masterpiece",
+                    original_caption=f"caption {prefix} {idx}",
+                    formatted_caption_512=f"caption {prefix} {idx}",
+                    archive_name=archive,
+                    archive_offset=cursor_off + idx * 512,
+                    archive_next_offset=cursor_off + (idx + 1) * 512,
+                )
+            )
+        return out_samples
+
+    class _StubWorkerEncoder:
+        def encode_batch(
+            self,
+            rgb_batch_u8: np.ndarray,
+            prompts: list[str],
+            resolution_tier: int,
+            max_text_len: int,
+        ) -> list[EncodedBatchItem]:
+            b, bh, bw, _ = rgb_batch_u8.shape
+            out: list[EncodedBatchItem] = []
+            for i in range(b):
+                l_real = min(max_text_len, max(1, len(prompts[i].split())))
+                out.append(
+                    EncodedBatchItem(
+                        latent=quantize_fp8_e4m3fn(torch.zeros(32, bh // 8, bw // 8)),
+                        dino_pca=quantize_fp8_e4m3fn(torch.zeros(bh // 16, bw // 16, 64)),
+                        text_emb=quantize_fp8_e4m3fn(torch.zeros(l_real, 1024)),
+                        caption_len=l_real,
+                    )
+                )
+            return out
+
+        def peak_vram_gb(self) -> float:
+            return 1.0
+
+    def _run_machine(wid: int, samples: list[RawStreamSample]) -> list[str]:
+        m_cfg = load_config(ROOT / "config_colab_a100_10m.yaml")
+        m_cfg.env.state_dir = tmp_path / f"machine_{wid}"
+        m_cfg.state_sync.enabled = True
+        m_cfg.rclone.retries = 2
+        m_cfg.rclone.rcat_backoff_base_sec = 0.01
+        m_cfg.runtime.shard_target_mb = 1
+        m_cfg.runtime.shard_max_mb = 2
+        m_cfg.runtime.upload_workers = 1
+        m_cfg.runtime.batch_size_512 = 2
+        m_cfg.runtime.decode_workers = 1
+        m_cfg.runtime.prefetch_queue_size = 8
+        m_cfg.runtime.max_buffered_rgb_items = 8
+        m_cfg.runtime.flush_tail_on_shutdown = True
+        m_up = GDriveAPIUploader(
+            m_cfg,
+            session_factory=lambda: srv,
+            sleep_fn=lambda _s: None,
+            chunk_size=256 * 1024,
+        )
+        summary = run_streaming_pipeline(
+            cfg=m_cfg,
+            pool="base",
+            sync_state=True,
+            flush_tail_on_shutdown=True,
+            encoder_override=_StubWorkerEncoder(),
+            uploader_override=m_up,
+            stream_override=iter(samples),
+            worker_id=wid,
+            num_workers=2,
+        )
+        return [r.shard_name for r in summary.uploaded_shards]
+
+    w0_shards = _run_machine(0, _make_stream("m0a", "original/data-0010.tar", 2048))
+    w1_shards = _run_machine(1, _make_stream("m1a", "original/data-0011.tar", 4096))
+    # Resume machine 0: must pull state_w00.db.gz and continue at w00_000001
+    w0_shards_resume = _run_machine(0, _make_stream("m0b", "original/data-0012.tar", 6144))
+
+    assert w0_shards == ["base_512px_w00_000000.tar"]
+    assert w1_shards == ["base_512px_w01_000000.tar"]
+    assert w0_shards_resume == ["base_512px_w00_000001.tar"]
+
+    # Remote state/ must contain untouched base state.db.gz plus isolated state_w00/w01.db.gz
+    state_files = {
+        e["name"]
+        for e in base_uploader.list_remote_files(base_uploader.remote_state_path(""), suffix=".gz")
+    }
+    assert {"state.db.gz", "state_w00.db.gz", "state_w01.db.gz"}.issubset(state_files)
+
+    # 4. Merge all remote worker states back into shared state.db.gz (and verify idempotency)
+    merge_cfg = load_config(ROOT / "config_colab_a100_10m.yaml")
+    merge_cfg.env.state_dir = tmp_path / "merge_host"
+    merge_cfg.state_sync.enabled = True
+    merge_up = GDriveAPIUploader(
+        merge_cfg,
+        session_factory=lambda: srv,
+        sleep_fn=lambda _s: None,
+        chunk_size=256 * 1024,
+    )
+    res1 = merge_worker_states(merge_cfg, sync_state=True, uploader_override=merge_up)
+    assert res1["pushed_remote"] is True
+    assert res1["shards_added"] == 3
+    assert set(res1["merged_workers"]) == {"remote:state_w00.db.gz", "remote:state_w01.db.gz"}
+
+    with PipelineStateDB(merge_cfg.state_db_path) as merged_db:
+        # 2 seed + 2 (w0a) + 2 (w1a) + 2 (w0b) = 8 exact samples (zero double-counting!)
+        assert merged_db.get_source_counts("base") == {"danbooru2026": 8}
+        assert merged_db.is_sample_complete("base:danbooru2026:100")
+        assert merged_db.is_sample_complete("base:danbooru2026:m0a_0")
+        assert merged_db.is_sample_complete("base:danbooru2026:m1a_1")
+        assert merged_db.is_sample_complete("base:danbooru2026:m0b_1")
+        assert merged_db.get_completed_archives("base", "danbooru2026") == {
+            "original/data-0001.tar",
+        }
+        assert merged_db.get_archive_cursors("base", "danbooru2026") == {
+            "original/data-0002.tar": 1024,
+            "original/data-0010.tar": 3072,
+            "original/data-0011.tar": 5120,
+            "original/data-0012.tar": 7168,
+        }
+
+    # Verify union of completed_archives and max of archive_cursors during direct merge_from
+    extra_w = tmp_path / "extra_w.db"
+    with PipelineStateDB(extra_w) as edb:
+        edb.mark_archive_completed("base", "danbooru2026", "original/data-0010.tar")
+        edb._upsert_archive_cursors_unlocked(
+            "base", "danbooru2026", {"original/data-0002.tar": 9999}
+        )
+        edb._conn.commit()
+    with PipelineStateDB(merge_cfg.state_db_path) as merged_db:
+        merged_db.merge_from(extra_w)
+        assert merged_db.get_completed_archives("base", "danbooru2026") == {
+            "original/data-0001.tar",
+            "original/data-0010.tar",
+        }
+        assert merged_db.get_archive_cursors("base", "danbooru2026") == {
+            "original/data-0002.tar": 9999,
+            "original/data-0011.tar": 5120,
+            "original/data-0012.tar": 7168,
+        }
+
+    # Re-running merge_worker_states must be 100% idempotent (0 new shards added)
+    res2 = merge_worker_states(merge_cfg, sync_state=True, uploader_override=merge_up)
+    assert res2["shards_added"] == 0
+    with PipelineStateDB(merge_cfg.state_db_path) as merged_db2:
+        assert merged_db2.get_source_counts("base") == {"danbooru2026": 8}
+
+
+def test_kaggle_tpu_v5e8_config_parity_and_headless_oauth_creds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Kaggle TPU v5e-8 config non-runtime parity and headless OAuth refresh credentials."""
+    import sys
+    import types
+
+    from fp8_pipeline.uploader import _default_credentials_factory
+
+    cfg_tpu = load_config(ROOT / "config_kaggle_tpu_v5e8_10m.yaml")
+    cfg_a100 = load_config(ROOT / "config_colab_a100_10m.yaml")
+    for sec in ("environment", "models", "pca", "tensor_contract", "dataset_mix", "filters"):
+        assert cfg_tpu.raw[sec] == cfg_a100.raw[sec], f"Section {sec} drifted from A100 10M config"
+    assert cfg_tpu.runtime.accelerator == "xla"
+    assert cfg_tpu.runtime.batch_size_512 == 32
+    assert cfg_tpu.runtime.vram_ceiling_gb <= 16.0
+    assert cfg_tpu.runtime.isolate_gpu_process is False
+
+    # Verify headless OAuth refresh-token branch in _default_credentials_factory
+    captured: dict[str, Any] = {}
+
+    class _FakeOAuthCreds:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    fake_google = types.ModuleType("google")
+    fake_oauth2 = types.ModuleType("google.oauth2")
+    fake_oauth2_creds = types.ModuleType("google.oauth2.credentials")
+    fake_oauth2_creds.Credentials = _FakeOAuthCreds  # type: ignore[attr-defined]
+    fake_oauth2.credentials = fake_oauth2_creds  # type: ignore[attr-defined]
+    fake_google.oauth2 = fake_oauth2  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.oauth2", fake_oauth2)
+    monkeypatch.setitem(sys.modules, "google.oauth2.credentials", fake_oauth2_creds)
+    monkeypatch.setenv("GDRIVE_OAUTH_CLIENT_ID", "cid-test.apps.googleusercontent.com")
+    monkeypatch.setenv("GDRIVE_OAUTH_CLIENT_SECRET", "secret-test")
+    monkeypatch.setenv("GDRIVE_OAUTH_REFRESH_TOKEN", "1//refresh-test")
+    monkeypatch.delenv("GDRIVE_QUOTA_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_QUOTA_PROJECT", raising=False)
+
+    creds = _default_credentials_factory(["https://www.googleapis.com/auth/drive"])
+    assert isinstance(creds, _FakeOAuthCreds)
+    assert captured["client_id"] == "cid-test.apps.googleusercontent.com"
+    assert captured["client_secret"] == "secret-test"
+    assert captured["refresh_token"] == "1//refresh-test"
+    assert captured["token_uri"] == "https://oauth2.googleapis.com/token"

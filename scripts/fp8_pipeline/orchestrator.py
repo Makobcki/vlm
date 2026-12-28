@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import inspect
 import io
 import logging
 import math
 import queue
+import re
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -150,11 +156,13 @@ class _ShardAccumulator:
         resolution_tier: int,
         start_shard_idx: int,
         require_512: bool = True,
+        worker_id: int | None = None,
     ) -> None:
         self.pool = pool
         self.resolution_tier = resolution_tier
         self.shard_idx = start_shard_idx
         self.require_512 = bool(require_512)
+        self.worker_id = worker_id
         self.samples: list[EncodedSample] = []
         self.archive_counts: dict[tuple[str, str, str], int] = {}
         self.archive_offsets: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
@@ -203,8 +211,20 @@ class _ShardAccumulator:
 
     def pop_raw_samples(self, shuffle_seed: int) -> tuple[str, list[EncodedSample], int]:
         """Detach accumulated samples in O(1) for asynchronous background packing."""
-        shard_name = f"{self.pool}_{self.resolution_tier}px_{self.shard_idx:06d}.tar"
-        eff_seed = shuffle_seed + self.shard_idx * 17 + self.resolution_tier
+        if self.worker_id is not None:
+            shard_name = (
+                f"{self.pool}_{self.resolution_tier}px_w{self.worker_id:02d}_"
+                f"{self.shard_idx:06d}.tar"
+            )
+            eff_seed = (
+                shuffle_seed
+                + (self.worker_id + 1) * 1_000_003
+                + self.shard_idx * 17
+                + self.resolution_tier
+            )
+        else:
+            shard_name = f"{self.pool}_{self.resolution_tier}px_{self.shard_idx:06d}.tar"
+            eff_seed = shuffle_seed + self.shard_idx * 17 + self.resolution_tier
         samples = self.samples
         self.samples = []
         self.archive_counts = {}
@@ -1269,12 +1289,16 @@ class _AsyncUploadWorker:
             [list[dict[tuple[str, str, str], list[tuple[int, int]]]]], None
         ]
         | None = None,
+        worker_id: int | None = None,
+        daily_limit_bytes_fn: Callable[[str], int] | None = None,
     ) -> None:
         self.cfg = cfg
         self.state_db = state_db
         self.uploader = uploader
         self.reports = on_shard_uploaded
         self.sync_state = sync_state
+        self._worker_id = worker_id
+        self._daily_limit_bytes_fn = daily_limit_bytes_fn
         self._upload_workers = max(
             1, int(cfg.runtime.upload_workers if upload_workers is None else upload_workers)
         )
@@ -1404,6 +1428,11 @@ class _AsyncUploadWorker:
         with self._commit_lock:
             return max(0, self._commit_seq - self._pushed_seq)
 
+    def _push_remote_state(self) -> bool:
+        if self._worker_id is not None:
+            return bool(self.uploader.push_remote_state(self.state_db, worker_id=self._worker_id))
+        return bool(self.uploader.push_remote_state(self.state_db))
+
     def flush_remote_state(self, force: bool = False) -> bool:
         """Push final atomic `state.db` backup if unpushed commits exist or `force=True`."""
         if not self.sync_state:
@@ -1412,7 +1441,7 @@ class _AsyncUploadWorker:
             if not force and self._commit_seq <= self._pushed_seq:
                 return False
             target_seq = self._commit_seq
-        pushed = self.uploader.push_remote_state(self.state_db)
+        pushed = self._push_remote_state()
         if pushed:
             with self._commit_lock:
                 self._pushed_seq = max(self._pushed_seq, target_seq)
@@ -1463,6 +1492,11 @@ class _AsyncUploadWorker:
                     self._in_flight_uploads += 1
                 try:
                     if isinstance(self.uploader, (GDriveAPIUploader, RcloneRcatUploader)):
+                        eff_daily_limit = (
+                            self._daily_limit_bytes_fn(datetime.now(UTC).strftime("%Y-%m-%d"))
+                            if self._daily_limit_bytes_fn is not None
+                            else None
+                        )
                         remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
                             shard_name=job.packed.shard_name,
                             resolution_tier=job.packed.resolution_tier,
@@ -1472,6 +1506,7 @@ class _AsyncUploadWorker:
                             state_db=self.state_db,
                             tar_md5=job.packed.md5 or None,
                             tar_sha256=job.packed.sha256 or None,
+                            daily_limit_bytes=eff_daily_limit,
                         )
                     else:
                         remote_tar, remote_meta = self.uploader.upload_shard_and_metadata(
@@ -1613,7 +1648,7 @@ class _AsyncUploadWorker:
                 # aren't blocked from committing locally while snapshot uploads.
                 if push_target_seq is not None:
                     try:
-                        pushed = self.uploader.push_remote_state(self.state_db)
+                        pushed = self._push_remote_state()
                         if pushed:
                             with self._commit_lock:
                                 self._pushed_seq = max(self._pushed_seq, push_target_seq)
@@ -2210,6 +2245,8 @@ def run_streaming_pipeline(
     encoder_override: Any | None = None,
     uploader_override: RcloneRcatUploader | GDriveAPIUploader | None = None,
     stream_override: Any | None = None,
+    worker_id: int = 0,
+    num_workers: int = 1,
 ) -> PipelineRunSummary:
     """Run Zero-Disk streaming FP8 pipeline with prefetch thread, dual RAM-buffer & `rclone rcat`.
 
@@ -2225,6 +2262,19 @@ def run_streaming_pipeline(
       - Graceful `SIGINT`/`SIGTERM` waits for active `rclone rcat` and drops un-uploaded tails.
     """
     t0 = time.monotonic()
+    if int(num_workers) < 1 or not (0 <= int(worker_id) < int(num_workers)):
+        raise ValueError(
+            f"Invalid worker_id/num_workers: worker_id={worker_id}, num_workers={num_workers} "
+            "(require num_workers >= 1 and 0 <= worker_id < num_workers)."
+        )
+    worker_id = int(worker_id)
+    num_workers = int(num_workers)
+    active_worker_id: int | None = worker_id if num_workers > 1 else None
+    local_state_db_path = (
+        cfg.state_db_path
+        if active_worker_id is None
+        else cfg.env.state_dir / f"state_w{active_worker_id:02d}.db"
+    )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
     sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
@@ -2312,6 +2362,15 @@ def run_streaming_pipeline(
         else:
             _do_push(cur_size)
 
+    def _pull_state() -> dict[str, Any]:
+        if active_worker_id is not None:
+            return uploader.pull_remote_state(
+                force=force_pull,
+                worker_id=active_worker_id,
+                local_db_path=local_state_db_path,
+            )
+        return uploader.pull_remote_state(force=force_pull)
+
     try:
         if sync_enabled:
             if (
@@ -2323,7 +2382,7 @@ def run_streaming_pipeline(
                 with ThreadPoolExecutor(
                     max_workers=2, thread_name_prefix="state-pull"
                 ) as pull_pool:
-                    fut_state = pull_pool.submit(uploader.pull_remote_state, force_pull)
+                    fut_state = pull_pool.submit(_pull_state)
                     fut_cache = pull_pool.submit(
                         uploader.pull_state_artifact,
                         compile_cache_name,
@@ -2341,7 +2400,7 @@ def run_streaming_pipeline(
                         )
                         pulled_compile_cache = False
             else:
-                uploader.pull_remote_state(force=force_pull)
+                _pull_state()
         prev_compile_cache_size = (
             compile_cache_path.stat().st_size
             if (compile_cache_path is not None and compile_cache_path.is_file())
@@ -2564,7 +2623,42 @@ def run_streaming_pipeline(
                     except Exception:
                         pass
 
-        with PipelineStateDB(cfg.state_db_path) as state_db:
+        with PipelineStateDB(local_state_db_path) as state_db:
+            base_source_counts_by_pool: dict[str, dict[str, int]] = {}
+            base_daily_uploads: dict[str, int] = {}
+            daily_limit_bytes_fn: Callable[[str], int] | None = None
+            if active_worker_id is not None:
+                for p_name in pools_to_run:
+                    b_src, b_daily = state_db.get_or_init_worker_partition(
+                        p_name,
+                        worker_id=active_worker_id,
+                        num_workers=num_workers,
+                    )
+                    base_source_counts_by_pool[p_name] = b_src
+                    for day_k, day_v in b_daily.items():
+                        base_daily_uploads[day_k] = max(base_daily_uploads.get(day_k, 0), day_v)
+
+                def _worker_daily_limit_bytes(utc_day: str) -> int:
+                    global_cap = cfg.rclone.daily_upload_limit_bytes
+                    base_used = int(base_daily_uploads.get(utc_day, 0))
+                    rem = max(0, global_cap - base_used)
+                    return base_used + (rem // num_workers)
+
+                daily_limit_bytes_fn = _worker_daily_limit_bytes
+                today_cap_gb = _worker_daily_limit_bytes(datetime.now(UTC).strftime("%Y-%m-%d")) / (
+                    1024**3
+                )
+                logger.info(
+                    "Multi-machine worker mode active: worker=%d/%d (local_db=%s, "
+                    "remote_state=state_w%02d.db.gz, shard_tag=w%02d, daily_cap_today=%.1f GB)",
+                    active_worker_id,
+                    num_workers,
+                    local_state_db_path,
+                    active_worker_id,
+                    active_worker_id,
+                    today_cap_gb,
+                )
+
             worker = _AsyncUploadWorker(
                 cfg,
                 state_db,
@@ -2575,8 +2669,13 @@ def run_streaming_pipeline(
                 upload_queue_size=cfg.runtime.upload_queue_size,
                 compute_archive_cursors_fn=_compute_safe_archive_cursors,
                 apply_archive_cursors_fn=_apply_committed_archive_offsets,
+                worker_id=active_worker_id,
+                daily_limit_bytes_fn=daily_limit_bytes_fn,
             )
-            meta_part_idx = state_db.next_metadata_part_index()
+            meta_part_prefix = (
+                f"part_w{active_worker_id:02d}_" if active_worker_id is not None else None
+            )
+            meta_part_idx = state_db.next_metadata_part_index(part_prefix=meta_part_prefix)
 
             def _enqueue_shard(acc: _ShardAccumulator) -> None:
                 nonlocal meta_part_idx
@@ -2589,7 +2688,11 @@ def run_streaming_pipeline(
                 )
                 for arch_key, arch_cnt in shard_archive_counts.items():
                     _archive_dec(arch_key, arch_cnt)
-                part_name = f"part_{meta_part_idx:06d}.parquet"
+                part_name = (
+                    f"{meta_part_prefix}{meta_part_idx:06d}.parquet"
+                    if meta_part_prefix is not None
+                    else f"part_{meta_part_idx:06d}.parquet"
+                )
                 meta_part_idx += 1
                 job = ShardUploadJob(
                     packed=None,
@@ -2635,8 +2738,17 @@ def run_streaming_pipeline(
                             r: _ShardAccumulator(
                                 pool=cur_pool,
                                 resolution_tier=r,
-                                start_shard_idx=state_db.next_shard_index(cur_pool, r),
+                                start_shard_idx=state_db.next_shard_index(
+                                    cur_pool,
+                                    r,
+                                    shard_prefix=(
+                                        f"{cur_pool}_{r}px_w{active_worker_id:02d}_"
+                                        if active_worker_id is not None
+                                        else None
+                                    ),
+                                ),
                                 require_512=require_512,
+                                worker_id=active_worker_id,
                             )
                             for r in resolutions
                         }
@@ -2682,6 +2794,9 @@ def run_streaming_pipeline(
                                 defer_decode=True,
                                 stop_event=pool_stop_event,
                                 uploader=uploader if sync_enabled else None,
+                                worker_id=worker_id,
+                                num_workers=num_workers,
+                                base_source_counts=base_source_counts_by_pool.get(cur_pool),
                             )
                             tracked_iters = {
                                 src_k: _track_archive_iter(src_it, n_tiers)
@@ -3412,3 +3527,113 @@ def run_streaming_pipeline(
         elapsed_sec=time.monotonic() - t0,
         interrupted=stop_event.is_set(),
     )
+
+
+_WORKER_REMOTE_STATE_RE = re.compile(r"^state_w(\d+)\.db\.gz$")
+_WORKER_LOCAL_STATE_RE = re.compile(r"^state_w(\d+)\.db$")
+
+
+def merge_worker_states(
+    cfg: PipelineConfig,
+    *,
+    sync_state: bool | None = None,
+    dry_run: bool = False,
+    local_only: bool = False,
+    uploader_override: RcloneRcatUploader | GDriveAPIUploader | None = None,
+) -> dict[str, Any]:
+    """Consolidate per-worker `state_w*.db(.gz)` databases into the shared `state.db(.gz)`.
+
+    Safe and idempotent: leaves per-worker backup files untouched on remote storage, recomputes
+    `source_counters` accurately from deduplicated `processed_samples`, unions completed archives,
+    takes max archive byte cursors, and atomically publishes the merged `state.db.gz` when
+    remote state sync is enabled.
+    """
+    cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+    sync_enabled = cfg.state_sync.enabled if sync_state is None else bool(sync_state)
+    force_pull = sync_state is True
+    uploader = uploader_override or create_uploader(cfg, dry_run=dry_run, local_only=local_only)
+    golden_require_512 = bool(
+        cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("dual_encode_512", True)
+    )
+
+    merged_workers: list[str] = []
+    total_shards_added = 0
+    total_samples_merged = 0
+    total_archives_merged = 0
+    pushed_remote = False
+
+    try:
+        if sync_enabled and not local_only and not dry_run:
+            uploader.pull_remote_state(force=force_pull)
+
+        remote_worker_files: list[str] = []
+        if sync_enabled and not local_only and not dry_run:
+            state_dir_remote = uploader.remote_state_path("")
+            for entry in uploader.list_remote_files(state_dir_remote, suffix=".db.gz"):
+                fname = str(entry.get("Name") or entry.get("name") or "").rsplit("/", 1)[-1]
+                if _WORKER_REMOTE_STATE_RE.match(fname):
+                    remote_worker_files.append(fname)
+            remote_worker_files = sorted(set(remote_worker_files))
+
+        local_worker_paths = sorted(
+            p
+            for p in cfg.env.state_dir.glob("state_w*.db")
+            if p.is_file() and _WORKER_LOCAL_STATE_RE.match(p.name)
+        )
+
+        with PipelineStateDB(cfg.state_db_path) as base_db:
+            with tempfile.TemporaryDirectory(
+                prefix=".merge_workers_", dir=str(cfg.env.state_dir)
+            ) as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                for fname in remote_worker_files:
+                    remote_path = uploader.remote_state_path(fname)
+                    tmp_gz = tmp_root / fname
+                    tmp_db = tmp_root / fname[:-3]
+                    uploader.download_file(remote_path, tmp_gz)
+                    with gzip.open(tmp_gz, "rb") as src_fh, tmp_db.open("wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+                    stats = base_db.merge_from(tmp_db, golden_require_512=golden_require_512)
+                    merged_workers.append(f"remote:{fname}")
+                    total_shards_added += stats["shards_added"]
+                    total_samples_merged += stats["samples_merged"]
+                    total_archives_merged += stats["archives_merged"]
+                    logger.info(
+                        "Merged remote worker state %s (shards_added=%d, samples=%d, archives=%d)",
+                        fname,
+                        stats["shards_added"],
+                        stats["samples_merged"],
+                        stats["archives_merged"],
+                    )
+
+                for local_p in local_worker_paths:
+                    stats = base_db.merge_from(local_p, golden_require_512=golden_require_512)
+                    merged_workers.append(f"local:{local_p.name}")
+                    total_shards_added += stats["shards_added"]
+                    total_samples_merged += stats["samples_merged"]
+                    total_archives_merged += stats["archives_merged"]
+                    logger.info(
+                        "Merged local worker state %s (shards_added=%d, samples=%d, archives=%d)",
+                        local_p.name,
+                        stats["shards_added"],
+                        stats["samples_merged"],
+                        stats["archives_merged"],
+                    )
+
+            if sync_enabled and not local_only and not dry_run and merged_workers:
+                pushed_remote = bool(uploader.push_remote_state(base_db))
+    finally:
+        if uploader_override is None and hasattr(uploader, "close"):
+            try:
+                uploader.close()
+            except Exception as close_exc:
+                logger.warning("Failed to close uploader after merge: %s", close_exc)
+
+    return {
+        "state_db_path": str(cfg.state_db_path),
+        "merged_workers": merged_workers,
+        "shards_added": total_shards_added,
+        "samples_merged": total_samples_merged,
+        "archives_merged": total_archives_merged,
+        "pushed_remote": pushed_remote,
+    }

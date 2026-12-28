@@ -3343,6 +3343,8 @@ def stream_booru_tar_source(
     archive_workers: int = 1,
     stop_event: threading.Event | None = None,
     uploader: Any | None = None,
+    worker_id: int = 0,
+    num_workers: int = 1,
 ) -> Iterator[RawStreamSample]:
     """Filter cached Parquet metadata aligned to `.tar` buckets, then HTTP-stream (`mode='r|'`).
 
@@ -3435,11 +3437,19 @@ def stream_booru_tar_source(
         if chosen_buckets is not None:
             pending_buckets = list(chosen_buckets)
             rng.shuffle(pending_buckets)
+            if num_workers > 1:
+                pending_buckets = [
+                    b for idx, b in enumerate(pending_buckets) if idx % num_workers == worker_id
+                ]
         else:
-            # Shuffle all 1000 buckets deterministically by seed before excluding completed ones
-            # so resume order stays strictly deterministic across restarts.
+            # Shuffle all 1000 buckets deterministically by seed before slicing by worker and
+            # excluding completed ones so each worker owns a fixed disjoint bucket partition.
             all_buckets = list(range(1000))
             rng.shuffle(all_buckets)
+            if num_workers > 1:
+                all_buckets = [
+                    b for idx, b in enumerate(all_buckets) if idx % num_workers == worker_id
+                ]
             pending_buckets = [b for b in all_buckets if b not in completed_buckets]
 
         # Compute (or reuse cached) global artist/character frequencies & per-year percentiles
@@ -4004,6 +4014,8 @@ def stream_booru_tar_source(
     rng = random.Random(seed)
     bucket_keys = sorted(by_bucket_other.keys())
     rng.shuffle(bucket_keys)
+    if num_workers > 1:
+        bucket_keys = [b for idx, b in enumerate(bucket_keys) if idx % num_workers == worker_id]
     yielded_other = 0
     n_other_workers = max(1, int(archive_workers))
 
@@ -4328,6 +4340,8 @@ def stream_hf_webdataset_tar_source(
     target_count: int | None = None,
     stop_event: threading.Event | None = None,
     archive_workers: int = 1,
+    worker_id: int = 0,
+    num_workers: int = 1,
 ) -> Iterator[RawStreamSample]:
     """Zero-disk forward streaming (`tarfile mode='r|'`) of WebDataset `.tar` shards from HF Hub.
 
@@ -4369,9 +4383,11 @@ def stream_hf_webdataset_tar_source(
             source_name,
         )
         return
-    tar_files = [f for f in files if _match_any_glob(f, tar_glob) and f.endswith(".tar")]
+    tar_files = sorted(f for f in files if _match_any_glob(f, tar_glob) and f.endswith(".tar"))
     rng = random.Random(seed)
     rng.shuffle(tar_files)
+    if num_workers > 1:
+        tar_files = [f for idx, f in enumerate(tar_files) if idx % num_workers == worker_id]
 
     completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
     tok_counter = make_token_counter(tokenizer)
@@ -4744,6 +4760,8 @@ def stream_hf_parquet_image_source(
     fs_override: Any | None = None,
     pq_files_override: list[str] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    worker_id: int = 0,
+    num_workers: int = 1,
 ) -> Iterator[RawStreamSample]:
     """Stream remote HF Parquet image-caption shards in bounded batches with retries (zero disk)."""
     already_done = (
@@ -4785,9 +4803,13 @@ def stream_hf_parquet_image_source(
                 source_name,
             )
             return
-        pq_files = [f for f in files if fnmatch.fnmatch(f, parquet_glob) and f.endswith(".parquet")]
+        pq_files = sorted(
+            f for f in files if fnmatch.fnmatch(f, parquet_glob) and f.endswith(".parquet")
+        )
     rng = random.Random(seed)
     rng.shuffle(pq_files)
+    if num_workers > 1:
+        pq_files = [f for idx, f in enumerate(pq_files) if idx % num_workers == worker_id]
 
     completed = state_db.get_completed_archives(pool, source_name) if state_db else set()
     tok_counter = make_token_counter(tokenizer)
@@ -5230,19 +5252,38 @@ def compute_pool_source_quotas(
     pool: str,
     cfg: PipelineConfig,
     state_db: PipelineStateDB | None = None,
+    *,
+    worker_id: int = 0,
+    num_workers: int = 1,
+    base_source_counts: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-source target, committed count, and remaining quota for `base` or `golden`.
 
     Uses concrete `source_name` keys stored in `state_db.source_counters` (for example
     `"typography:TextAtlas5M"`, `"anime_vlm:BLIP3o-Pretrain-JourneyDB"`) so resuming from a
     smaller target (e.g. 2M -> 10M) computes exact `remaining = new_target - already_done`.
+    When ``num_workers > 1``, splits remaining global quota across workers using the frozen
+    ``base_source_counts`` snapshot so per-worker targets stay exact across restarts.
     """
     mix = cfg.raw["dataset_mix"]
     committed = state_db.get_source_counts(pool) if state_db is not None else {}
 
     def _entry(source_name: str, weight: float, total_target: int) -> dict[str, Any]:
-        target = int(round(total_target * weight))
+        global_target = int(round(total_target * weight))
         done = int(committed.get(source_name, 0))
+        if num_workers > 1:
+            base_done = int(
+                (base_source_counts if base_source_counts is not None else committed).get(
+                    source_name, 0
+                )
+            )
+            global_rem = max(0, global_target - base_done)
+            worker_share = (global_rem // num_workers) + (
+                1 if worker_id < (global_rem % num_workers) else 0
+            )
+            target = base_done + worker_share
+        else:
+            target = global_target
         return {
             "source_name": source_name,
             "weight": float(weight),
@@ -5326,13 +5367,23 @@ def build_pool_stream_iterators(
     defer_decode: bool = False,
     stop_event: threading.Event | None = None,
     uploader: Any | None = None,
+    worker_id: int = 0,
+    num_workers: int = 1,
+    base_source_counts: dict[str, int] | None = None,
 ) -> tuple[dict[str, Iterator[RawStreamSample]], dict[str, float]]:
     """Construct zero-disk weighted streaming iterators for all sources in `base` or `golden`."""
     mix = cfg.raw["dataset_mix"]
     danbooru_workers = max(1, int(cfg.runtime.danbooru_stream_workers))
     yandere_workers = min(4, max(1, danbooru_workers // 2)) if danbooru_workers > 1 else 1
     wds_workers = 2 if danbooru_workers >= 4 else 1
-    quotas = compute_pool_source_quotas(pool, cfg, state_db=state_db)
+    quotas = compute_pool_source_quotas(
+        pool,
+        cfg,
+        state_db=state_db,
+        worker_id=worker_id,
+        num_workers=num_workers,
+        base_source_counts=base_source_counts,
+    )
     eff_weights = _effective_stream_weights(quotas)
     has_progress = any(int(q["done"]) > 0 for q in quotas.values())
     if quotas:
@@ -5340,7 +5391,10 @@ def build_pool_stream_iterators(
             f"{q['source_name']}:{q['done']}/{q['target']} (rem={q['remaining']})"
             for q in quotas.values()
         )
-        logger.info("Pool %s source quotas (resumed=%s): %s", pool, has_progress, summary)
+        worker_suffix = f", worker={worker_id}/{num_workers}" if num_workers > 1 else ""
+        logger.info(
+            "Pool %s source quotas (resumed=%s%s): %s", pool, has_progress, worker_suffix, summary
+        )
 
     if pool == "base":
         pool_cfg = mix["base_pool"]
@@ -5376,6 +5430,8 @@ def build_pool_stream_iterators(
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
                 uploader=uploader,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "yandere2026" in eff_weights:
             yc = srcs["yandere2026"]
@@ -5401,6 +5457,8 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 archive_workers=yandere_workers,
                 stop_event=stop_event,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "curated_danbooru_2026" in eff_weights:
             cc = srcs["curated_danbooru_2026"]
@@ -5421,6 +5479,8 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 target_count=int(quotas["curated_danbooru_2026"]["target"]),
                 stop_event=stop_event,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "anime_vlm" in srcs:
             for idx, entry in enumerate(list(srcs["anime_vlm"])):
@@ -5445,6 +5505,8 @@ def build_pool_stream_iterators(
                     target_count=int(quotas[src_key]["target"]),
                     stop_event=stop_event,
                     archive_workers=wds_workers,
+                    worker_id=worker_id,
+                    num_workers=num_workers,
                 )
         if "real_photo" in srcs:
             for idx, entry in enumerate(list(srcs["real_photo"])):
@@ -5469,6 +5531,8 @@ def build_pool_stream_iterators(
                     target_count=int(quotas[src_key]["target"]),
                     stop_event=stop_event,
                     archive_workers=wds_workers,
+                    worker_id=worker_id,
+                    num_workers=num_workers,
                 )
         if "typography" in eff_weights:
             tc = srcs["typography"]
@@ -5490,6 +5554,8 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 target_count=int(quotas["typography"]["target"]),
                 stop_event=stop_event,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         return iters, {k: eff_weights[k] for k in iters}
 
@@ -5527,6 +5593,8 @@ def build_pool_stream_iterators(
                 archive_workers=danbooru_workers,
                 stop_event=stop_event,
                 uploader=uploader,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "yandere2026" in eff_weights:
             yc = srcs["yandere2026"]
@@ -5552,6 +5620,8 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 archive_workers=yandere_workers,
                 stop_event=stop_event,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "curated_danbooru_2026" in eff_weights:
             cc = srcs["curated_danbooru_2026"]
@@ -5572,6 +5642,8 @@ def build_pool_stream_iterators(
                 defer_decode=defer_decode,
                 target_count=int(quotas["curated_danbooru_2026"]["target"]),
                 stop_event=stop_event,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
         if "highres_art" in srcs:
             for idx, entry in enumerate(list(srcs["highres_art"])):
@@ -5596,6 +5668,8 @@ def build_pool_stream_iterators(
                     target_count=int(quotas[src_key]["target"]),
                     stop_event=stop_event,
                     archive_workers=wds_workers,
+                    worker_id=worker_id,
+                    num_workers=num_workers,
                 )
         if "highres_photo" in srcs:
             for idx, entry in enumerate(list(srcs["highres_photo"])):
@@ -5620,6 +5694,8 @@ def build_pool_stream_iterators(
                     target_count=int(quotas[src_key]["target"]),
                     stop_event=stop_event,
                     archive_workers=wds_workers,
+                    worker_id=worker_id,
+                    num_workers=num_workers,
                 )
         return iters, {k: eff_weights[k] for k in iters}
 

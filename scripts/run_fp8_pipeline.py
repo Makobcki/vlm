@@ -21,7 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from fp8_pipeline.config import load_config  # noqa: E402
 from fp8_pipeline.device import resolve_backend_name  # noqa: E402
-from fp8_pipeline.orchestrator import run_streaming_pipeline  # noqa: E402
+from fp8_pipeline.orchestrator import merge_worker_states, run_streaming_pipeline  # noqa: E402
 from fp8_pipeline.uploader import DailyUploadLimitReachedError  # noqa: E402
 
 
@@ -81,11 +81,44 @@ def main() -> int:
         action="store_true",
         help="Skip `rclone rcat` uploads completely (for local benchmarking/tests).",
     )
+    parser.add_argument(
+        "--worker-id",
+        type=int,
+        default=0,
+        help=(
+            "0-based machine/worker ID for multi-machine parallel preparation "
+            "(requires 0 <= worker-id < num-workers)."
+        ),
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=1,
+        help=(
+            "Total number of independent machines/processes preparing the dataset in parallel "
+            "(>1 partitions buckets/archives, shards, and state_wXX.db.gz with zero collisions)."
+        ),
+    )
+    parser.add_argument(
+        "--merge-worker-states",
+        action="store_true",
+        help=(
+            "Consolidate all per-worker state_w*.db(.gz) files into the shared state.db(.gz) "
+            "and exit without starting GPU encoders."
+        ),
+    )
     args = parser.parse_args()
     if args.max_samples is not None and args.max_samples <= 0:
         parser.error("--max-samples must be a positive integer (> 0).")
     if args.synthetic_samples is not None and args.synthetic_samples <= 0:
         parser.error("--synthetic-samples must be a positive integer (> 0).")
+    if args.num_workers < 1:
+        parser.error("--num-workers must be a positive integer (>= 1).")
+    if not (0 <= args.worker_id < args.num_workers):
+        parser.error(
+            f"--worker-id ({args.worker_id}) must satisfy 0 <= worker-id < --num-workers "
+            f"({args.num_workers})."
+        )
 
     logging.basicConfig(
         level=logging.INFO,
@@ -93,6 +126,23 @@ def main() -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
+    if args.merge_worker_states:
+        merged = merge_worker_states(
+            cfg=cfg,
+            sync_state=args.sync_state,
+            dry_run=args.dry_run,
+            local_only=args.local_only,
+        )
+        logging.info(
+            "Merged worker states into %s: workers=%d, shards_added=%d, samples_merged=%d, "
+            "pushed_remote=%s",
+            merged["state_db_path"],
+            len(merged["merged_workers"]),
+            merged["shards_added"],
+            merged["samples_merged"],
+            merged["pushed_remote"],
+        )
+        return 0
     resolved_backend = resolve_backend_name(
         requested_device=args.device,
         accelerator=cfg.runtime.accelerator,
@@ -136,6 +186,8 @@ def main() -> int:
             local_only=args.local_only,
             flush_tail_on_shutdown=args.flush_tail_on_shutdown,
             sync_state=args.sync_state,
+            worker_id=args.worker_id,
+            num_workers=args.num_workers,
         )
     except DailyUploadLimitReachedError as exc:
         logging.warning(

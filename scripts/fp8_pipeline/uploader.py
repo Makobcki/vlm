@@ -179,18 +179,63 @@ def _compute_file_md5_and_size(local_path: Path) -> tuple[str, int]:
     return md5.hexdigest(), total
 
 
+def worker_state_filenames(worker_id: int | None) -> tuple[str, str, str]:
+    """Return `(cur, bak, tmp)` remote state filenames for single- or multi-worker runs."""
+    if worker_id is None:
+        return "state.db.gz", "state.db.gz.bak", "state.db.gz.tmp"
+    base = f"state_w{int(worker_id):02d}.db.gz"
+    return base, f"{base}.bak", f"{base}.tmp"
+
+
+def _worker_local_snapshot_paths(cfg: PipelineConfig, worker_id: int | None) -> tuple[Path, Path]:
+    """Return `(snapshot_db, snapshot_gz)` local temp paths isolated per worker ID."""
+    if worker_id is None:
+        return cfg.state_snapshot_path, cfg.state_snapshot_gz_path
+    snap = cfg.state_snapshot_path
+    stem = f"{snap.stem}_w{int(worker_id):02d}"
+    w_snap = snap.with_name(f"{stem}{snap.suffix}")
+    w_gz = snap.with_name(f"{stem}{snap.suffix}.gz")
+    return w_snap, w_gz
+
+
 def _default_credentials_factory(scopes: list[str]) -> Any:
-    """Acquire Application Default Credentials (Colab `auth.authenticate_user()` or ADC JSON).
+    """Acquire Google Drive credentials (headless OAuth refresh token or Colab/GCP ADC).
 
-    Honors optional `GDRIVE_QUOTA_PROJECT` / `GOOGLE_CLOUD_QUOTA_PROJECT` env vars so Colab
-    notebooks can route Drive API quota to a dedicated GCP project (`X-Goog-User-Project`)
-    instead of Colab's shared `522309567947` project.
+    Resolution order:
+      1. Headless OAuth user credentials when all three env vars are set:
+         `GDRIVE_OAUTH_CLIENT_ID`, `GDRIVE_OAUTH_CLIENT_SECRET`, `GDRIVE_OAUTH_REFRESH_TOKEN`
+         (ideal for Kaggle/Modal/headless servers and dedicated GCP project quotas).
+      2. Application Default Credentials via `google.auth.default(...)` (Colab
+         `auth.authenticate_user()` or ADC JSON), optionally honoring `GDRIVE_QUOTA_PROJECT` /
+         `GOOGLE_CLOUD_QUOTA_PROJECT` (`X-Goog-User-Project`).
     """
-    import google.auth
-
+    oauth_cid = os.environ.get("GDRIVE_OAUTH_CLIENT_ID", "").strip()
+    oauth_secret = os.environ.get("GDRIVE_OAUTH_CLIENT_SECRET", "").strip()
+    oauth_refresh = os.environ.get("GDRIVE_OAUTH_REFRESH_TOKEN", "").strip()
     quota_project = (
         os.environ.get("GDRIVE_QUOTA_PROJECT") or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT") or ""
     ).strip() or None
+
+    if oauth_cid and oauth_secret and oauth_refresh:
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials(
+            token=None,
+            refresh_token=oauth_refresh,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=oauth_cid,
+            client_secret=oauth_secret,
+            scopes=list(scopes),
+            quota_project_id=quota_project,
+        )
+        logger.info(
+            "Using headless Google Drive OAuth refresh-token credentials (client_id=%s...)",
+            oauth_cid[:16],
+        )
+        return creds
+
+    import google.auth
+
     if quota_project:
         try:
             creds, _ = google.auth.default(scopes=scopes, quota_project_id=quota_project)
@@ -371,16 +416,30 @@ class _BaseUploader:
         """List files inside a remote directory, optionally filtered by filename suffix."""
         raise NotImplementedError
 
-    def push_remote_state(self, state_db: PipelineStateDB) -> bool:
+    def push_remote_state(
+        self,
+        state_db: PipelineStateDB,
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
         raise NotImplementedError
 
-    def pull_remote_state(self, force: bool = False) -> dict[str, Any]:
-        """Restore `state.db` (fallback `state.db.bak`) and `dino_pca.pt` from remote if needed.
+    def pull_remote_state(
+        self,
+        force: bool = False,
+        *,
+        worker_id: int | None = None,
+        local_db_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Restore `state.db` (or worker `state_wXX.db` seeded from `state.db.gz`) & `dino_pca.pt`.
 
         Must be called BEFORE opening `PipelineStateDB` so WAL sidecars are cleanly replaced.
 
         Args:
             force: When True (e.g. CLI `--sync-state`), overwrite local files if remote exists.
+            worker_id: Optional multi-machine worker ID; checks `state_wXX.db.gz(.bak)` first and
+                falls back to read-only seeding from shared `state.db.gz(.bak)`.
+            local_db_path: Optional override for local SQLite target path.
 
         Returns:
             Dict describing restored artifacts (`state_db_source`, `dino_pca_restored`).
@@ -396,15 +455,29 @@ class _BaseUploader:
 
         self.cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Restore state.db (prefer state.db.gz -> .gz.bak, fallback legacy state.db -> .bak)
-        local_db = self.cfg.state_db_path
+        # 1. Restore state.db (or per-worker state_wXX.db seeded from shared state.db.gz)
+        if local_db_path is not None:
+            local_db = Path(local_db_path)
+        elif worker_id is not None:
+            local_db = self.cfg.env.state_dir / f"state_w{int(worker_id):02d}.db"
+        else:
+            local_db = self.cfg.state_db_path
         if force or not local_db.is_file():
-            candidates = (
+            base_candidates: tuple[tuple[str, bool], ...] = (
                 ("state.db.gz", True),
                 ("state.db.gz.bak", True),
                 ("state.db", False),
                 ("state.db.bak", False),
             )
+            if worker_id is not None:
+                w_cur, w_bak, _ = worker_state_filenames(worker_id)
+                candidates: tuple[tuple[str, bool], ...] = (
+                    (w_cur, True),
+                    (w_bak, True),
+                    *base_candidates,
+                )
+            else:
+                candidates = base_candidates
             restored_state = False
             found_any_candidate = False
             last_restore_err: Exception | None = None
@@ -555,7 +628,9 @@ class _BaseUploader:
         if self.local_only or self.dry_run or not local_path.is_file():
             return False
         remote_path = self.remote_state_path(remote_filename)
-        remote_tmp = self.remote_state_path(f"{remote_filename}.tmp")
+        remote_tmp = self.remote_state_path(
+            f"{remote_filename}.{os.getpid()}.{random.randint(0, 0xFFFF):04x}.tmp"
+        )
         buf = io.BytesIO()
         try:
             if gzip_compress:
@@ -599,6 +674,7 @@ class _BaseUploader:
         *,
         tar_md5: str | None = None,
         tar_sha256: str | None = None,
+        daily_limit_bytes: int | None = None,
     ) -> tuple[str, str]:
         """Verify 700 GB/day quota and upload both `.tar` shard and `metadata/part_*.parquet`.
 
@@ -610,6 +686,12 @@ class _BaseUploader:
         meta_size = len(metadata_parquet_bytes)
         total_bytes = tar_size + meta_size
         utc_day = datetime.now(UTC).strftime("%Y-%m-%d")
+        eff_daily_limit = (
+            int(daily_limit_bytes)
+            if daily_limit_bytes is not None
+            else self.cfg.rclone.daily_upload_limit_bytes
+        )
+        eff_daily_limit_gb = eff_daily_limit / (1024**3)
 
         quota_lock = getattr(self, "_quota_lock", None)
         if quota_lock is not None:
@@ -619,23 +701,23 @@ class _BaseUploader:
                 orphan_today = int(orphan_map.get(utc_day, 0))
                 if not state_db.can_upload_today(
                     reserved + orphan_today + total_bytes,
-                    self.cfg.rclone.daily_upload_limit_bytes,
+                    eff_daily_limit,
                 ):
                     used_gb = (state_db.get_daily_uploaded_bytes() + reserved + orphan_today) / (
                         1024**3
                     )
                     raise DailyUploadLimitReachedError(
                         f"Daily upload limit reached ({used_gb:.2f} GB used/in-flight / "
-                        f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
+                        f"{eff_daily_limit_gb:.1f} GB cap). "
                         "Resume tomorrow — state.db holds the exact committed state."
                     )
                 self._reserved_upload_bytes = reserved + total_bytes
         else:
-            if not state_db.can_upload_today(total_bytes, self.cfg.rclone.daily_upload_limit_bytes):
+            if not state_db.can_upload_today(total_bytes, eff_daily_limit):
                 used_gb = state_db.get_daily_uploaded_bytes() / (1024**3)
                 raise DailyUploadLimitReachedError(
                     f"Daily upload limit reached ({used_gb:.2f} GB used / "
-                    f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
+                    f"{eff_daily_limit_gb:.1f} GB cap). "
                     "Resume tomorrow — state.db holds the exact committed state."
                 )
 
@@ -987,14 +1069,19 @@ class RcloneRcatUploader(_BaseUploader):
         results.sort(key=lambda item: item["name"])
         return results
 
-    def push_remote_state(self, state_db: PipelineStateDB) -> bool:
+    def push_remote_state(
+        self,
+        state_db: PipelineStateDB,
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
         """Create a gzipped SQLite snapshot and atomically rotate it on remote storage.
 
         Sequence:
-          1. `state_db.create_gzipped_snapshot(state.snapshot.db, state.snapshot.db.gz, level=6)`.
-          2. `rclone copyto --checksum state.snapshot.db.gz <remote>/state/state.db.gz.tmp`.
-          3. If `<remote>/state/state.db.gz` exists: `rclone moveto state.db.gz -> state.db.gz.bak`.
-          4. `rclone moveto state.db.gz.tmp -> state.db.gz`.
+          1. `state_db.create_gzipped_snapshot(snapshot.db, snapshot.db.gz, level=6)`.
+          2. `rclone copyto --checksum snapshot.db.gz <remote>/state/<cur>.tmp`.
+          3. If `<remote>/state/<cur>` exists: `rclone moveto <cur> -> <bak>`.
+          4. `rclone moveto <cur>.tmp -> <cur>`.
           5. Always delete local temporary snapshot files.
         """
         if self.local_only or self.dry_run:
@@ -1005,11 +1092,11 @@ class RcloneRcatUploader(_BaseUploader):
             )
             return False
 
-        snapshot_path = self.cfg.state_snapshot_path
-        gz_path = self.cfg.state_snapshot_gz_path
-        remote_tmp = self.remote_state_path("state.db.gz.tmp")
-        remote_cur = self.remote_state_path("state.db.gz")
-        remote_bak = self.remote_state_path("state.db.gz.bak")
+        cur_name, bak_name, tmp_name = worker_state_filenames(worker_id)
+        snapshot_path, gz_path = _worker_local_snapshot_paths(self.cfg, worker_id)
+        remote_tmp = self.remote_state_path(tmp_name)
+        remote_cur = self.remote_state_path(cur_name)
+        remote_bak = self.remote_state_path(bak_name)
 
         with self._state_push_lock:
             try:
@@ -1024,10 +1111,11 @@ class RcloneRcatUploader(_BaseUploader):
                     self.moveto(remote_cur, remote_bak)
                 self.moveto(remote_tmp, remote_cur)
                 logger.info(
-                    "Atomically backed up state.db.gz (%.2f MB) -> %s "
-                    "(previous -> state.db.gz.bak)",
+                    "Atomically backed up %s (%.2f MB) -> %s (previous -> %s)",
+                    cur_name,
                     gz_mb,
                     remote_cur,
+                    bak_name,
                 )
                 return True
             finally:
@@ -2926,16 +3014,20 @@ class GDriveAPIUploader(_BaseUploader):
             finally:
                 self._close_response(resp)
 
-    def push_remote_state(self, state_db: PipelineStateDB) -> bool:
-        """Atomically back up gzipped `state.db.gz` to Drive (`.tmp` -> rotate `.bak` -> `.gz`).
+    def push_remote_state(
+        self,
+        state_db: PipelineStateDB,
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
+        """Atomically back up gzipped state DB to Drive (`.tmp` -> rotate `.bak` -> `.gz`).
 
         Sequence:
-          1. `state_db.create_gzipped_snapshot(state.snapshot.db, state.snapshot.db.gz, level=6)`.
-          2. Upload gzipped snapshot to `<state_dir>/state.db.gz.tmp` (with size/MD5 check).
-          3. If `<state_dir>/state.db.gz` exists (newest `modifiedTime` if duplicates):
-             delete any existing `state.db.gz.bak` file(s) and
-             `PATCH state.db.gz -> state.db.gz.bak`.
-          4. `PATCH state.db.gz.tmp -> state.db.gz`.
+          1. `state_db.create_gzipped_snapshot(snapshot.db, snapshot.db.gz, level=6)`.
+          2. Upload gzipped snapshot to `<state_dir>/<cur>.tmp` (with size/MD5 check).
+          3. If `<state_dir>/<cur>` exists (newest `modifiedTime` if duplicates):
+             delete any existing `<bak>` file(s) and `PATCH <cur> -> <bak>`.
+          4. `PATCH <cur>.tmp -> <cur>`.
           5. Always delete local temporary snapshot files.
         """
         if self.local_only or self.dry_run:
@@ -2946,10 +3038,10 @@ class GDriveAPIUploader(_BaseUploader):
             )
             return False
 
-        snapshot_path = self.cfg.state_snapshot_path
-        gz_path = self.cfg.state_snapshot_gz_path
-        remote_tmp = self.remote_state_path("state.db.gz.tmp")
-        remote_cur = self.remote_state_path("state.db.gz")
+        cur_name, bak_name, tmp_name = worker_state_filenames(worker_id)
+        snapshot_path, gz_path = _worker_local_snapshot_paths(self.cfg, worker_id)
+        remote_tmp = self.remote_state_path(tmp_name)
+        remote_cur = self.remote_state_path(cur_name)
 
         with self._state_push_lock:
             try:
@@ -2968,26 +3060,27 @@ class GDriveAPIUploader(_BaseUploader):
                     raise RuntimeError(f"Failed to resolve remote state folder for {remote_cur!r}")
 
                 cur_files = self._list_files_in_folder(
-                    state_folder_id, "state.db.gz", exclude_folders=True
+                    state_folder_id, cur_name, exclude_folders=True
                 )
                 if cur_files:
                     cur_entry = _pick_latest_file(cur_files)
                     cur_id = str(cur_entry["id"])
                     bak_files = self._list_files_in_folder(
-                        state_folder_id, "state.db.gz.bak", exclude_folders=True
+                        state_folder_id, bak_name, exclude_folders=True
                     )
                     for bak_entry in bak_files:
                         bak_id = str(bak_entry["id"])
                         if bak_id != cur_id:
-                            self._delete_file_by_id(bak_id, label="state.db.gz.bak")
-                    self._patch_file(cur_id, "state.db.gz.bak")
+                            self._delete_file_by_id(bak_id, label=bak_name)
+                    self._patch_file(cur_id, bak_name)
 
-                self._patch_file(tmp_id, "state.db.gz")
+                self._patch_file(tmp_id, cur_name)
                 logger.info(
-                    "Atomically backed up state.db.gz (%.2f MB) via Drive API -> %s "
-                    "(previous -> state.db.gz.bak)",
+                    "Atomically backed up %s (%.2f MB) via Drive API -> %s (previous -> %s)",
+                    cur_name,
                     gz_mb,
                     remote_cur,
+                    bak_name,
                 )
                 return True
             finally:

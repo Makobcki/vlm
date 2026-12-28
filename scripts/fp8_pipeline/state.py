@@ -277,17 +277,30 @@ class PipelineStateDB:
             ).fetchall()
         return {str(r["source"]): int(r["count"]) for r in rows}
 
-    def next_shard_index(self, pool: str, resolution_tier: int) -> int:
+    def next_shard_index(
+        self,
+        pool: str,
+        resolution_tier: int,
+        shard_prefix: str | None = None,
+    ) -> int:
         """Return next unused shard numeric index for (pool, resolution_tier).
 
         Uses ``max(existing_indices) + 1`` rather than ``COUNT(*)`` alone so out-of-order
-        commits under parallel ``upload_workers`` never collide on resume.
+        commits under parallel ``upload_workers`` never collide on resume. When ``shard_prefix``
+        is supplied (multi-machine worker mode), considers only shards matching that prefix.
         """
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT shard_name FROM shards WHERE pool = ? AND resolution_tier = ?",
-                (pool, resolution_tier),
-            ).fetchall()
+            if shard_prefix:
+                rows = self._conn.execute(
+                    "SELECT shard_name FROM shards "
+                    "WHERE pool = ? AND resolution_tier = ? AND shard_name LIKE ?",
+                    (pool, resolution_tier, f"{shard_prefix}%"),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT shard_name FROM shards WHERE pool = ? AND resolution_tier = ?",
+                    (pool, resolution_tier),
+                ).fetchall()
         max_idx = -1
         for r in rows:
             parsed = _parse_trailing_index(str(r["shard_name"]))
@@ -295,20 +308,28 @@ class PipelineStateDB:
                 max_idx = parsed
         return max(len(rows), max_idx + 1)
 
-    def next_metadata_part_index(self) -> int:
+    def next_metadata_part_index(self, part_prefix: str | None = None) -> int:
         """Return next global metadata part index (`part_<idx>.parquet`).
 
         Uses ``max(existing_part_indices) + 1`` rather than ``COUNT(*)`` alone so out-of-order
         commits under parallel ``upload_workers`` never overwrite an existing part on resume.
+        When ``part_prefix`` is supplied (multi-machine worker mode), considers only metadata
+        parts whose basename starts with ``part_prefix``.
         """
         with self._lock:
             rows = self._conn.execute("SELECT metadata_remote_path FROM shards").fetchall()
         max_idx = -1
+        matched = 0
         for r in rows:
-            parsed = _parse_trailing_index(str(r["metadata_remote_path"]))
+            raw_path = str(r["metadata_remote_path"])
+            base = raw_path.rsplit("/", 1)[-1]
+            if part_prefix and not base.startswith(part_prefix):
+                continue
+            matched += 1
+            parsed = _parse_trailing_index(base)
             if parsed is not None and parsed > max_idx:
                 max_idx = parsed
-        return max(len(rows), max_idx + 1)
+        return max(matched, max_idx + 1)
 
     # ------------------------------------------------------------------
     # Daily upload quota accounting (<= 700 GB/day)
@@ -491,6 +512,255 @@ class PipelineStateDB:
         with self._lock:
             row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else default
+
+    def get_all_daily_uploads(self) -> dict[str, int]:
+        """Return `{utc_date: bytes_uploaded}` for all recorded days."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT utc_date, bytes_uploaded FROM daily_uploads"
+            ).fetchall()
+        return {str(r["utc_date"]): int(r["bytes_uploaded"]) for r in rows}
+
+    def get_or_init_worker_partition(
+        self,
+        pool: str,
+        worker_id: int,
+        num_workers: int,
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """Persist or verify multi-machine worker partition metadata for a pool.
+
+        Snapshots the initial shared `source_counters` and `daily_uploads` on first launch of
+        worker `worker_id` so subsequent restarts compute identical remaining quotas without
+        double-splitting. Raises `ValueError` if an existing worker DB was created for a
+        different `(worker_id, num_workers)` topology.
+
+        Returns:
+            Tuple of `(base_source_counts, base_daily_uploads)`.
+        """
+        if num_workers < 1 or not (0 <= worker_id < num_workers):
+            raise ValueError(
+                f"Invalid worker partition: worker_id={worker_id}, num_workers={num_workers}."
+            )
+        key = f"worker_partition:{pool}"
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                saved = json.loads(str(row["value"]))
+                saved_wid = int(saved.get("worker_id", -1))
+                saved_nw = int(saved.get("num_workers", -1))
+                if saved_wid != worker_id or saved_nw != num_workers:
+                    raise ValueError(
+                        f"Existing worker state {self.db_path} for pool '{pool}' belongs to "
+                        f"worker {saved_wid}/{saved_nw}, cannot reuse as worker "
+                        f"{worker_id}/{num_workers}. Run `--merge-worker-states` first before "
+                        "changing `--num-workers`."
+                    )
+                base_sources = {
+                    str(k): int(v) for k, v in dict(saved.get("base_source_counts") or {}).items()
+                }
+                base_daily = {
+                    str(k): int(v) for k, v in dict(saved.get("base_daily_uploads") or {}).items()
+                }
+                return base_sources, base_daily
+
+            base_sources = self.get_source_counts(pool)
+            base_daily = self.get_all_daily_uploads()
+            payload = json.dumps(
+                {
+                    "worker_id": int(worker_id),
+                    "num_workers": int(num_workers),
+                    "base_source_counts": base_sources,
+                    "base_daily_uploads": base_daily,
+                    "initialized_at": _utc_now_iso(),
+                },
+                sort_keys=True,
+            )
+            self._conn.execute(
+                "INSERT INTO kv_state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, payload),
+            )
+            return base_sources, base_daily
+
+    def merge_from(
+        self,
+        other_db_path: str | Path,
+        *,
+        golden_require_512: bool = True,
+    ) -> dict[str, int]:
+        """Idempotently merge another worker's SQLite `state.db` into this database.
+
+        Merges shards, sample completion flags, archive completion sets (union), byte resume
+        cursors (element-wise max), daily upload totals (only for newly added shards), and
+        recomputes `source_counters` accurately from `processed_samples` without double-counting.
+
+        Args:
+            other_db_path: Path to the source worker SQLite database file.
+            golden_require_512: Whether `golden` pool completion requires both 512px and 1024px.
+
+        Returns:
+            Summary dict with `shards_added`, `samples_merged`, and `archives_merged`.
+        """
+        src_path = Path(other_db_path)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Source state DB not found: {src_path}")
+
+        src_conn = sqlite3.connect(f"{src_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+        src_conn.row_factory = sqlite3.Row
+        try:
+            qc_rows = src_conn.execute("PRAGMA quick_check;").fetchall()
+            if not qc_rows or any(str(r[0]).lower() != "ok" for r in qc_rows):
+                raise RuntimeError(f"PRAGMA quick_check failed for {src_path}: {qc_rows!r}")
+            src_shards = src_conn.execute(
+                "SELECT shard_name, pool, resolution_tier, remote_path, metadata_remote_path, "
+                "num_samples, size_bytes, sha256, uploaded_at FROM shards"
+            ).fetchall()
+            src_samples = src_conn.execute(
+                "SELECT sample_uid, orig_id, source, pool, has_512, has_1024, updated_at "
+                "FROM processed_samples"
+            ).fetchall()
+            src_kv = src_conn.execute("SELECT key, value FROM kv_state").fetchall()
+        finally:
+            src_conn.close()
+
+        shards_added = 0
+        archives_merged = 0
+
+        with self._lock:
+            with self._conn:
+                existing_shards = {
+                    str(r["shard_name"])
+                    for r in self._conn.execute("SELECT shard_name FROM shards").fetchall()
+                }
+                new_shard_rows: list[tuple[Any, ...]] = []
+                daily_deltas: dict[str, int] = {}
+                for row in src_shards:
+                    sname = str(row["shard_name"])
+                    if sname in existing_shards:
+                        continue
+                    existing_shards.add(sname)
+                    new_shard_rows.append(
+                        (
+                            sname,
+                            str(row["pool"]),
+                            int(row["resolution_tier"]),
+                            str(row["remote_path"]),
+                            str(row["metadata_remote_path"]),
+                            int(row["num_samples"]),
+                            int(row["size_bytes"]),
+                            str(row["sha256"]),
+                            str(row["uploaded_at"]),
+                        )
+                    )
+                    day = str(row["uploaded_at"])[:10]
+                    if len(day) == 10 and day[4] == "-" and day[7] == "-":
+                        daily_deltas[day] = daily_deltas.get(day, 0) + int(row["size_bytes"])
+
+                if new_shard_rows:
+                    self._conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO shards (
+                            shard_name, pool, resolution_tier, remote_path, metadata_remote_path,
+                            num_samples, size_bytes, sha256, uploaded_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        new_shard_rows,
+                    )
+                    shards_added = len(new_shard_rows)
+
+                if daily_deltas:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO daily_uploads (utc_date, bytes_uploaded)
+                        VALUES (?, ?)
+                        ON CONFLICT(utc_date) DO UPDATE SET
+                            bytes_uploaded = daily_uploads.bytes_uploaded + excluded.bytes_uploaded
+                        """,
+                        list(daily_deltas.items()),
+                    )
+
+                if src_samples:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO processed_samples
+                        (sample_uid, orig_id, source, pool, has_512, has_1024, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(sample_uid) DO UPDATE SET
+                            has_512 = MAX(processed_samples.has_512, excluded.has_512),
+                            has_1024 = MAX(processed_samples.has_1024, excluded.has_1024),
+                            updated_at = MAX(processed_samples.updated_at, excluded.updated_at)
+                        """,
+                        [
+                            (
+                                str(r["sample_uid"]),
+                                str(r["orig_id"]),
+                                str(r["source"]),
+                                str(r["pool"]),
+                                int(r["has_512"]),
+                                int(r["has_1024"]),
+                                str(r["updated_at"]),
+                            )
+                            for r in src_samples
+                        ],
+                    )
+
+                # Recompute source_counters directly from deduplicated processed_samples
+                self._conn.execute("DELETE FROM source_counters")
+                golden_cond = (
+                    "(has_512 = 1 AND has_1024 = 1)" if golden_require_512 else "(has_1024 = 1)"
+                )
+                self._conn.execute(
+                    f"""
+                    INSERT INTO source_counters (pool, source, count)
+                    SELECT pool, source, COUNT(*)
+                    FROM processed_samples
+                    WHERE (pool != 'golden' AND has_512 = 1)
+                       OR (pool = 'golden' AND {golden_cond})
+                    GROUP BY pool, source
+                    """
+                )
+
+                # Merge completed_archives:* (set union) and archive_cursors:* (element-wise max)
+                for kv_row in src_kv:
+                    k = str(kv_row["key"])
+                    v = str(kv_row["value"])
+                    if k.startswith("completed_archives:"):
+                        parts = k.split(":", 2)
+                        if len(parts) == 3:
+                            try:
+                                names = json.loads(v)
+                            except Exception:
+                                names = []
+                            if isinstance(names, list) and names:
+                                name_strs = [str(x) for x in names]
+                                self._upsert_completed_archives_unlocked(
+                                    parts[1], parts[2], name_strs
+                                )
+                                archives_merged += len(name_strs)
+                    elif k.startswith("archive_cursors:"):
+                        parts = k.split(":", 2)
+                        if len(parts) == 3:
+                            try:
+                                cursors = json.loads(v)
+                            except Exception:
+                                cursors = {}
+                            if isinstance(cursors, dict) and cursors:
+                                updates = {
+                                    str(ak): int(av) for ak, av in cursors.items() if int(av) > 0
+                                }
+                                self._upsert_archive_cursors_unlocked(parts[1], parts[2], updates)
+
+            # Refresh in-memory completion cache after transaction commits
+            self._completed_512.clear()
+            self._completed_1024.clear()
+            self._load_completed_cache()
+
+        return {
+            "shards_added": shards_added,
+            "samples_merged": len(src_samples),
+            "archives_merged": archives_merged,
+        }
 
     # ------------------------------------------------------------------
     # Single atomic post-upload commit

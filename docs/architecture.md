@@ -71,6 +71,6 @@
 
 1. **Ограничение прогрева Stage 1 (256px):** лимит `max_warmup_steps` проверяется в `UDiTTrainer::step_stage1_2` (src/engine/udit_trainer.cu) и `validate_stage_invariants` (scripts/train_pipeline.py).
 2. **Zero-init критических выходов:** `out.conv.weight/bias`, строки $\alpha_1, \alpha_2, \alpha_c$ в `cond.adaln_dit/conv`, строки $\alpha$ в послойных `adaln_tbl` и все 13 гейтов `dit.uskip.*.gate` инициализируются нулями и проверяются методом `verify_zero_init_invariants()`.
-3. **Изоляция pad-токенов и пустых промптов CFG:** проверено в `flash_attn_sm120f.cu`, `norm_adaln_rope.cu` и тесте №4 (инвариантность к мусору в паддинге + отсутствие `NaN` при `L_valid = 0`).
+3. **Изоляция pad-токенов и пустых промптов CFG:** проверено в `flash_attn_sm120f.cu`, `norm_adaln_rope.cu`, PyTorch-модели `scripts/udit_train/model.py` (включая `NaN`/`Inf` в паддинге и `seq_len = 0`) и тестах `tests/test_udit_cuda.cu` (тесты №4, №10) + `tests/test_udit_training.py`.
 4. **Ревизия TAEF2:** валидируется гейтом scripts/validate_taef2.py (насыщенность HSV, RMS-контраст яркости, PSNR, дрейф каналов).
 5. **Лицензия учителя Stage 3:** проверено, что `FLUX.2-klein-4B` распространяется под Apache-2.0; в коде дополнительно стоит явный предохранитель `teacher_license_confirmed`.

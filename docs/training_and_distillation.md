@@ -38,6 +38,8 @@
 
 ## 3. Конфигурации стадий обучения
 
+### Нативный CUDA-тренер (`config/*.json`)
+
 | Стадия | Конфиг | Разрешение | Сдвиг $\alpha$ | Лоссы |
 |---|---|---|---|---|
 | Stage 1: Warmup | config/stage1_warmup_256.json | 256px | 1.0 | $\mathcal{L}_{\text{RF}} + 0.5\,\mathcal{L}_{\text{REPA}}$ (лимит `max_warmup_steps=15000`) |
@@ -45,6 +47,23 @@
 | Stage 3: High-Res + Distill | config/stage3_highres_distill_1024.json | 1024px | 3.0 | $\mathcal{L}_{\text{RF}} + \mathcal{L}_{\text{teacher\_v}} + \mathcal{L}_{\text{feat\_64}} + \lambda_{\text{REPA}}\mathcal{L}_{\text{REPA}}$ |
 | Stage 4: DMD2 | config/stage4_dmd2_1024.json | 1024px | 3.0 | DMD2 (4 NFE без CFG) + TTUR критик + GAN |
 | v1.1 R&D Абляция | config/ablation_v1_1_looped_512.json | 512px | 2.0 | Looped-DiT (34 эффективных блока) поверх Stage 2 |
+
+### PyTorch / Triton 8 GB VRAM стек (`scripts/train_udit.py` + `scripts/ram_server.py`)
+
+Для обучения на локальной RTX 5060 Ti 8 GB VRAM (`global_batch_size = 256`) используются конфигурации `configs/train/*.yaml`:
+
+| Стадия | Конфиг | Разрешение | `micro_bs × accum` | Masking / REPA | `fp8_linear` / `grad_ckpt` |
+|---|---|---|---:|---|---|
+| Stage 1 (8 GB) | `configs/train/stage1_512_mask75_8gb.yaml` | 512px | `8 × 32` | `75%` / `0.5` | `true` / `none` (~4.4 GB VRAM) |
+| Stage 2a (8 GB) | `configs/train/stage2a_512_mask65_8gb.yaml` | 512px | `4 × 64` | `65%` / `0.5` | `true` / `none` (~3.2 GB VRAM) |
+| Stage 2b (8 GB) | `configs/train/stage2b_512_unmasked_8gb.yaml` | 512px | `2 × 128` | `0%` / `0.5 → 0.0` | `true` / `none` (~3.0 GB VRAM) |
+| Stage 3 (Colab A100) | `configs/train/stage3_1024_colab_a100.yaml` | 1024px | `4 × 64` | `0%` / `0.0` | `false` (SM80) / `dit_only` |
+
+Ключевые инженерные компоненты 8 GB стека (`scripts/udit_train/*`):
+* **Triton `FastFP8Linear` и фьюзинг (`fp8_linear.py`, `model.py`):** кэшируемые пошагово веса FP8 E4M3 с pre-sync быстрым путём (0 `aten::item` и 0 `udit::ensure_fp8_weight` в скомпилированных блоках), persistent 72-CTA `amax`, single-erf L2-staged E4M3FN GELU backward, fused ConvNeXt/SwiGLU/U-Skip+RMSNorm+AdaLN и инлайн varlen FlashAttention через `@triton_op` (0 graph breaks, 0 рекомпиляций).
+* **Оптимизатор и Dual CPU EMA (`optimizers.py`, `ema.py`):** Triton Philox stochastic rounding (~400 GB/s), `BF16Muon` с 1D upper-triangle + L2-swizzled NS-5 в FP32-аккумуляции (`out_dtype=tl.float32`, overflow-safe Blue's norm), `AdamW8bit` с сохранением dtype состояния при `load_state_dict`, асинхронный `DualCPUEMA` (BF16+SR на AVX2+FMA C-ядре, 0 GB VRAM).
+* **LAN RAM-сервер и деквантование (`ram_server.py`, `wire.py`, `lan_dataset.py`):** потоковый HTTP/1.1 `socket.sendmsg` scatter-gather сервер с карантином битых шардов и лимитом соединений, пул переиспользуемых pinned slab-буферов с одиночным `cudaMemcpyAsync` H2D, fused Triton FP8→BF16 деквантование и перекрытие через выделенный `prefetch_stream` (>800 MB/s loopback, `max_abs_err = 0.0`).
+* **Надёжные чекпоинты (`checkpointing.py`):** атомарная запись (`tmp` + `fsync` + `os.replace` + dir `fsync`), числовая сортировка шагов (`>= 1M`), сохранение/восстановление CPU/CUDA/Python RNG и отложенное удаление при активной облачной загрузке `AsyncCloudBackup`.
 
 ## 4. Экспорт весов и валидация `TAEF2` перед инференсом
 

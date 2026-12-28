@@ -189,7 +189,7 @@ runtime:
   qwen_compile_mode: "reduce-overhead"
   cudnn_benchmark: true
   qwen_quantization: "none"
-  # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)
+  # Larger shards halve Drive API overhead (~480-512 MB per shard, 2 parallel pack+upload workers)
   shard_target_mb: 480
   shard_max_mb: 512
   # Must stay >= 8 buckets * batch_size_512 (384) so partial batches never bypass torch.compile

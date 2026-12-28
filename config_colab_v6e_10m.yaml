@@ -29,7 +29,7 @@ models:
     search_query: "Qwen3.5-0.8B"
     hidden_state_index: -2
     expected_hidden_size: 1024
-    # Pure BF16 on A100 (~1.5 GB VRAM, avoids torchao dequantization overhead)
+    # Pure BF16 on TPU v6e-1 (~1.5 GB HBM, avoids torchao dequantization overhead)
     weight_only_quant: "none"
   dino:
     primary_repo: "timm/vit_small_patch16_dinov3.lvd1689m"

@@ -8,8 +8,9 @@ import json
 import logging
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import threading
 from pathlib import Path
+from typing import Any
 
 # Enable high-performance Xet transfers before huggingface_hub initializes its client.
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
@@ -54,8 +55,17 @@ def main() -> int:
         default=None,
         help="Optional local Parquet with `image` column for --verify-vae.",
     )
-    parser.add_argument("--device", default="cuda", help="Device for --verify-vae (cuda or cpu).")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Device for --verify-vae (auto, cuda, cuda:<idx>, xla, tpu, or cpu; default: auto).",
+    )
     args = parser.parse_args()
+
+    if args.check_only and args.verify_vae:
+        parser.error("--check-only cannot be combined with --verify-vae.")
+    if args.verify_num_images < 1:
+        parser.error("--verify-num-images must be >= 1.")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -63,18 +73,38 @@ def main() -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = load_config(args.config)
-    if args.verify_vae and not args.check_only:
+    if args.verify_vae:
         # Overlap 16-image HTTP stream prefetch with parallel 3-model HF snapshot downloads.
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="setup-models") as pool:
-            fut_manifest = pool.submit(setup_and_cache_models, cfg, True)
-            fut_images = pool.submit(
-                load_real_verification_images,
-                cfg=cfg,
-                num_images=args.verify_num_images,
-                parquet_path=args.images_parquet,
-            )
-            manifest = fut_manifest.result()
-            preloaded_images = fut_images.result()
+        # Use a daemon thread + stop_event so a manifest download failure never hangs on retries.
+        stop_event = threading.Event()
+        img_result: dict[str, Any] = {}
+
+        def _prefetch_images() -> None:
+            try:
+                img_result["data"] = load_real_verification_images(
+                    cfg=cfg,
+                    num_images=args.verify_num_images,
+                    parquet_path=args.images_parquet,
+                    stop_event=stop_event,
+                )
+            except BaseException as exc:
+                img_result["error"] = exc
+
+        img_thread = threading.Thread(
+            target=_prefetch_images,
+            name="setup-models-img-prefetch",
+            daemon=True,
+        )
+        img_thread.start()
+        try:
+            manifest = setup_and_cache_models(cfg, download=True)
+        except BaseException:
+            stop_event.set()
+            raise
+        img_thread.join()
+        if "error" in img_result:
+            raise img_result["error"]
+        preloaded_images = img_result["data"]
         print(json.dumps(manifest.to_dict(), indent=2))
         stats = verify_flux2_vae_bn_roundtrip(
             manifest=manifest,

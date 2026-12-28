@@ -17,7 +17,18 @@ VALID_BOORU_RATINGS = frozenset(
 )
 
 
-@dataclass
+def _safe_metric(val: Any) -> float:
+    """Coerce None/NaN/Inf ranking values to 0.0 so sorting and bisect never fail."""
+    if val is None:
+        return 0.0
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return fval if math.isfinite(fval) else 0.0
+
+
+@dataclass(slots=True)
 class BooruRecord:
     """Normalized metadata record from Danbooru2026 or Yandere2026 Parquet."""
 
@@ -52,7 +63,10 @@ class BooruRecord:
     @property
     def ranking_metric(self) -> float:
         """Primary quality metric: prefer fav_count when present, else score."""
-        return float(self.fav_count if self.fav_count > 0 else self.score)
+        fav = _safe_metric(self.fav_count)
+        if fav > 0.0:
+            return fav
+        return _safe_metric(self.score)
 
 
 def normalize_booru_rating(raw_rating: str | None, source: str = "danbooru2026") -> str:
@@ -110,8 +124,9 @@ def lookup_global_percentile(
     n = len(q)
     if n == 1:
         return 1.0
-    lo = bisect.bisect_left(q, ranking_metric)
-    hi = bisect.bisect_right(q, ranking_metric) - 1
+    metric = _safe_metric(ranking_metric)
+    lo = bisect.bisect_left(q, metric)
+    hi = bisect.bisect_right(q, metric) - 1
     if lo >= n:
         return 1.0
     if hi < 0:
@@ -165,11 +180,23 @@ def assign_per_year_percentiles_and_quality(
     for _year, group in fallback_by_year.items():
         group.sort(key=lambda r: (r.ranking_metric, r.post_id))
         n = len(group)
-        denom = max(1, n - 1)
-        for idx, rec in enumerate(group):
-            pct = 1.0 if n == 1 else (idx / denom)
-            rec.percentile = pct
-            rec.quality_tag = _quality_tag_for_percentile(pct, filter_cfg)
+        if n == 1:
+            group[0].percentile = 1.0
+            group[0].quality_tag = _quality_tag_for_percentile(1.0, filter_cfg)
+            continue
+        denom = n - 1
+        lo = 0
+        while lo < n:
+            m_val = group[lo].ranking_metric
+            hi = lo
+            while hi + 1 < n and group[hi + 1].ranking_metric == m_val:
+                hi += 1
+            pct = ((lo + hi) * 0.5) / denom
+            q_tag = _quality_tag_for_percentile(pct, filter_cfg)
+            for idx in range(lo, hi + 1):
+                group[idx].percentile = pct
+                group[idx].quality_tag = q_tag
+            lo = hi + 1
     return records
 
 
@@ -196,7 +223,7 @@ def prune_rare_artist_and_character_tags(
     if keep_artists is None:
         artist_counts: Counter[str] = Counter()
         for rec in records:
-            artist_counts.update(rec.tags_artist)
+            artist_counts.update(set(rec.tags_artist))
         eff_keep_artists = {t for t, c in artist_counts.items() if c >= min_freq}
     else:
         eff_keep_artists = keep_artists
@@ -204,7 +231,7 @@ def prune_rare_artist_and_character_tags(
     if keep_characters is None:
         char_counts: Counter[str] = Counter()
         for rec in records:
-            char_counts.update(rec.tags_character)
+            char_counts.update(set(rec.tags_character))
         eff_keep_chars = {t for t, c in char_counts.items() if c >= min_freq}
     else:
         eff_keep_chars = keep_characters
@@ -331,12 +358,14 @@ def filter_booru_records(
     rich_bg.sort(key=_sort_key, reverse=True)
     simple_bg.sort(key=_sort_key, reverse=True)
 
-    max_ratio = filter_cfg.max_simple_bg_ratio
+    raw_ratio = _safe_metric(filter_cfg.max_simple_bg_ratio)
+    max_ratio = min(1.0, max(0.0, raw_ratio))
     if target_count is not None:
-        max_simple_allowed = int(math.floor(target_count * max_ratio))
-        chosen_rich = rich_bg[:target_count]
-        remaining_slots = target_count - len(chosen_rich)
-        # Keep simple-bg within <= 12% of final selected count
+        eff_target = max(0, int(target_count))
+        max_simple_allowed = int(math.floor(eff_target * max_ratio))
+        chosen_rich = rich_bg[:eff_target]
+        remaining_slots = eff_target - len(chosen_rich)
+        # Keep simple-bg within <= max_ratio of final selected count
         if remaining_slots > 0:
             # Fill remaining slots up to cap without violating simple / (rich + simple) <= max_ratio
             ratio_cap = (
@@ -347,12 +376,16 @@ def filter_booru_records(
             take_simple = min(len(simple_bg), max_simple_allowed, remaining_slots, ratio_cap)
             chosen_simple = simple_bg[:take_simple]
         else:
-            # Replace tail of rich_bg? No — preserve rich backgrounds, optionally mix up to cap
-            # only if we want diversity; keeping <= max_ratio strictly holds with 0 or mixed.
-            # Mix top simple_bg up to min(max_simple_allowed, len(simple_bg)) if they outrank tail.
-            take_simple = min(len(simple_bg), max_simple_allowed)
-            chosen_simple = simple_bg[:take_simple]
-            chosen_rich = rich_bg[: target_count - take_simple]
+            # Only evict tail of chosen_rich in favor of simple_bg when simple_bg strictly outranks
+            # the evicted rich_bg item, while respecting max_simple_allowed.
+            chosen_simple = []
+            max_swap = min(len(simple_bg), max_simple_allowed, len(chosen_rich))
+            for cand in simple_bg[:max_swap]:
+                if _sort_key(cand) > _sort_key(chosen_rich[-1]):
+                    chosen_rich.pop()
+                    chosen_simple.append(cand)
+                else:
+                    break
     else:
         chosen_rich = rich_bg
         ratio_cap = (

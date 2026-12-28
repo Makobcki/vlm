@@ -65,6 +65,9 @@ def run_live_rclone_smoke_test(
         Dict with verified remote path, backend, size, MD5/SHA-256, existence & deletion flags.
     """
     t0 = time.monotonic()
+    if int(size_bytes) <= 0:
+        raise ValueError(f"size_bytes must be > 0, got {size_bytes}")
+    size_bytes = int(size_bytes)
     up = uploader or create_uploader(cfg, dry_run=False, local_only=False)
     remote_path = up.remote_path(remote_filename)
 
@@ -74,6 +77,7 @@ def run_live_rclone_smoke_test(
     expected_sha256 = hashlib.sha256(payload).hexdigest()
     del payload
 
+    upload_attempted = False
     uploaded = False
     deleted = False
     exists_before_delete = False
@@ -89,6 +93,7 @@ def run_live_rclone_smoke_test(
             cfg.rclone.backend,
             remote_path,
         )
+        upload_attempted = True
         up.upload_bytes(buf, remote_path)
         uploaded = True
         buf.close()
@@ -127,16 +132,30 @@ def run_live_rclone_smoke_test(
             logger.info("Deleting remote smoke test file %s...", remote_path)
             try:
                 up.deletefile(remote_path)
-                deleted = True
                 exists_after_delete = up.remote_exists(remote_path)
                 if exists_after_delete:
                     raise RuntimeError(
                         f"remote_exists returned True after deletefile for {remote_path}"
                     )
+                deleted = True
             except Exception as del_exc:
                 logger.error("Failed to delete/verify deletion of %s: %s", remote_path, del_exc)
                 if download_md5 == expected_md5 and download_sha256 == expected_sha256:
                     raise
+        elif upload_attempted:
+            try:
+                if up.remote_exists(remote_path):
+                    logger.warning(
+                        "Cleaning up orphaned remote smoke test file %s after upload failure...",
+                        remote_path,
+                    )
+                    up.deletefile(remote_path)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Best-effort cleanup of %s after failed upload also failed: %s",
+                    remote_path,
+                    cleanup_exc,
+                )
 
     return {
         "backend": cfg.rclone.backend,
@@ -187,6 +206,9 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    if args.size_bytes <= 0:
+        logger.error("--size-bytes must be > 0, got %d", args.size_bytes)
+        return 1
     cfg = load_config(args.config)
     try:
         report = run_live_rclone_smoke_test(
@@ -194,7 +216,7 @@ def main() -> int:
             size_bytes=args.size_bytes,
             remote_filename=args.remote_filename,
         )
-    except (RuntimeError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         logger.error("Live uploader smoke test FAILED: %s", exc)
         return 1
 

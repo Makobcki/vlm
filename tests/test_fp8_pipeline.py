@@ -66,6 +66,7 @@ from fp8_pipeline.orchestrator import (  # noqa: E402
     _PostProcessWorker,
     _PrefetchProducer,
     _ShardAccumulator,
+    _SmoothGPUPacer,
     run_streaming_pipeline,
 )
 from fp8_pipeline.packing import (  # noqa: E402
@@ -5028,14 +5029,17 @@ def test_xla_device_resolution_lazy_import_recompile_warning_oom_and_smoke(
     assert all(
         it.debug_latent_f32 is not None and it.debug_text_f32 is not None for it in dbg_items
     )
-    assert enc.encode_batch_into_shm(
-        np.zeros((2, 64, 64, 3), dtype=np.uint8),
-        ["a", "b"],
-        resolution_tier=512,
-        max_text_len=8,
-        out_slot_mv=memoryview(bytearray(1024)),
-        out_slot_pinned=True,
-    ) is None
+    assert (
+        enc.encode_batch_into_shm(
+            np.zeros((2, 64, 64, 3), dtype=np.uint8),
+            ["a", "b"],
+            resolution_tier=512,
+            max_text_len=8,
+            out_slot_mv=memoryview(bytearray(1024)),
+            out_slot_pinned=True,
+        )
+        is None
+    )
     assert enc.close() == 0.0
 
     # Real tiny Qwen3_5TextModel parity: pre-built static XLA mask dict matches 2D attention_mask
@@ -5072,9 +5076,7 @@ def test_xla_device_resolution_lazy_import_recompile_warning_oom_and_smoke(
                 output_hidden_states=True,
                 use_cache=False,
             )
-            mask_dict = dev_mod.build_static_qwen_xla_attention_mask(
-                mask_2d, dtype=torch.bfloat16
-            )
+            mask_dict = dev_mod.build_static_qwen_xla_attention_mask(mask_2d, dtype=torch.bfloat16)
             out_dict = q_model(
                 input_ids=ids,
                 attention_mask=mask_dict,
@@ -5091,3 +5093,2086 @@ def test_xla_device_resolution_lazy_import_recompile_warning_oom_and_smoke(
             )
 
 
+def test_frozen_public_contract_symbols_and_shard_format(tmp_path: Path) -> None:
+    """Verify all 7 frozen public symbols and binary WebDataset shard contract."""
+    import hashlib
+    import inspect
+    import tarfile
+    import types
+
+    from fp8_pipeline.config import load_config as _load_config
+    from fp8_pipeline.encoders import flux2_bn_denormalize as _bn_denorm
+    from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn
+    from fp8_pipeline.fp8 import quantize_fp8_e4m3fn as _q_fp8
+    from fp8_pipeline.models import ModelsManifest as _Manifest
+    from fp8_pipeline.models import ResolvedModel
+    from fp8_pipeline.packing import EncodedSample as _Sample
+    from fp8_pipeline.packing import pack_samples_to_bytesio as _pack
+    from fp8_pipeline.packing import read_webdataset_shard
+    from fp8_pipeline.uploader import GDriveAPIUploader as _GDrive
+    from fp8_pipeline.uploader import create_uploader as _create_up
+
+    cfg = _load_config(ROOT / "config.yaml")
+    assert cfg.runtime.batch_size_512 >= 1
+
+    # ModelsManifest roundtrip
+    rm = ResolvedModel("flux2_vae", "repo/vae", "rev1", "vae", str(tmp_path))
+    mf = _Manifest(flux2_vae=rm, text_encoder=rm, dino=rm)
+    mf_path = mf.save(tmp_path / "manifest.json")
+    assert _Manifest.load(mf_path) == mf
+
+    # create_uploader & GDriveAPIUploader callable signatures intact
+    assert "cfg" in inspect.signature(_create_up).parameters
+    assert "cfg" in inspect.signature(_GDrive.__init__).parameters
+    assert _create_up(cfg) is not None
+
+    # flux2_bn_denormalize exact inverse of pixel_unshuffle -> BN -> pixel_shuffle
+    x = torch.randn(2, 32, 8, 8)
+    mean = torch.randn(128) * 0.5
+    var = torch.rand(128) + 0.5
+    eps = 1e-4
+    patched = torch.nn.functional.pixel_unshuffle(x, 2)
+    normed = torch.nn.functional.pixel_shuffle(
+        (patched - mean.view(1, 128, 1, 1)) / torch.sqrt(var.view(1, 128, 1, 1) + eps), 2
+    )
+    fake_vae = types.SimpleNamespace(
+        bn=types.SimpleNamespace(running_mean=mean, running_var=var),
+        config=types.SimpleNamespace(batch_norm_eps=eps),
+    )
+    restored = _bn_denorm(normed, fake_vae)
+    assert torch.allclose(restored, x, atol=1e-5, rtol=1e-5)
+
+    # quantize_fp8_e4m3fn + 0-D scalar + NaN/Inf rejection
+    t_lat = torch.randn(32, 8, 8)
+    p_lat = _q_fp8(t_lat)
+    rec_lat = dequantize_fp8_e4m3fn(p_lat.raw_bytes, p_lat.shape, p_lat.scale)
+    assert rec_lat.shape == (32, 8, 8)
+    assert (
+        torch.nn.functional.cosine_similarity(t_lat.reshape(1, -1), rec_lat.reshape(1, -1)).item()
+        > 0.995
+    )
+    p_scalar = _q_fp8(torch.tensor(3.5))
+    assert p_scalar.shape == ()
+    assert dequantize_fp8_e4m3fn(p_scalar.raw_bytes, p_scalar.shape, p_scalar.scale).shape == ()
+    with pytest.raises(ValueError):
+        _q_fp8(torch.tensor([1.0, float("nan")]))
+    with pytest.raises(ValueError):
+        _q_fp8(torch.tensor([1.0, float("inf")]))
+
+    # EncodedSample + pack_samples_to_bytesio binary WebDataset .tar contract + PAX long name
+    p_dino = _q_fp8(torch.randn(4, 4, 64))
+    p_txt = _q_fp8(torch.randn(6, 1024))
+    s1 = _Sample(
+        sample_uid="danbooru2026:1",
+        sample_key="danbooru2026_00000001",
+        orig_id="1",
+        source="danbooru2026",
+        pool="base",
+        resolution_tier=512,
+        bucket_hw=(64, 64),
+        rating="general",
+        year=2025,
+        quality_tag="masterpiece",
+        original_caption="1girl, テスト",
+        formatted_caption="general, 1girl, テスト, masterpiece",
+        caption_len=6,
+        latent=p_lat,
+        dino_pca=p_dino,
+        text_emb=p_txt,
+    )
+    s2 = _Sample(
+        sample_uid="danbooru2026:2",
+        sample_key="x" * 110,  # forces PAX header fallback (>100 chars)
+        orig_id="2",
+        source="danbooru2026",
+        pool="golden",
+        resolution_tier=1024,
+        bucket_hw=(64, 64),
+        rating="general",
+        year=2025,
+        quality_tag="",
+        original_caption="solo",
+        formatted_caption="general, solo",
+        caption_len=6,
+        latent=p_lat,
+        dino_pca=None,
+        text_emb=p_txt,
+    )
+    packed = _pack([s1, s2], shard_name="test_000000.tar", pool="base", resolution_tier=512)
+    try:
+        raw_bytes = packed.tar_buffer.getvalue()
+        assert len(raw_bytes) == packed.size_bytes
+        assert hashlib.sha256(raw_bytes).hexdigest() == packed.sha256
+        assert hashlib.md5(raw_bytes).hexdigest() == packed.md5
+        with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r") as tf:
+            names = [m.name for m in tf.getmembers()]
+        assert any(n.endswith(".latent.u8") for n in names)
+        assert any(n.endswith(".meta.json") for n in names)
+        read_back = read_webdataset_shard(packed.tar_buffer, dequantize=True)
+        assert len(read_back) == 2
+        by_id = {r["meta"]["orig_id"]: r for r in read_back}
+        assert by_id["1"]["meta"]["has_dino"] is True
+        assert by_id["1"]["dino_pca"].shape == (4, 4, 64)
+        assert by_id["2"]["meta"]["has_dino"] is False
+        assert by_id["2"]["dino_pca"] is None
+    finally:
+        packed.tar_buffer.close()
+
+
+def test_vae_fast_kernels_numerical_equivalence_and_fallbacks() -> None:
+    """Verify Triton VAE kernels (edges, channels, high-offset GN, attention, BF16 cos>=0.99997)."""
+    import copy
+    import types
+
+    import torch.nn as nn
+    from fp8_pipeline import vae_fast
+
+    # 1. CPU fallback checks for preprocess_u8_to_vae_dino & flash_attn_d512
+    x_cpu_u8 = torch.randint(0, 256, (2, 16, 16, 3), dtype=torch.uint8)
+    custom_mean = torch.tensor([0.5, 0.4, 0.3], dtype=torch.float32).view(1, 3, 1, 1)
+    custom_std = torch.tensor([0.25, 0.2, 0.15], dtype=torch.float32).view(1, 3, 1, 1)
+    v_cpu, d_cpu = vae_fast.preprocess_u8_to_vae_dino(
+        x_cpu_u8,
+        encode_dino=True,
+        vae_channels_last=True,
+        dino_mean=custom_mean,
+        dino_std=custom_std,
+    )
+    assert v_cpu.shape == (2, 3, 16, 16) and d_cpu is not None and d_cpu.shape == (2, 3, 16, 16)
+    v_cpu_def, d_cpu_def = vae_fast.preprocess_u8_to_vae_dino(
+        x_cpu_u8, encode_dino=True, vae_channels_last=False, dino_mean=None, dino_std=None
+    )
+    assert d_cpu_def is not None and torch.isfinite(v_cpu_def).all()
+
+    if hasattr(torch.ops, "fp8pipe") and hasattr(torch.ops.fp8pipe, "flash_attn_d512"):
+        q_cpu = torch.randn(1, 1, 8, 512, dtype=torch.bfloat16)
+        o_cpu = torch.ops.fp8pipe.flash_attn_d512(q_cpu, q_cpu, q_cpu)
+        o_ref_cpu = torch.nn.functional.scaled_dot_product_attention(q_cpu, q_cpu, q_cpu)
+        assert torch.allclose(o_cpu.float(), o_ref_cpu.float(), atol=1e-2, rtol=1e-2)
+
+    if not (torch.cuda.is_available() and vae_fast._HAS_TRITON):
+        return
+
+    dev = "cuda"
+    torch.manual_seed(0)
+
+    # 2. CUDA preprocess_u8_to_vae_dino custom mean/std + non-contiguous + DO_DINO=False
+    x_gpu_u8 = torch.randint(0, 256, (2, 19, 23, 3), device=dev, dtype=torch.uint8)
+    cm_g = custom_mean.to(dev)
+    cs_g = custom_std.to(dev)
+    v_tr, d_tr = vae_fast.preprocess_u8_to_vae_dino(
+        x_gpu_u8, encode_dino=True, vae_channels_last=True, dino_mean=cm_g, dino_std=cs_g
+    )
+    xf = x_gpu_u8.permute(0, 3, 1, 2).float()
+    v_ref = (xf * (1.0 / 127.5) - 1.0).to(torch.bfloat16)
+    d_ref = ((xf / 255.0 - cm_g) / cs_g).to(torch.bfloat16)
+    assert torch.allclose(v_tr.float(), v_ref.float(), atol=1e-2, rtol=1e-2)
+    assert d_tr is not None and torch.allclose(d_tr.float(), d_ref.float(), atol=2e-2, rtol=1e-2)
+    v_no_d, d_none = vae_fast.preprocess_u8_to_vae_dino(
+        x_gpu_u8, encode_dino=False, vae_channels_last=True, dino_mean=cm_g, dino_std=cs_g
+    )
+    assert d_none is None and torch.allclose(v_no_d.float(), v_ref.float(), atol=1e-2, rtol=1e-2)
+
+    # 3. GroupNorm + SiLU + res_add_bias_stats + pad0101 across all channels (128, 256, 512)
+    #    with non-divisible HW tails (17x19) and catastrophic-cancellation offset (+1000.0)
+    for c in (128, 256, 512):
+        x = (torch.randn((2, c, 17, 19), device=dev, dtype=torch.bfloat16) + 1000.0).to(
+            memory_format=torch.channels_last
+        )
+        pb = torch.randn(c, device=dev, dtype=torch.bfloat16) * 0.5
+        wt = torch.randn(c, device=dev, dtype=torch.bfloat16)
+        bi = torch.randn(c, device=dev, dtype=torch.bfloat16)
+        y_gn = torch.ops.fp8pipe.gn_silu(x, pb, wt, bi, 32, 1e-6, True)
+        y_ref = torch.nn.functional.silu(
+            torch.nn.functional.group_norm(
+                x.float() + pb.float().view(1, -1, 1, 1), 32, wt.float(), bi.float(), 1e-6
+            )
+        ).to(torch.bfloat16)
+        cos = torch.nn.functional.cosine_similarity(
+            y_gn.float().reshape(1, -1), y_ref.float().reshape(1, -1)
+        ).item()
+        assert cos >= 0.99997, f"GN cos={cos} failed for C={c}"
+
+        res = torch.randn_like(x)
+        out_r, s_buf, sq_buf = torch.ops.fp8pipe.res_add_bias_stats(x, res, pb, 32)
+        y_pre = torch.ops.fp8pipe.gn_apply_prestats(out_r, s_buf, sq_buf, wt, bi, 32, 1e-6, True)
+        y_pre_ref = torch.nn.functional.silu(
+            torch.nn.functional.group_norm(out_r.float(), 32, wt.float(), bi.float(), 1e-6)
+        ).to(torch.bfloat16)
+        cos_pre = torch.nn.functional.cosine_similarity(
+            y_pre.float().reshape(1, -1), y_pre_ref.float().reshape(1, -1)
+        ).item()
+        assert cos_pre >= 0.99997, f"Prestats GN cos={cos_pre} failed for C={c}"
+
+        padded = torch.ops.fp8pipe.res_add_bias_pad0101(x, res, pb)
+        assert tuple(padded.shape) == (2, c, 18, 20)
+        assert float(padded[:, :, -1, :].abs().max().item()) == 0.0
+        assert float(padded[:, :, :, -1].abs().max().item()) == 0.0
+
+    # 4. flash_attn_d512 non-divisible N=37 & fallback on d=64 / fp32
+    q_t = torch.randn(2, 1, 37, 512, device=dev, dtype=torch.bfloat16)
+    k_t = torch.randn(2, 1, 37, 512, device=dev, dtype=torch.bfloat16)
+    v_t = torch.randn(2, 1, 37, 512, device=dev, dtype=torch.bfloat16)
+    o_t = torch.ops.fp8pipe.flash_attn_d512(q_t, k_t, v_t)
+    o_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_t.float(), k_t.float(), v_t.float()
+    ).to(torch.bfloat16)
+    assert (
+        torch.nn.functional.cosine_similarity(
+            o_t.float().reshape(1, -1), o_ref.float().reshape(1, -1)
+        ).item()
+        >= 0.99997
+    )
+    q_64 = torch.randn(1, 1, 16, 64, device=dev, dtype=torch.bfloat16)
+    assert torch.ops.fp8pipe.flash_attn_d512(q_64, q_64, q_64).shape == (1, 1, 16, 64)
+
+    # 5. Synthetic FastFlux2EncoderModule BF16 equivalence (cos >= 0.99997) & FP8 deepcopy safety
+    class _MiniRes(nn.Module):
+        def __init__(self, c_in: int, c_out: int) -> None:
+            super().__init__()
+            self.norm1 = nn.GroupNorm(32, c_in, eps=1e-6)
+            self.conv1 = nn.Conv2d(c_in, c_out, 3, padding=1)
+            self.norm2 = nn.GroupNorm(32, c_out, eps=1e-6)
+            self.conv2 = nn.Conv2d(c_out, c_out, 3, padding=1)
+            self.conv_shortcut = nn.Conv2d(c_in, c_out, 1) if c_in != c_out else None
+            self.output_scale_factor = 1.0
+            self.time_emb_proj = None
+
+        def forward(self, x_in: torch.Tensor) -> torch.Tensor:
+            h = self.conv1(torch.nn.functional.silu(self.norm1(x_in)))
+            h = self.conv2(torch.nn.functional.silu(self.norm2(h)))
+            res = self.conv_shortcut(x_in) if self.conv_shortcut is not None else x_in
+            return h + res
+
+    class _MiniDS(nn.Module):
+        def __init__(self, c: int) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(c, c, 3, stride=2, padding=0)
+            self.use_conv = True
+            self.norm = None
+            self.padding = 0
+
+        def forward(self, x_in: torch.Tensor) -> torch.Tensor:
+            return self.conv(torch.nn.functional.pad(x_in, (0, 1, 0, 1)))
+
+    class _MiniAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = 1
+            self.group_norm = nn.GroupNorm(32, 512, eps=1e-6)
+            self.to_q = nn.Linear(512, 512)
+            self.to_k = nn.Linear(512, 512)
+            self.to_v = nn.Linear(512, 512)
+            self.to_out = nn.ModuleList([nn.Linear(512, 512)])
+            self.rescale_output_factor = 1.0
+            self.residual_connection = True
+
+        def forward(self, x_in: torch.Tensor) -> torch.Tensor:
+            b_a, c_a, h_a, w_a = x_in.shape
+            h = self.group_norm(x_in).permute(0, 2, 3, 1).reshape(b_a, h_a * w_a, c_a)
+            q = self.to_q(h).unsqueeze(1)
+            k = self.to_k(h).unsqueeze(1)
+            v = self.to_v(h).unsqueeze(1)
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v).squeeze(1)
+            out = self.to_out[0](out).reshape(b_a, h_a, w_a, c_a).permute(0, 3, 1, 2)
+            return out + x_in
+
+    class _MiniEnc(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_in = nn.Conv2d(3, 128, 3, padding=1)
+            self.down_blocks = nn.ModuleList(
+                [
+                    nn.Module(),
+                    nn.Module(),
+                    nn.Module(),
+                ]
+            )
+            self.down_blocks[0].resnets = nn.ModuleList([_MiniRes(128, 128)])
+            self.down_blocks[0].downsamplers = nn.ModuleList([_MiniDS(128)])
+            self.down_blocks[1].resnets = nn.ModuleList([_MiniRes(128, 256)])
+            self.down_blocks[1].downsamplers = nn.ModuleList([_MiniDS(256)])
+            self.down_blocks[2].resnets = nn.ModuleList([_MiniRes(256, 512)])
+            self.down_blocks[2].downsamplers = nn.ModuleList([_MiniDS(512)])
+            self.mid_block = nn.Module()
+            self.mid_block.resnets = nn.ModuleList([_MiniRes(512, 512), _MiniRes(512, 512)])
+            self.mid_block.attentions = nn.ModuleList([_MiniAttn()])
+            self.conv_norm_out = nn.GroupNorm(32, 512, eps=1e-6)
+            self.conv_out = nn.Conv2d(512, 64, 3, padding=1)
+
+        def forward(self, x_in: torch.Tensor) -> torch.Tensor:
+            h = self.conv_in(x_in)
+            for db in self.down_blocks:
+                for r in db.resnets:
+                    h = r(h)
+                for ds in db.downsamplers:
+                    h = ds(h)
+            h = self.mid_block.resnets[0](h)
+            h = self.mid_block.attentions[0](h)
+            h = self.mid_block.resnets[1](h)
+            return self.conv_out(torch.nn.functional.silu(self.conv_norm_out(h)))
+
+    class _MiniVAE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = _MiniEnc()
+            self.quant_conv = nn.Conv2d(64, 64, 1)
+            self.bn = nn.BatchNorm2d(128)
+            self.config = types.SimpleNamespace(batch_norm_eps=1e-4)
+
+    mini_vae = _MiniVAE().to(device=dev, dtype=torch.bfloat16).eval()
+    mini_vae.encoder.to(memory_format=torch.channels_last)
+    mini_vae.quant_conv.to(memory_format=torch.channels_last)
+    assert vae_fast.can_use_fast_flux2_encoder(mini_vae, "cuda", True) is True
+
+    fast_bf16 = vae_fast.FastFlux2EncoderModule(mini_vae, use_fp8=False).eval()
+    x_img = (torch.rand(2, 3, 64, 64, device=dev, dtype=torch.bfloat16) * 2.0 - 1.0).to(
+        memory_format=torch.channels_last
+    )
+    with torch.inference_mode():
+        raw_ref = mini_vae.quant_conv(mini_vae.encoder(x_img))[:, :32]
+        bm = mini_vae.bn.running_mean.float().view(1, 128, 1, 1)
+        bs = torch.sqrt(mini_vae.bn.running_var.float().view(1, 128, 1, 1) + 1e-4)
+        y_ref_vae = torch.nn.functional.pixel_shuffle(
+            (torch.nn.functional.pixel_unshuffle(raw_ref.float().contiguous(), 2) - bm) / bs, 2
+        )
+        y_fast_bf16 = fast_bf16(x_img)
+        cos_vae = torch.nn.functional.cosine_similarity(
+            y_fast_bf16.float().reshape(1, -1), y_ref_vae.float().reshape(1, -1)
+        ).item()
+        # Synthetic random-init weights amplify BF16 ULP noise slightly vs trained FLUX.2 VAE
+        assert cos_vae >= 0.9998, f"FastFlux2EncoderModule BF16 cos={cos_vae} < 0.9998"
+
+        if vae_fast.can_use_fp8_flux2_encoder("cuda"):
+            fast_fp8 = vae_fast.FastFlux2EncoderModule(mini_vae, use_fp8=True).eval()
+            y_fp8 = fast_fp8(x_img)
+            assert torch.isfinite(y_fp8).all()
+            fast_fp8_copy = copy.deepcopy(fast_fp8)
+            y_fp8_copy = fast_fp8_copy(x_img)
+            assert torch.allclose(y_fp8, y_fp8_copy, atol=0.0, rtol=0.0)
+
+    # 6. If real cached FLUX.2 VAE exists locally, assert strict cos >= 0.99997 BF16 equivalence
+    real_manifest = ROOT / "pipeline_state" / "models_manifest.json"
+    if real_manifest.is_file():
+        from diffusers import AutoencoderKLFlux2
+        from fp8_pipeline.models import ModelsManifest
+
+        mf = ModelsManifest.load(real_manifest)
+        if Path(mf.flux2_vae.local_dir).exists():
+            real_vae = (
+                AutoencoderKLFlux2.from_pretrained(
+                    mf.flux2_vae.local_dir,
+                    subfolder=mf.flux2_vae.subfolder,
+                    torch_dtype=torch.bfloat16,
+                )
+                .to(dev)
+                .eval()
+            )
+            real_vae.encoder.to(memory_format=torch.channels_last)
+            real_vae.quant_conv.to(memory_format=torch.channels_last)
+            real_fast = vae_fast.FastFlux2EncoderModule(real_vae, use_fp8=False).eval()
+            x_real = (torch.rand(2, 3, 256, 256, device=dev, dtype=torch.bfloat16) * 2.0 - 1.0).to(
+                memory_format=torch.channels_last
+            )
+            with torch.inference_mode():
+                raw_r = real_vae.quant_conv(real_vae.encoder(x_real))[:, :32]
+                bm_r = real_vae.bn.running_mean.float().view(1, 128, 1, 1)
+                bs_r = torch.sqrt(
+                    real_vae.bn.running_var.float().view(1, 128, 1, 1)
+                    + float(getattr(real_vae.config, "batch_norm_eps", 1e-4))
+                )
+                y_ref_r = torch.nn.functional.pixel_shuffle(
+                    (torch.nn.functional.pixel_unshuffle(raw_r.float().contiguous(), 2) - bm_r)
+                    / bs_r,
+                    2,
+                )
+                y_fast_r = real_fast(x_real)
+                cos_real = torch.nn.functional.cosine_similarity(
+                    y_fast_r.float().reshape(1, -1), y_ref_r.float().reshape(1, -1)
+                ).item()
+            del real_fast, real_vae, x_real, raw_r, y_ref_r, y_fast_r
+            torch.cuda.empty_cache()
+            assert cos_real >= 0.99997, f"Real FLUX.2 VAE BF16 cos={cos_real} < 0.99997"
+
+
+def test_chaos_gpu_worker_sigkill_zero_shm_leak(tmp_path: Path) -> None:
+    """Verify abrupt SIGKILL of spawned gpu_worker leaves zero leaked /dev/shm segments."""
+    import os
+    import signal
+
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.env.state_dir = tmp_path / "state_chaos_shm"
+    cfg.runtime.batch_size_512 = 2
+    cfg.runtime.batch_size_1024 = 1
+
+    enc = ProcessIsolatedFP8Encoder(
+        manifest=None,
+        cfg=cfg,
+        device="cpu",
+        num_slots=2,
+        worker_encoder_factory="test_fp8_pipeline:_make_spawn_test_encoder",
+        extra_sys_paths=[str(Path(__file__).resolve().parent)],
+    )
+    in_name = enc._shm_in.name if enc._shm_in is not None else ""
+    out_name = enc._shm_out.name if enc._shm_out is not None else ""
+    assert in_name and out_name
+    shm_in_path = Path("/dev/shm") / in_name
+    shm_out_path = Path("/dev/shm") / out_name
+    assert shm_in_path.exists() and shm_out_path.exists()
+
+    try:
+        enc.wait_ready(timeout_sec=30.0)
+        assert enc._proc is not None and enc._proc.pid is not None
+        os.kill(enc._proc.pid, signal.SIGKILL)
+        enc._proc.join(timeout=5.0)
+        rgb = np.zeros((2, 64, 64, 3), dtype=np.uint8)
+        with pytest.raises(RuntimeError):
+            handle = enc.submit_batch(rgb, ["a", "b"], resolution_tier=512, max_text_len=8)
+            enc.collect_batch(handle)
+    finally:
+        enc.close()
+
+    assert not shm_in_path.exists(), f"Leaked input SHM segment: {shm_in_path}"
+    assert not shm_out_path.exists(), f"Leaked output SHM segment: {shm_out_path}"
+
+
+def test_chaos_sources_corrupt_wds_and_permanent_http_404(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Chaos-test WDS .json-before-.txt, corrupt images, orphan cap, and permanent HTTP 404."""
+    import tarfile
+
+    import requests
+    from fp8_pipeline import sources as sources_mod
+    from PIL import Image
+
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.env.state_dir = tmp_path / "state_chaos_src"
+    cfg.filters.min_file_bytes = 50
+    cfg.http_stream.max_retries = 6
+    cfg.http_stream.backoff_base_sec = 0.01
+
+    # Build a valid 512x512 PNG
+    buf = io.BytesIO()
+    Image.fromarray(np.full((512, 512, 3), 120, dtype=np.uint8)).save(buf, format="PNG")
+    good_png = buf.getvalue()
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        # 1) Metadata-only .json BEFORE .txt must NOT drop the image!
+        for name, data in [
+            ("0001.png", good_png),
+            ("0001.json", b'{"width": 512, "height": 512}'),
+            ("0001.txt", b"a serene anime landscape at dusk"),
+            # 2) Corrupt image bytes must be skipped without crashing
+            ("0002.png", b"NOT_A_VALID_PNG_FILE" * 10),
+            ("0002.txt", b"corrupt image caption"),
+        ]:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        # 3) 80 orphan images (> _MAX_WDS_PENDING=64) must not leak unbounded memory
+        for idx in range(80):
+            info = tarfile.TarInfo(name=f"orphan_{idx:04d}.png")
+            info.size = len(good_png)
+            tf.addfile(info, io.BytesIO(good_png))
+        # 4) Valid sample after orphans still streams cleanly
+        for name, data in [
+            ("9999.png", good_png),
+            ("9999.txt", b"final valid caption"),
+        ]:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+    tar_bytes = tar_buf.getvalue()
+
+    class _FakeHfApi:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def list_repo_files(self, **_kw: Any) -> list[str]:
+            return ["shard_000.tar"]
+
+    monkeypatch.setattr(sources_mod, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(
+        sources_mod,
+        "open_hf_resumable_stream",
+        lambda *_a, **_kw: io.BytesIO(tar_bytes),
+    )
+
+    samples = list(
+        sources_mod.stream_hf_webdataset_tar_source(
+            repo_id="mock/wds",
+            tar_glob="*.tar",
+            source_name="mock_wds",
+            pool="base",
+            cfg=cfg,
+            min_short_side=512,
+            max_text_len_512=64,
+            max_text_len_1024=64,
+            target_count=10,
+            defer_decode=False,
+        )
+    )
+    captions = [s.original_caption for s in samples]
+    assert "a serene anime landscape at dusk" in captions
+    assert "final valid caption" in captions
+    assert len(samples) == 2
+
+    # Permanent HTTP 404 must fail fast on attempt 1 (no 6x retry loop!)
+    attempts = 0
+
+    class _Resp404:
+        status_code = 404
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            err = requests.HTTPError("404 Client Error: Not Found")
+            err.response = self  # type: ignore[assignment]
+            raise err
+
+        def close(self) -> None:
+            pass
+
+    class _Sess404:
+        def get(self, *_a: Any, **_kw: Any) -> _Resp404:
+            nonlocal attempts
+            attempts += 1
+            return _Resp404()
+
+        def close(self) -> None:
+            pass
+
+    stream = sources_mod.ResumableHTTPStream(
+        url_or_resolver="https://example.invalid/missing.tar",
+        max_retries=cfg.http_stream.max_retries,
+        backoff_base=cfg.http_stream.backoff_base_sec,
+        session=_Sess404(),  # type: ignore[arg-type]
+    )
+    with pytest.raises((requests.HTTPError, RuntimeError)):
+        stream.read(16)
+    stream.close()
+    assert attempts == 1, f"Permanent 404 retried {attempts} times instead of failing fast!"
+
+
+def test_chaos_uploader_bak_fallback_memoryview_and_statedb_idempotency(tmp_path: Path) -> None:
+    """Chaos-test corrupt state.db.gz -> .bak fallback, zero BufferError, and StateDB recovery."""
+    import gzip
+    import sqlite3
+
+    from fp8_pipeline.state import PipelineStateDB
+    from fp8_pipeline.uploader import RcloneRcatUploader
+
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.env.state_dir = tmp_path / "state_chaos_up"
+    cfg.rclone.retries = 1
+    cfg.rclone.rcat_backoff_base_sec = 0.001
+
+    # 1. Corrupt primary state.db.gz falls back cleanly to valid state.db.gz.bak
+    good_db = tmp_path / "good_src.db"
+    snap_db = tmp_path / "good_snap.db"
+    with PipelineStateDB(good_db) as src_db:
+        src_db.set_kv("recovery_marker", "from_bak")
+        src_db.create_snapshot(snap_db)
+    good_gz = gzip.compress(snap_db.read_bytes())
+    remote_store: dict[str, bytes] = {
+        f"{cfg.env.rclone_remote}/state/state.db.gz": b"CORRUPT_GZIP_GARBAGE",
+        f"{cfg.env.rclone_remote}/state/state.db.gz.bak": good_gz,
+    }
+
+    up = RcloneRcatUploader(cfg, runner=lambda *_a, **_kw: None)  # type: ignore[arg-type]
+    up.remote_exists = lambda p: p in remote_store  # type: ignore[method-assign]
+
+    def _fake_download(remote_path: str, local_path: str | Path) -> Path:
+        dst = Path(local_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(remote_store[remote_path])
+        return dst
+
+    up.download_file = _fake_download  # type: ignore[method-assign]
+    pull_info = up.pull_remote_state(force=True)
+    assert pull_info["state_db_source"] == "state.db.gz.bak"
+    with PipelineStateDB(cfg.state_db_path) as restored_db:
+        assert restored_db.get_kv("recovery_marker") == "from_bak"
+
+    # 2. Failed upload_bytes must release all memoryview slices so BytesIO.close() never raises
+    buf = io.BytesIO(b"A" * 8192)
+    up_fail = RcloneRcatUploader(cfg, runner=lambda *_a, **_kw: None)  # type: ignore[arg-type]
+    up_fail._stream_rcat_subprocess = lambda *_a, **_kw: (1, "simulated failure")  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        up_fail.upload_bytes(buf, f"{cfg.env.rclone_remote}/shards_512/fail.tar")
+    buf.close()  # Must NOT raise BufferError!
+
+    # 3. StateDB rollback safety, idempotent daily_uploads, and 1024-only golden completion
+    db_path = tmp_path / "idempotent.db"
+    with PipelineStateDB(db_path) as db:
+        db.commit_uploaded_shard(
+            shard_name="g_1024_000001.tar",
+            pool="golden",
+            resolution_tier=1024,
+            remote_path="r/g_1024_000001.tar",
+            metadata_remote_path="r/part_000001.parquet",
+            num_samples=1,
+            size_bytes=1000,
+            metadata_size_bytes=200,
+            sha256="a" * 64,
+            sample_records=[("danbooru2026:77", "77", "danbooru2026", "golden")],
+            require_512=False,
+            utc_date="2026-12-25",
+        )
+        assert db.is_sample_complete("danbooru2026:77", require_1024=True, require_512=False)
+        assert db.get_source_counts("golden")["danbooru2026"] == 1
+        assert db.get_daily_uploaded_bytes("2026-12-25") == 1200
+
+        # Idempotent re-commit of the same shard_name must NOT double-count daily_uploads
+        db.commit_uploaded_shard(
+            shard_name="g_1024_000001.tar",
+            pool="golden",
+            resolution_tier=1024,
+            remote_path="r/g_1024_000001.tar",
+            metadata_remote_path="r/part_000001.parquet",
+            num_samples=1,
+            size_bytes=1000,
+            metadata_size_bytes=200,
+            sha256="a" * 64,
+            sample_records=[("danbooru2026:77", "77", "danbooru2026", "golden")],
+            require_512=False,
+            utc_date="2026-12-25",
+        )
+        assert db.get_daily_uploaded_bytes("2026-12-25") == 1200
+
+        # Failed transaction must NOT poison in-memory _completed_512 cache
+        db._conn.execute(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON processed_samples "
+            "WHEN NEW.sample_uid = 'danbooru2026:boom' "
+            "BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.commit_uploaded_shard(
+                shard_name="b_512_000002.tar",
+                pool="base",
+                resolution_tier=512,
+                remote_path="r/b_512_000002.tar",
+                metadata_remote_path="r/part_000002.parquet",
+                num_samples=1,
+                size_bytes=500,
+                metadata_size_bytes=50,
+                sha256="b" * 64,
+                sample_records=[("danbooru2026:boom", "boom", "danbooru2026", "base")],
+                utc_date="2026-12-25",
+            )
+        assert not db.is_sample_complete("danbooru2026:boom")
+
+
+def test_all_repo_configs_validation_check_only_manifest_and_xla_truncation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Validate all 8 repo configs, bounds, check-only manifest safety, and XLA truncation."""
+    import yaml
+    from fp8_pipeline import device as dev_mod
+    from fp8_pipeline import models as models_mod
+    from fp8_pipeline.models import ModelsManifest, ResolvedModel
+
+    config_files = sorted(ROOT.glob("config*.yaml"))
+    assert len(config_files) == 8
+    for cfg_path in config_files:
+        cfg = load_config(cfg_path)
+        assert cfg.runtime.batch_size_512 >= 1
+        assert cfg.runtime.batch_size_1024 >= 1
+        assert cfg.runtime.shard_max_mb >= cfg.runtime.shard_target_mb >= 1
+        assert abs(sum(cfg.base_pool_weights().values()) - 1.0) < 1e-6
+        golden_w = cfg.raw.get("dataset_mix", {}).get("golden_pool", {}).get("weights", {})
+        assert abs(sum(float(v) for v in golden_w.values()) - 1.0) < 1e-6
+
+    # Invalid configs fail fast
+    bad_cfg = tmp_path / "bad_chunk.yaml"
+    raw = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw["rclone"]["drive_chunk_mb"] = 12  # non-power-of-2
+    bad_cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="power of 2"):
+        load_config(bad_cfg)
+
+    bad_shard = tmp_path / "bad_shard.yaml"
+    raw2 = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw2["runtime"]["shard_target_mb"] = 600
+    raw2["runtime"]["shard_max_mb"] = 512
+    bad_shard.write_text(yaml.safe_dump(raw2), encoding="utf-8")
+    with pytest.raises(ValueError, match="shard_max_mb"):
+        load_config(bad_shard)
+
+    # setup_and_cache_models(download=False) must NEVER overwrite existing models_manifest.json
+    cfg_m = load_config(ROOT / "config.yaml")
+    cfg_m.env.state_dir = tmp_path / "state_check_only"
+    orig_rm = ResolvedModel("flux2_vae", "local/vae", "rev", "vae", "/local/cached/vae")
+    orig_mf = ModelsManifest(flux2_vae=orig_rm, text_encoder=orig_rm, dino=orig_rm)
+    orig_mf.save(cfg_m.models_manifest_path)
+    monkeypatch.setattr(
+        models_mod,
+        "_resolve_and_download_role",
+        lambda *_a, **_kw: ResolvedModel("x", "remote/id", "r", None, "remote/id"),
+    )
+    models_mod.setup_and_cache_models(cfg_m, download=False)
+    assert ModelsManifest.load(cfg_m.models_manifest_path) == orig_mf
+
+    # prepare_static_xla_text_inputs enforces max_text_len truncation when static_text_len > max
+    pre_wide = {
+        "input_ids": torch.arange(1, 129, dtype=torch.long).unsqueeze(0),
+        "attention_mask": torch.ones((1, 128), dtype=torch.long),
+    }
+
+    class _DummyTok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    xla_batch = dev_mod.prepare_static_xla_text_inputs(
+        prompts=["hello"],
+        tokenizer=_DummyTok(),
+        target_bs=2,
+        max_text_len=64,
+        static_text_len=128,
+        pretokenized=pre_wide,
+    )
+    assert xla_batch.input_ids.shape == (2, 128)
+    assert int(xla_batch.real_attention_mask_np[0].sum()) == 64
+    assert int(xla_batch.attention_mask_xla[0, 64:].sum().item()) == 0
+
+
+def test_gpu_pacing_config_and_smooth_pacer_downlink_uplink_and_fast_bypass(
+    tmp_path: Path,
+) -> None:
+    """Verify gpu_pacing config validation and _SmoothGPUPacer across fast/slow/uplink modes."""
+    import yaml
+
+    cfg_srv = load_config(ROOT / "config_server_10m.yaml")
+    assert cfg_srv.runtime.gpu_pacing_enabled is True
+    assert cfg_srv.runtime.gpu_pacing_period_sec == pytest.approx(0.25)
+    assert cfg_srv.runtime.gpu_pacing_min_batch_size == 1
+
+    bad_period = tmp_path / "bad_pacing_period.yaml"
+    raw = yaml.safe_load((ROOT / "config_server_10m.yaml").read_text(encoding="utf-8"))
+    raw["runtime"]["gpu_pacing_period_sec"] = 0.0
+    bad_period.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="gpu_pacing_period_sec"):
+        load_config(bad_period)
+
+    bad_min_bs = tmp_path / "bad_pacing_min_bs.yaml"
+    raw2 = yaml.safe_load((ROOT / "config_server_10m.yaml").read_text(encoding="utf-8"))
+    raw2["runtime"]["gpu_pacing_min_batch_size"] = 0
+    bad_min_bs.write_text(yaml.safe_dump(raw2), encoding="utf-8")
+    with pytest.raises(ValueError, match="gpu_pacing_min_batch_size"):
+        load_config(bad_min_bs)
+
+    # 1) Fast network: healthy buffers keep pacer inactive -> full target_bs & zero sleep.
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _clock() -> float:
+        return now[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    stop_ev = threading.Event()
+    pacer_fast = _SmoothGPUPacer(
+        enabled=True,
+        target_period_sec=0.25,
+        min_sub_batch_size=1,
+        max_buffered_items=192,
+        prefetch_queue_maxsize=192,
+        upload_queue_maxsize=6,
+        clock_fn=_clock,
+        sleep_fn=_sleep,
+    )
+    ing = 0
+    for _ in range(10):
+        now[0] += 0.30
+        ing += 16
+        pacer_fast.observe(
+            ingested_items=ing,
+            producer_q_items=150,
+            assembler_buf_items=120,
+            ready_q_items=64,
+            ready_q_batches=4,
+            ready_q_maxsize=6,
+            producer_eof=False,
+            upload_q_size=0,
+            upload_rate_sps=None,
+            target_bs=16,
+        )
+        assert not pacer_fast.is_active
+        assert pacer_fast.choose_sub_batch_size(512, 16, 16) == 16
+        pacer_fast.wait_for_slot(stop_ev)
+        pacer_fast.record_chunk_done(512, 16, now[0], now[0] + 0.29, 16)
+    assert sleeps == []
+
+    # 2) Slow downlink (12 img/s vs ~55 img/s GPU) with a 4s blackout + recovery burst:
+    #    pacer must slice into small micro-batches (~4 Hz), maintain steady spacing, and
+    #    absorb the blackout using buffered cushion without dropping to 0 or bursting to 16.
+    now[0] = 0.0
+    sleeps.clear()
+    pacer_slow = _SmoothGPUPacer(
+        enabled=True,
+        target_period_sec=0.25,
+        min_sub_batch_size=1,
+        max_buffered_items=192,
+        prefetch_queue_maxsize=192,
+        upload_queue_maxsize=6,
+        clock_fn=_clock,
+        sleep_fn=_sleep,
+    )
+    # Seed initial GPU speed (~55 img/s)
+    pacer_slow.record_chunk_done(512, 16, 0.0, 0.29, 16)
+    now[0] = 0.29
+
+    buf_avail = 80.0
+    ing_f = 80.0
+    last_sim_t = now[0]
+    chunk_starts: list[float] = []
+    chosen_sizes: list[int] = []
+
+    def _advance_network(t_target: float) -> None:
+        nonlocal buf_avail, ing_f, last_sim_t
+        if t_target <= last_sim_t:
+            return
+        # Steady 12 img/s, complete blackout on [10s, 14s], burst 36 img/s on [14s, 16s].
+        step = 0.05
+        t_cur = last_sim_t
+        while t_cur < t_target:
+            dt_s = min(step, t_target - t_cur)
+            if 10.0 <= t_cur < 14.0:
+                rate = 0.0
+            elif 14.0 <= t_cur < 16.0:
+                rate = 36.0
+            else:
+                rate = 12.0
+            arr = rate * dt_s
+            ing_f += arr
+            buf_avail = min(192.0, buf_avail + arr)
+            t_cur += dt_s
+        last_sim_t = t_target
+
+    for _ in range(70):
+        if now[0] >= 20.0:
+            break
+        _advance_network(now[0])
+        pacer_slow.observe(
+            ingested_items=int(ing_f),
+            producer_q_items=0,
+            assembler_buf_items=int(buf_avail),
+            ready_q_items=0,
+            ready_q_batches=1 if buf_avail >= 16 else 0,
+            ready_q_maxsize=6,
+            producer_eof=False,
+            upload_q_size=0,
+            upload_rate_sps=None,
+            target_bs=16,
+        )
+        sub_n = pacer_slow.choose_sub_batch_size(512, 16, 16)
+        pacer_slow.wait_for_slot(stop_ev)
+        _advance_network(now[0])
+        t_s = now[0]
+        t_exec = 0.025 + 0.018 * sub_n  # realistic RTX 5060 Ti eager/compiled scaling
+        now[0] += t_exec
+        buf_avail = max(0.0, buf_avail - sub_n)
+        pacer_slow.record_chunk_done(512, sub_n, t_s, now[0], 16)
+        chunk_starts.append(t_s)
+        chosen_sizes.append(sub_n)
+
+    assert pacer_slow.is_active
+    assert buf_avail > 0.0  # Cushion absorbed the 4-second complete blackout
+    steady_sizes = chosen_sizes[5:]
+    assert max(steady_sizes) <= 8  # Never burst back to full bs=16 spikes
+    assert min(steady_sizes) <= 4
+    gaps = [chunk_starts[i + 1] - chunk_starts[i] for i in range(5, len(chunk_starts) - 1)]
+    assert len(gaps) >= 20
+    assert max(gaps) < 0.70  # High-frequency smooth cadence (no multi-second 0% valleys)
+    assert min(gaps) >= 0.10
+
+    # Sustained fast network recovery (>= 2s high fill) must disengage pacer back to full speed.
+    for _ in range(40):
+        now[0] += 0.25
+        ing_f += 20.0
+        pacer_slow.observe(
+            ingested_items=int(ing_f),
+            producer_q_items=160,
+            assembler_buf_items=120,
+            ready_q_items=64,
+            ready_q_batches=4,
+            ready_q_maxsize=6,
+            producer_eof=False,
+            upload_q_size=0,
+            upload_rate_sps=None,
+            target_bs=16,
+        )
+    assert not pacer_slow.is_active
+    assert pacer_slow.choose_sub_batch_size(512, 16, 16) == 16
+
+    # 3) Slow uplink: even with full download buffer, rising upload_q engages smooth throttling.
+    pacer_up = _SmoothGPUPacer(
+        enabled=True,
+        target_period_sec=0.25,
+        min_sub_batch_size=1,
+        max_buffered_items=192,
+        prefetch_queue_maxsize=192,
+        upload_queue_maxsize=6,
+        clock_fn=_clock,
+        sleep_fn=_sleep,
+    )
+    now[0] += 0.5
+    pacer_up.observe(
+        ingested_items=1000,
+        producer_q_items=160,
+        assembler_buf_items=140,
+        ready_q_items=64,
+        ready_q_batches=4,
+        ready_q_maxsize=6,
+        producer_eof=False,
+        upload_q_size=4,
+        upload_rate_sps=12.0,
+        target_bs=16,
+    )
+    assert pacer_up.is_active
+    assert pacer_up.target_rate is not None
+    assert pacer_up.target_rate < 12.0  # Proportional brake below upload rate at 4/6 fill
+    assert pacer_up.choose_sub_batch_size(512, 16, 16) in (1, 2, 4)
+
+    # 4) Cold start from EMPTY buffers on fast networks (RTX 5060 Ti / A100 / G4):
+    #    pacer MUST stay inactive with zero sleeps and 100% full target_bs.
+    for target_bs, max_buf, net_rate, gpu_rate in (
+        (16, 192, 55.0, 55.0),
+        (48, 576, 180.0, 120.0),
+        (96, 1536, 300.0, 220.0),
+    ):
+        now[0] = 0.0
+        sleeps.clear()
+        p_cold = _SmoothGPUPacer(
+            enabled=True,
+            target_period_sec=0.25,
+            min_sub_batch_size=1,
+            max_buffered_items=max_buf,
+            prefetch_queue_maxsize=max_buf,
+            upload_queue_maxsize=6,
+            clock_fn=_clock,
+            sleep_fn=_sleep,
+        )
+        cold_buf = 0.0
+        cold_ing = 0.0
+        for _ in range(35):
+            dt_step = target_bs / gpu_rate
+            arr = net_rate * dt_step
+            cold_ing += arr
+            cold_buf = min(float(max_buf * 2), cold_buf + arr)
+            now[0] += dt_step
+            ready_b = min(6, int(cold_buf // target_bs))
+            p_cold.observe(
+                ingested_items=int(cold_ing),
+                producer_q_items=int(max(0.0, cold_buf - max_buf)),
+                assembler_buf_items=int(min(cold_buf, max_buf)),
+                ready_q_items=ready_b * target_bs,
+                ready_q_batches=ready_b,
+                ready_q_maxsize=6,
+                producer_eof=False,
+                upload_q_size=0,
+                upload_rate_sps=None,
+                target_bs=target_bs,
+            )
+            assert not p_cold.is_active
+            assert p_cold.choose_sub_batch_size(512, target_bs, target_bs) == target_bs
+            p_cold.record_chunk_done(512, target_bs, now[0] - dt_step, now[0], target_bs)
+            cold_buf = max(0.0, cold_buf - target_bs)
+        assert sleeps == []
+
+    # 5) Duty-cycle protection + hysteresis stability + compile-outlier immunity.
+    now[0] = 0.0
+    pacer_duty = _SmoothGPUPacer(
+        enabled=True,
+        target_period_sec=0.25,
+        min_sub_batch_size=1,
+        max_buffered_items=64,
+        prefetch_queue_maxsize=64,
+        upload_queue_maxsize=6,
+        clock_fn=_clock,
+        sleep_fn=_sleep,
+    )
+    pacer_duty.record_chunk_done(512, 16, 0.0, 0.29, 16)
+    now[0] = 0.30
+    pacer_duty.on_queue_empty(
+        ingested_items=20,
+        producer_q_items=0,
+        assembler_buf_items=32,
+        ready_q_items=0,
+        ready_q_batches=0,
+        ready_q_maxsize=6,
+        producer_eof=False,
+        upload_q_size=0,
+        upload_rate_sps=None,
+        target_bs=16,
+    )
+    assert pacer_duty.is_active
+    pacer_duty._target_rate = 10.0  # ideal = 2.5 -> bs=2
+    first_bs = pacer_duty.choose_sub_batch_size(512, 16, 16)
+    assert first_bs == 2
+    # Simulate a 20s torch.compile warmup outlier: must NOT poison duty or GPU rate.
+    pacer_duty.record_chunk_done(512, first_bs, now[0], now[0] + 20.0, 16)
+    assert pacer_duty._duty_ewma_by_tier.get(512) is None
+    now[0] += 20.0
+    # Sustained high duty at bs=2 promotes to bs=4, and hysteresis floor prevents 2<->4 chatter.
+    history_bs: list[int] = []
+    for _ in range(25):
+        cur_bs = pacer_duty.choose_sub_batch_size(512, 16, 16)
+        history_bs.append(cur_bs)
+        t0_d = now[0]
+        t_exec_d = 0.13 + 0.025 * cur_bs  # high duty at bs=2 (90%), comfortable at bs=4 (58%)
+        now[0] += max(t_exec_d, cur_bs / 10.0)
+        pacer_duty.record_chunk_done(512, cur_bs, t0_d, t0_d + t_exec_d, 16)
+    assert max(history_bs) >= 4
+    transitions = sum(1 for a, b in zip(history_bs, history_bs[1:], strict=False) if a != b)
+    assert transitions <= 2  # Stable promoted size, zero limit-cycle oscillation
+
+    # 6) _slice_ready_batch trims trailing zero-pad columns on sliced pretokenized tensors.
+    from fp8_pipeline.orchestrator import _ReadyBatch, _slice_ready_batch
+
+    ids_pad = torch.zeros((4, 128), dtype=torch.long)
+    mask_pad = torch.zeros((4, 128), dtype=torch.long)
+    ids_pad[0, :18] = 7
+    mask_pad[0, :18] = 1
+    ids_pad[1, :24] = 9
+    mask_pad[1, :24] = 1
+    ids_pad[2, :120] = 5
+    mask_pad[2, :120] = 1
+    ids_pad[3, :110] = 6
+    mask_pad[3, :110] = 1
+    dummy_items = [object() for _ in range(4)]
+    rb = _ReadyBatch(
+        res_tier=1024,
+        items=dummy_items,  # type: ignore[arg-type]
+        rgb_arr=np.zeros((4, 64, 64, 3), dtype=np.uint8),
+        pinned_tensor=None,
+        prompts=["a", "b", "c", "d"],
+        max_text_len=128,
+        pretokenized={"input_ids": ids_pad, "attention_mask": mask_pad},
+        bucket_hw=(64, 64),
+    )
+    sub_rb = _slice_ready_batch(rb, 0, 2)
+    assert sub_rb.pretokenized is not None
+    assert tuple(sub_rb.pretokenized["input_ids"].shape) == (2, 24)
+    assert tuple(sub_rb.pretokenized["attention_mask"].shape) == (2, 24)
+
+    # 7) Re-engaging after disengage clears stale duty_floor, falling rate relaxes duty_floor,
+    #    and make_stage_pacer spreads sleep across ~26 fine-grained micro-pauses (~100 Hz).
+    pacer_duty._duty_floor_bs_by_tier[512] = 8
+    pacer_duty._duty_floor_t_by_tier[512] = now[0]
+    pacer_duty._duty_ewma_by_tier[512] = 0.68
+    pacer_duty._sub_bs_by_tier[512] = 8
+    pacer_duty._target_rate = 10.0  # ideal=2.5 <= 0.45*8 -> must step down 8->4
+    now[0] += 6.0
+    assert pacer_duty.choose_sub_batch_size(512, 16, 16) == 4
+
+    sleeps.clear()
+    sync_calls = [0]
+    t_stage_0 = now[0]
+    stage_fn, get_slept = pacer_duty.make_stage_pacer(
+        chunk_n=2,
+        encode_dino=True,
+        stop_event=stop_ev,
+        cuda_sync_fn=lambda: sync_calls.__setitem__(0, sync_calls[0] + 1),
+    )
+    assert stage_fn is not None
+    # Simulate 26 weighted stages (total weight 28.1) each taking 2ms GPU compute (~52ms total)
+    # inside a 200ms budget (2 items @ 10 img/s) -> each micro-pause must be ~5-10ms, never 150ms!
+    stage_weights = [0.5] + [1.2] * 4 + [0.8] + [1.2] * 4 + [0.8] + [1.0] * 4 + [0.6]
+    stage_weights += [0.8, 0.8, 0.6, 0.6, 0.6, 0.4, 2.0, 1.5, 1.5, 1.5, 1.5]
+    for w in stage_weights:
+        now[0] += 0.002  # 2ms GPU kernel burst
+        stage_fn(w)
+    total_wall = now[0] - t_stage_0
+    assert sync_calls[0] == len(stage_weights)
+    assert total_wall == pytest.approx(0.200, abs=0.01)
+    assert get_slept() == pytest.approx(0.200 - 0.002 * len(stage_weights), abs=0.01)
+    assert max(sleeps) <= 0.020  # Every individual sleep is <= 20ms (no 150ms thermal shock!)
+
+    pacer_duty._duty_floor_bs_by_tier[512] = 8
+    pacer_duty._disengage()
+    assert pacer_duty._duty_floor_bs_by_tier == {}
+    assert pacer_duty._sub_bs_by_tier == {}
+
+    # 8) UnifiedFP8Encoder splits eager large partial batches (b=15, target_bs=16) to 8+7,
+    #    releases OOM frame locals before retry, and keeps sticky effective_bs on partial OOM.
+    import weakref
+
+    enc_guard = object.__new__(UnifiedFP8Encoder)
+    enc_guard.cfg = cfg_srv
+    enc_guard.device = "cuda"
+    enc_guard.backend = "cuda"
+    enc_guard.torch_device = torch.device("cpu")
+    enc_guard.vae_compiled = True
+    enc_guard.save_dino_1024 = False
+    enc_guard._effective_bs_512 = 16
+    enc_guard._effective_bs_1024 = 4
+    seen_micro_bs: list[int] = []
+
+    def _fake_micro(rgb_batch_u8: np.ndarray, **_kw: Any) -> list[EncodedBatchItem]:
+        n = int(rgb_batch_u8.shape[0])
+        seen_micro_bs.append(n)
+        return [
+            EncodedBatchItem(
+                latent=quantize_fp8_e4m3fn(torch.zeros(32, 8, 8)),
+                dino_pca=None,
+                text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 16)),
+                caption_len=1,
+            )
+            for _ in range(n)
+        ]
+
+    enc_guard._encode_microbatch_once = _fake_micro  # type: ignore[method-assign]
+    out_15 = enc_guard.encode_batch(
+        rgb_batch_u8=np.zeros((15, 64, 64, 3), dtype=np.uint8),
+        prompts=["p"] * 15,
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(out_15) == 15
+    assert seen_micro_bs == [8, 7]
+
+    # Partial-batch OOM (b=8 when target_bs=16) must free failed-frame locals before retry
+    # and must NOT downgrade sticky _effective_bs_512 from 16 -> 4.
+    enc_guard.device = "cpu"
+    enc_guard.backend = "cpu"
+    enc_guard.vae_compiled = False
+    leaked_ref: list[Any] = []
+    oom_retry_alive: list[bool] = []
+
+    class _SentinelObj:
+        pass
+
+    def _oom_once_then_ok(rgb_batch_u8: np.ndarray, **_kw: Any) -> list[EncodedBatchItem]:
+        n = int(rgb_batch_u8.shape[0])
+        if n == 8:
+            local_gpu_sentinel = _SentinelObj()
+            leaked_ref.append(weakref.ref(local_gpu_sentinel))
+            raise RuntimeError("CUDA out of memory")
+        oom_retry_alive.append(leaked_ref[0]() is not None)
+        return _fake_micro(rgb_batch_u8)
+
+    enc_guard._encode_microbatch_once = _oom_once_then_ok  # type: ignore[method-assign]
+    out_8_partial = enc_guard.encode_batch(
+        rgb_batch_u8=np.zeros((8, 64, 64, 3), dtype=np.uint8),
+        prompts=["p"] * 8,
+        resolution_tier=512,
+        max_text_len=16,
+        encode_dino=False,
+    )
+    assert len(out_8_partial) == 8
+    assert oom_retry_alive == [False, False]  # Failed-frame locals freed BEFORE retry
+    assert enc_guard.effective_batch_size(512) == 16  # Sticky compiled target_bs preserved
+
+
+def test_batch_assembler_starvation_flush_and_upload_busy_rate(tmp_path: Path) -> None:
+    """Verify starvation flush prevents multi-bucket stalls and upload busy-clock ignores idle."""
+
+    def _mk_item(uid: str, bh: int, bw: int) -> _MicroBucketItem:
+        raw = RawStreamSample(
+            sample_uid=uid,
+            orig_id=uid,
+            source="src",
+            pool="base",
+            raw_bytes=b"",
+            width=bw,
+            height=bh,
+            rating="general",
+            year=2026,
+            quality_tag="",
+            original_caption="cap",
+            formatted_caption_512="cap",
+        )
+        return _MicroBucketItem(
+            sample=raw,
+            resolution_tier=512,
+            bucket_hw=(bh, bw),
+            rgb_u8=np.zeros((bh, bw, 3), dtype=np.uint8),
+            prompt="cap",
+            max_text_len=16,
+        )
+
+    class _ManualProducer:
+        def __init__(self) -> None:
+            self.queue: queue.Queue[Any] = queue.Queue()
+
+        def check_error(self) -> None:
+            return None
+
+    prod = _ManualProducer()
+    stop_ev = threading.Event()
+    assembler = _BatchAssembler(
+        producer=prod,  # type: ignore[arg-type]
+        get_target_bs=lambda _r: 16,
+        max_buffered_rgb_items=64,
+        stop_event=stop_ev,
+        flush_tail_on_shutdown=False,
+        use_pinned=False,
+        enable_starvation_flush=True,
+        starvation_flush_sec=0.08,
+    )
+    try:
+        # Push 3 items in bucket A and 2 items in bucket B (neither reaches target_bs=16).
+        for i in range(3):
+            prod.queue.put([_mk_item(f"a{i}", 64, 64)])
+        for i in range(2):
+            prod.queue.put([_mk_item(f"b{i}", 32, 96)])
+
+        # Starvation flush must emit the largest bucket (3 items) without waiting for EOF or bs=16.
+        got = assembler.ready_queue.get(timeout=2.0)
+        assert got is not None
+        assert len(got.items) == 3
+        assert got.bucket_hw == (64, 64)
+        assembler.on_ready_popped(len(got.items))
+        assembler.release_batch_buffer(got)
+
+        got2 = assembler.ready_queue.get(timeout=2.0)
+        assert got2 is not None
+        assert len(got2.items) == 2
+        assert got2.bucket_hw == (32, 96)
+        assembler.on_ready_popped(len(got2.items))
+        assembler.release_batch_buffer(got2)
+        assert assembler.ready_rgb_count == 0
+    finally:
+        prod.queue.put(None)
+        assembler.stop_and_join()
+
+    # Verify _AsyncUploadWorker.upload_rate_samples_per_sec uses active upload time only.
+    cfg = load_config(ROOT / "config.yaml")
+    cfg.env.state_dir = tmp_path / "up_rate_state"
+    cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+    clk = [100.0]
+
+    class _FakeUp:
+        def upload_shard_and_metadata(self, **kwargs: Any) -> tuple[str, str]:
+            clk[0] += 10.0  # each shard takes 10s of active upload time
+            return f"remote/{kwargs['shard_name']}", f"remote/{kwargs['metadata_part_name']}"
+
+    reports: list[Any] = []
+    with PipelineStateDB(cfg.state_db_path) as db:
+        worker = _AsyncUploadWorker(
+            cfg,
+            db,
+            _FakeUp(),  # type: ignore[arg-type]
+            reports,
+            sync_state=False,
+            upload_workers=1,
+            upload_queue_size=4,
+            clock_fn=lambda: clk[0],
+        )
+        assert worker.upload_rate_samples_per_sec is None
+
+        def _make_job(idx: int, n_samp: int) -> ShardUploadJob:
+            samples = [
+                EncodedSample(
+                    sample_uid=f"s_{idx}_{i}",
+                    sample_key=f"k_{idx}_{i}",
+                    orig_id=f"{idx}_{i}",
+                    source="src",
+                    pool="base",
+                    resolution_tier=512,
+                    bucket_hw=(64, 64),
+                    rating="g",
+                    year=2026,
+                    quality_tag="",
+                    original_caption="c",
+                    formatted_caption="c",
+                    caption_len=1,
+                    latent=quantize_fp8_e4m3fn(torch.zeros(32, 8, 8)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.zeros(4, 4, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.zeros(1, 1024)),
+                )
+                for i in range(n_samp)
+            ]
+            return ShardUploadJob(
+                raw_samples=samples,
+                shard_name=f"base_512px_{idx:06d}.tar",
+                metadata_part_name=f"part_{idx:06d}.parquet",
+                pool="base",
+                resolution_tier=512,
+            )
+
+        worker.submit(_make_job(0, 100))
+        worker._queue.join()
+        rate1 = worker.upload_rate_samples_per_sec
+        assert rate1 is not None
+        assert rate1 == pytest.approx(10.0, rel=0.05)
+
+        # Advance idle wall clock by 500s with zero active uploads: busy rate must NOT collapse.
+        clk[0] += 500.0
+        rate_after_idle = worker.upload_rate_samples_per_sec
+        assert rate_after_idle == pytest.approx(10.0, rel=0.05)
+        worker.join_and_close()
+
+
+@pytest.mark.parametrize("pipelined_mode", [False, True])
+def test_orchestrator_smooth_gpu_pacing_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pipelined_mode: bool
+) -> None:
+    """Verify run_streaming_pipeline slices batches smoothly on a slow stream without data loss."""
+    from fp8_pipeline import orchestrator as orch_mod
+
+    cfg = load_config(ROOT / "config_server_10m.yaml")
+    cfg.env.state_dir = tmp_path / f"pace_e2e_{int(pipelined_mode)}"
+    cfg.env.state_dir.mkdir(parents=True, exist_ok=True)
+    cfg.runtime.batch_size_512 = 8
+    cfg.runtime.max_buffered_rgb_items = 32
+    cfg.runtime.prefetch_queue_size = 32
+    cfg.runtime.decode_workers = 2
+    cfg.runtime.upload_workers = 1
+    cfg.runtime.shard_min_mb = 1
+    cfg.runtime.shard_target_mb = 1
+    cfg.runtime.shard_max_mb = 4
+    cfg.runtime.gpu_pacing_enabled = True
+    cfg.runtime.gpu_pacing_period_sec = 0.08
+    cfg.runtime.gpu_pacing_min_batch_size = 1
+
+    pca = FrozenDinoPCA(
+        mean=torch.zeros(384, dtype=torch.float32),
+        components=torch.eye(64, 384, dtype=torch.float32),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0, dtype=torch.float32),
+        d_in=384,
+        d_out=64,
+        n_images=100,
+        n_patches=6400,
+        model_id="test/dino",
+    )
+    pca.save(cfg.pca_path)
+
+    # Activate CUDA pacing path without requiring a physical GPU in unit tests.
+    monkeypatch.setattr(orch_mod, "resolve_backend_name", lambda **_kw: "cuda")
+    monkeypatch.setattr(
+        orch_mod,
+        "resolve_accelerator",
+        lambda **_kw: ("cuda", torch.device("cpu")),
+    )
+
+    seen_batch_sizes: list[int] = []
+
+    def _encode_items(rgb_batch_u8: np.ndarray) -> list[EncodedBatchItem]:
+        b = int(rgb_batch_u8.shape[0])
+        seen_batch_sizes.append(b)
+        return [
+            EncodedBatchItem(
+                latent=quantize_fp8_e4m3fn(torch.zeros(32, 8, 8)),
+                dino_pca=quantize_fp8_e4m3fn(torch.zeros(4, 4, 64)),
+                text_emb=quantize_fp8_e4m3fn(torch.zeros(2, 1024)),
+                caption_len=2,
+            )
+            for _ in range(b)
+        ]
+
+    class _SyncEnc:
+        device = "cpu"
+
+        def effective_batch_size(self, res: int) -> int:
+            return 8 if res == 512 else 2
+
+        def encode_batch(self, rgb_batch_u8: np.ndarray, **_kw: Any) -> list[EncodedBatchItem]:
+            return _encode_items(rgb_batch_u8)
+
+        def peak_vram_gb(self) -> float:
+            return 0.0
+
+    class _PipelinedEnc(_SyncEnc):
+        max_in_flight = 2
+
+        def submit_batch(self, rgb_batch_u8: np.ndarray, **_kw: Any) -> list[EncodedBatchItem]:
+            return _encode_items(rgb_batch_u8)
+
+        def collect_batch(self, handle: list[EncodedBatchItem]) -> list[EncodedBatchItem]:
+            return handle
+
+    # Prepare one valid 512x512 JPEG in RAM and trickle 20 copies slowly (~25 img/s).
+    buf = io.BytesIO()
+    Image.new("RGB", (512, 512), color=(42, 84, 126)).save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+
+    def _slow_stream() -> Any:
+        for idx in range(28):
+            if idx >= 8:
+                time.sleep(0.06)
+            yield RawStreamSample(
+                sample_uid=f"slow_{idx}",
+                orig_id=f"{idx}",
+                source="test_slow",
+                pool="base",
+                raw_bytes=jpg_bytes,
+                width=512,
+                height=512,
+                rating="general",
+                year=2026,
+                quality_tag="",
+                original_caption="a test caption",
+                formatted_caption_512="a test caption",
+            )
+
+    enc = _PipelinedEnc() if pipelined_mode else _SyncEnc()
+    summary = run_streaming_pipeline(
+        cfg=cfg,
+        pool="base",
+        local_only=True,
+        sync_state=False,
+        encoder_override=enc,
+        stream_override=_slow_stream(),
+    )
+    assert summary.samples_encoded_512 == 28
+    assert sum(seen_batch_sizes) == 28
+    assert any(bs < 8 for bs in seen_batch_sizes)
+
+
+def test_booru_tar_byte_cursor_binary_search_and_crash_safe_resume(tmp_path: Path) -> None:
+    """Verify state.db archive byte cursors, HTTP Range binary search, and lossless tar resume."""
+    from fp8_pipeline import sources as src_mod
+
+    # 1) PipelineStateDB atomic archive_cursors save (monotonic max) + prune on completion.
+    db_path = tmp_path / "cursor_state.db"
+    with PipelineStateDB(db_path) as db:
+        assert db.get_archive_cursors("base", "danbooru2026") == {}
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000000.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="r/0.tar",
+            metadata_remote_path="r/part_000000.parquet",
+            num_samples=1,
+            size_bytes=1024,
+            metadata_size_bytes=128,
+            sha256="aa",
+            sample_records=[("base:danbooru2026:1001", "1001", "danbooru2026", "base")],
+            archive_cursors={("base", "danbooru2026", "original/data-0001.tar"): 8192},
+        )
+        assert db.get_archive_cursors("base", "danbooru2026") == {
+            "original/data-0001.tar": 8192,
+        }
+        # Smaller offset must NOT regress saved cursor; completion prunes it cleanly.
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000001.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="r/1.tar",
+            metadata_remote_path="r/part_000001.parquet",
+            num_samples=1,
+            size_bytes=1024,
+            metadata_size_bytes=128,
+            sha256="bb",
+            sample_records=[("base:danbooru2026:2001", "2001", "danbooru2026", "base")],
+            archive_cursors={("base", "danbooru2026", "original/data-0001.tar"): 4096},
+        )
+        assert db.get_archive_cursors("base", "danbooru2026")["original/data-0001.tar"] == 8192
+        db.commit_uploaded_shard(
+            shard_name="base_512px_000002.tar",
+            pool="base",
+            resolution_tier=512,
+            remote_path="r/2.tar",
+            metadata_remote_path="r/part_000002.parquet",
+            num_samples=1,
+            size_bytes=1024,
+            metadata_size_bytes=128,
+            sha256="cc",
+            sample_records=[("base:danbooru2026:3001", "3001", "danbooru2026", "base")],
+            completed_archives=[("base", "danbooru2026", "original/data-0001.tar")],
+            archive_cursors={("base", "danbooru2026", "original/data-0001.tar"): 16384},
+        )
+        assert db.get_archive_cursors("base", "danbooru2026") == {}
+
+    # 2) Build a realistic 120-member sorted USTAR tar (~2.5 MB) and verify Range binary search.
+    img_buf = io.BytesIO()
+    Image.new("RGB", (512, 512), color=(20, 40, 60)).save(img_buf, format="JPEG", quality=95)
+    jpg_data = img_buf.getvalue()
+    # Pad payload to ~20 KB so tar spans multiple 64 KB windows cleanly.
+    payload = jpg_data + (b"\x00" * max(0, 20_480 - len(jpg_data)))
+
+    tar_bio = io.BytesIO()
+    member_offsets: dict[int, int] = {}
+    pids_sorted = [1000 * i + 431 for i in range(1, 121)]
+    with tarfile.open(fileobj=tar_bio, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for pid in pids_sorted:
+            info = tarfile.TarInfo(name=f"{pid}.jpg")
+            info.size = len(payload)
+            member_offsets[pid] = tar_bio.tell()
+            tf.addfile(info, io.BytesIO(payload))
+    tar_bytes = tar_bio.getvalue()
+    total_sz = len(tar_bytes)
+
+    probes_called: list[tuple[int, int]] = []
+
+    def _fake_range_fetch(start: int, end: int) -> tuple[bytes, int | None]:
+        probes_called.append((start, end))
+        return tar_bytes[start : end + 1], total_sz
+
+    cfg = load_config(ROOT / "config_server_10m.yaml")
+    target_pid = pids_sorted[95]  # 80% through the archive
+    probed_off, probed_pid = src_mod._probe_booru_tar_start_offset(
+        repo_id="nyanko-devs/danbooru2026",
+        tar_rel="original/data-0431.tar",
+        seek_target_pid=target_pid,
+        hf_token=None,
+        http_cfg=cfg.http_stream,
+        range_fetch_fn=_fake_range_fetch,
+        min_archive_bytes=1024,
+        probe_window_bytes=65_536,
+        stop_span_bytes=65_536,
+        max_probes=7,
+    )
+    assert probed_off > int(total_sz * 0.65)
+    assert probed_off == member_offsets[probed_pid]  # Exact verified 512-byte header boundary
+    assert probed_pid is not None and probed_pid < target_pid
+    assert len(probes_called) <= 8
+
+    # Streaming tarfile directly from `probed_off` must yield target_pid and all remaining PIDs.
+    resumed_pids: list[int] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes[probed_off:]), mode="r|") as tf_res:
+        for m in tf_res:
+            resumed_pids.append(int(Path(m.name).stem))
+    assert resumed_pids[0] == probed_pid
+    assert target_pid in resumed_pids
+    assert resumed_pids[-1] == pids_sorted[-1]
+
+    # Unsorted archive must abort binary search safely and fall back to offset 0.
+    unsorted_bio = io.BytesIO()
+    with tarfile.open(fileobj=unsorted_bio, mode="w", format=tarfile.USTAR_FORMAT) as tf_u:
+        for pid in reversed(pids_sorted[:40]):
+            info = tarfile.TarInfo(name=f"{pid}.jpg")
+            info.size = len(payload)
+            tf_u.addfile(info, io.BytesIO(payload))
+    u_bytes = unsorted_bio.getvalue()
+    u_off, u_pid = src_mod._probe_booru_tar_start_offset(
+        repo_id="nyanko-devs/danbooru2026",
+        tar_rel="original/data-0431.tar",
+        seek_target_pid=pids_sorted[25],
+        hf_token=None,
+        http_cfg=cfg.http_stream,
+        range_fetch_fn=lambda s, e: (u_bytes[s : e + 1], len(u_bytes)),
+        min_archive_bytes=1024,
+        probe_window_bytes=65_536,
+        stop_span_bytes=32_768,
+        max_probes=7,
+    )
+    assert (u_off, u_pid) == (0, None)
+
+    # 3) _stream_booru_bucket_archive resumes at exact start_offset, reports absolute offsets,
+    #    and falls back to byte 0 cleanly if start_offset points to corrupt non-tar bytes.
+    orig_open = src_mod.open_hf_resumable_stream
+    opened_offsets: list[int] = []
+
+    def _mock_open(
+        repo_id: str,
+        filename: str,
+        hf_token: str | None,
+        http_cfg: Any,
+        stop_event: Any = None,
+        start_offset: int = 0,
+    ) -> io.BytesIO:
+        opened_offsets.append(start_offset)
+        return io.BytesIO(tar_bytes[start_offset:])
+
+    src_mod.open_hf_resumable_stream = _mock_open  # type: ignore[assignment]
+    try:
+        wanted = {
+            pid: BooruRecord(
+                post_id=pid,
+                source="danbooru2026",
+                score=100,
+                fav_count=50,
+                rating="g",
+                year=2025,
+                width=512,
+                height=512,
+                file_size=len(payload),
+                tags_general=["1girl"],
+                tags_character=[],
+                tags_artist=[],
+                quality_tag="masterpiece",
+            )
+            for pid in pids_sorted[100:]
+        }
+        start_at = member_offsets[pids_sorted[100]]
+        cfg.filters.min_file_bytes = 100
+        streamed = list(
+            src_mod._stream_booru_bucket_archive(
+                repo_id="nyanko-devs/danbooru2026",
+                tar_rel="original/data-0431.tar",
+                bucket=431,
+                wanted_map=wanted,
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                tok_counter=lambda s: len(s.split()),
+                seed=42,
+                defer_decode=True,
+                start_offset=start_at,
+            )
+        )
+        assert opened_offsets == [start_at]
+        assert [int(s.orig_id) for s in streamed] == pids_sorted[100:]
+        assert streamed[0].archive_offset == start_at
+        assert streamed[1].archive_offset == member_offsets[pids_sorted[101]]
+        assert streamed[0].archive_next_offset == member_offsets[pids_sorted[101]]
+
+        # Corrupt non-header offset must trigger automatic fallback to byte 0 without losing data.
+        opened_offsets.clear()
+        streamed_fb = list(
+            src_mod._stream_booru_bucket_archive(
+                repo_id="nyanko-devs/danbooru2026",
+                tar_rel="original/data-0431.tar",
+                bucket=431,
+                wanted_map={pids_sorted[119]: wanted[pids_sorted[119]]},
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                tok_counter=lambda s: len(s.split()),
+                seed=42,
+                defer_decode=True,
+                start_offset=start_at + 17,  # misaligned corrupt offset
+            )
+        )
+        assert opened_offsets == [start_at + 17, 0]
+        assert [int(s.orig_id) for s in streamed_fb] == [pids_sorted[119]]
+
+        # Stale offset landing on zero-block EOF (0 tar entries) must fall back to byte 0.
+        opened_offsets.clear()
+        zero_eof_off = len(tar_bytes) - 1024
+        streamed_zero = list(
+            src_mod._stream_booru_bucket_archive(
+                repo_id="nyanko-devs/danbooru2026",
+                tar_rel="original/data-0431.tar",
+                bucket=431,
+                wanted_map={pids_sorted[119]: wanted[pids_sorted[119]]},
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                tok_counter=lambda s: len(s.split()),
+                seed=42,
+                defer_decode=True,
+                start_offset=zero_eof_off,
+            )
+        )
+        assert opened_offsets == [zero_eof_off, 0]
+        assert [int(s.orig_id) for s in streamed_zero] == [pids_sorted[119]]
+
+        # HTTP Range rejection (e.g. server returns 200 -> HTTPError) must fall back to byte 0.
+        import requests
+
+        opened_offsets.clear()
+
+        def _mock_open_reject_range(
+            repo_id: str,
+            filename: str,
+            hf_token: str | None,
+            http_cfg: Any,
+            stop_event: Any = None,
+            start_offset: int = 0,
+        ) -> io.BytesIO:
+            opened_offsets.append(start_offset)
+            if start_offset > 0:
+                raise requests.HTTPError("Expected HTTP 206, got 200")
+            return io.BytesIO(tar_bytes)
+
+        src_mod.open_hf_resumable_stream = _mock_open_reject_range  # type: ignore[assignment]
+        streamed_http_fb = list(
+            src_mod._stream_booru_bucket_archive(
+                repo_id="nyanko-devs/danbooru2026",
+                tar_rel="original/data-0431.tar",
+                bucket=431,
+                wanted_map={pids_sorted[119]: wanted[pids_sorted[119]]},
+                source_name="danbooru2026",
+                pool="base",
+                cfg=cfg,
+                min_short_side=512,
+                max_text_len_512=64,
+                max_text_len_1024=128,
+                tok_counter=lambda s: len(s.split()),
+                seed=42,
+                defer_decode=True,
+                start_offset=start_at,
+            )
+        )
+        assert opened_offsets == [start_at, 0]
+        assert [int(s.orig_id) for s in streamed_http_fb] == [pids_sorted[119]]
+    finally:
+        src_mod.open_hf_resumable_stream = orig_open
+
+    # 4) End-to-end orchestrator persists crash-safe archive_cursors on shard commit and prunes
+    #    on archive completion (never advancing past an uncommitted in-flight sample).
+    cfg_e2e = load_config(ROOT / "config_server_10m.yaml")
+    cfg_e2e.env.state_dir = tmp_path / "cursor_e2e_state"
+    cfg_e2e.env.state_dir.mkdir(parents=True, exist_ok=True)
+    cfg_e2e.runtime.batch_size_512 = 2
+    cfg_e2e.runtime.max_buffered_rgb_items = 8
+    cfg_e2e.runtime.prefetch_queue_size = 8
+    cfg_e2e.runtime.decode_workers = 1
+    cfg_e2e.runtime.upload_workers = 1
+    cfg_e2e.runtime.shard_min_mb = 1
+    cfg_e2e.runtime.shard_target_mb = 1
+    cfg_e2e.runtime.shard_max_mb = 2
+    cfg_e2e.runtime.gpu_pacing_enabled = False
+    FrozenDinoPCA(
+        mean=torch.zeros(384, dtype=torch.float32),
+        components=torch.eye(64, 384, dtype=torch.float32),
+        explained_variance_ratio=torch.full((64,), 1.0 / 64.0, dtype=torch.float32),
+        d_in=384,
+        d_out=64,
+        n_images=100,
+        n_patches=6400,
+        model_id="test/dino",
+    ).save(cfg_e2e.pca_path)
+
+    class _DummyEnc:
+        device = "cpu"
+
+        def effective_batch_size(self, _res: int) -> int:
+            return 2
+
+        def encode_batch(self, rgb_batch_u8: np.ndarray, **_kw: Any) -> list[EncodedBatchItem]:
+            return [
+                EncodedBatchItem(
+                    latent=quantize_fp8_e4m3fn(torch.zeros(32, 64, 64)),
+                    dino_pca=quantize_fp8_e4m3fn(torch.zeros(32, 32, 64)),
+                    text_emb=quantize_fp8_e4m3fn(torch.zeros(16, 1024)),
+                    caption_len=16,
+                )
+                for _ in range(int(rgb_batch_u8.shape[0]))
+            ]
+
+        def peak_vram_gb(self) -> float:
+            return 0.0
+
+    # Stream 10 samples from one partial archive (never calling on_archive_finished):
+    # shard commit must persist a positive safe byte cursor in state.db.
+    samples_e2e = [
+        RawStreamSample(
+            sample_uid=f"base:danbooru2026:{1000 * i + 431}",
+            orig_id=str(1000 * i + 431),
+            source="danbooru2026",
+            pool="base",
+            raw_bytes=jpg_data,
+            width=512,
+            height=512,
+            rating="g",
+            year=2025,
+            quality_tag="",
+            original_caption="1girl",
+            formatted_caption_512="1girl",
+            archive_name="original/data-0431.tar",
+            archive_offset=i * 32_768,
+            archive_next_offset=(i + 1) * 32_768,
+        )
+        for i in range(10)
+    ]
+    run_streaming_pipeline(
+        cfg=cfg_e2e,
+        pool="base",
+        local_only=True,
+        sync_state=False,
+        flush_tail_on_shutdown=True,
+        encoder_override=_DummyEnc(),
+        stream_override=iter(samples_e2e),
+    )
+    with PipelineStateDB(cfg_e2e.state_db_path) as db_chk:
+        cursors = db_chk.get_archive_cursors("base", "danbooru2026")
+        assert cursors.get("original/data-0431.tar") == 10 * 32_768
+
+
+def test_parallel_range_http_stream_order_auth_redirect_and_errors() -> None:
+    """Verify ParallelRangeHTTPStream ordering, CDN auth stripping, 403 URL refresh, and errors."""
+    import random as _rnd
+
+    from fp8_pipeline import sources as src_mod
+
+    cfg = load_config(ROOT / "config_server_10m.yaml")
+    assert cfg.http_stream.parallel_range_workers == 3
+    assert cfg.http_stream.range_chunk_bytes == 524_288
+    assert cfg.http_stream.socket_rcvbuf_bytes == 49_152
+
+    # Build a synthetic ~500 KB tar so 64 KB chunks span ~8 parallel Range fetches.
+    tar_bio = io.BytesIO()
+    offsets: list[int] = []
+    with tarfile.open(fileobj=tar_bio, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for i in range(12):
+            body = bytes([(i * 31 + j) % 251 for j in range(40_960)])
+            info = tarfile.TarInfo(name=f"{1000 + i}.bin")
+            info.size = len(body)
+            offsets.append(tar_bio.tell())
+            tf.addfile(info, io.BytesIO(body))
+    tar_bytes = tar_bio.getvalue()
+    total_sz = len(tar_bytes)
+
+    class _FakeResp:
+        def __init__(
+            self,
+            status_code: int,
+            data: bytes,
+            headers: dict[str, str],
+            url: str,
+        ) -> None:
+            self.status_code = status_code
+            self._data = data
+            self.headers = headers
+            self.url = url
+
+        def iter_content(self, chunk_size: int = 65_536) -> Any:
+            for pos in range(0, len(self._data), chunk_size):
+                yield self._data[pos : pos + chunk_size]
+
+        def close(self) -> None:
+            return None
+
+    lock = threading.Lock()
+    cdn_auth_leaks: list[str] = []
+    resolve_calls = [0]
+    injected_403 = [False]
+    injected_503 = [False]
+    rng = _rnd.Random(7)
+
+    def _resolve_url() -> str:
+        with lock:
+            resolve_calls[0] += 1
+            gen = resolve_calls[0]
+        return f"https://huggingface.co/datasets/org/repo/resolve/main/a.tar?gen={gen}"
+
+    class _MockSession:
+        def get(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            stream: bool = True,
+            timeout: Any = None,
+            allow_redirects: bool = True,
+        ) -> _FakeResp:
+            hdrs = headers or {}
+            rng_hdr = hdrs.get("Range", "")
+            assert rng_hdr.startswith("bytes=")
+            s_str, e_str = rng_hdr.split("=", 1)[1].split("-", 1)
+            start = int(s_str)
+            end = min(total_sz - 1, int(e_str))
+
+            # Cross-host CDN requests must NEVER receive the HF Authorization header.
+            if "cdn.hf.co" in url:
+                if any(k.lower() == "authorization" for k in hdrs):
+                    with lock:
+                        cdn_auth_leaks.append(url)
+                with lock:
+                    if not injected_403[0] and start >= 65_536 * 2:
+                        injected_403[0] = True
+                        return _FakeResp(403, b"", {}, url)
+                    if not injected_503[0] and start >= 65_536 * 3:
+                        injected_503[0] = True
+                        return _FakeResp(503, b"", {"Retry-After": "0"}, url)
+
+            # Induce out-of-order completion across workers.
+            time.sleep(rng.uniform(0.0, 0.015))
+            chunk = tar_bytes[start : end + 1]
+            final_u = (
+                "https://us.aws.cdn.hf.co/signed/a.tar?sig=fresh"
+                if "huggingface.co" in url
+                else url
+            )
+            return _FakeResp(
+                206,
+                chunk,
+                {
+                    "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{total_sz}",
+                    "ETag": '"etag-v1"',
+                },
+                final_u,
+            )
+
+        def close(self) -> None:
+            return None
+
+    # 1) Full parallel tar stream from byte 0 with redirect auth stripping + 403/503 recovery.
+    with src_mod.ParallelRangeHTTPStream(
+        url_or_resolver=_resolve_url,
+        headers={"Authorization": "Bearer hf_secret"},
+        range_workers=3,
+        range_chunk_bytes=65_536,
+        max_retries=4,
+        backoff_base=0.0,
+        backoff_max=0.0,
+        sleep_fn=lambda _s: None,
+        session_factory=_MockSession,  # type: ignore[arg-type]
+    ) as st:
+        names: list[str] = []
+        with tarfile.open(fileobj=st, mode="r|", bufsize=65_536) as tf:
+            for m in tf:
+                names.append(m.name)
+                f = tf.extractfile(m)
+                assert f is not None and len(f.read()) == 40_960
+        assert names == [f"{1000 + i}.bin" for i in range(12)]
+        assert st.pos == total_sz
+        assert st.retries_performed >= 2
+    assert cdn_auth_leaks == []
+    assert resolve_calls[0] >= 2  # initial resolve + refresh after 403
+
+    # 2) Resume from exact non-zero tar header offset.
+    resume_off = offsets[5]
+    with src_mod.ParallelRangeHTTPStream(
+        url_or_resolver=_resolve_url,
+        headers={"Authorization": "Bearer hf_secret"},
+        start_offset=resume_off,
+        range_workers=3,
+        range_chunk_bytes=65_536,
+        max_retries=2,
+        backoff_base=0.0,
+        backoff_max=0.0,
+        sleep_fn=lambda _s: None,
+        session_factory=_MockSession,  # type: ignore[arg-type]
+    ) as st_res:
+        res_names: list[str] = []
+        with tarfile.open(fileobj=st_res, mode="r|", bufsize=65_536) as tf_res:
+            for m in tf_res:
+                res_names.append(m.name)
+        assert res_names == [f"{1000 + i}.bin" for i in range(5, 12)]
+
+    # 3) Server ignoring Range (200 OK): sequential fallback at offset 0, error at offset > 0.
+    class _NoRangeSession:
+        def get(self, url: str, **_kw: Any) -> _FakeResp:
+            return _FakeResp(200, tar_bytes, {"Content-Length": str(total_sz)}, url)
+
+        def close(self) -> None:
+            return None
+
+    with src_mod.ParallelRangeHTTPStream(
+        url_or_resolver="https://example.invalid/a.tar",
+        start_offset=0,
+        range_workers=3,
+        range_chunk_bytes=65_536,
+        session_factory=_NoRangeSession,  # type: ignore[arg-type]
+    ) as st_200:
+        assert st_200.read() == tar_bytes
+
+    with pytest.raises(src_mod._PermanentHTTPError):
+        with src_mod.ParallelRangeHTTPStream(
+            url_or_resolver="https://example.invalid/a.tar",
+            start_offset=resume_off,
+            range_workers=3,
+            range_chunk_bytes=65_536,
+            session_factory=_NoRangeSession,  # type: ignore[arg-type]
+        ) as st_200_bad:
+            st_200_bad.read(16)
+
+    # 4) Mid-stream ETag mismatch raises _PermanentHTTPError cleanly.
+    class _MutatingEtagSession:
+        def get(self, url: str, headers: dict[str, str] | None = None, **_kw: Any) -> _FakeResp:
+            rng_hdr = (headers or {}).get("Range", "bytes=0-65535")
+            s_str, e_str = rng_hdr.split("=", 1)[1].split("-", 1)
+            start = int(s_str)
+            end = min(total_sz - 1, int(e_str))
+            chunk = tar_bytes[start : end + 1]
+            etag = '"v1"' if start == 0 else '"v2-changed"'
+            return _FakeResp(
+                206,
+                chunk,
+                {
+                    "Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{total_sz}",
+                    "ETag": etag,
+                },
+                url,
+            )
+
+        def close(self) -> None:
+            return None
+
+    with pytest.raises(src_mod._PermanentHTTPError):
+        with src_mod.ParallelRangeHTTPStream(
+            url_or_resolver="https://example.invalid/a.tar",
+            range_workers=2,
+            range_chunk_bytes=65_536,
+            max_retries=1,
+            sleep_fn=lambda _s: None,
+            session_factory=_MutatingEtagSession,  # type: ignore[arg-type]
+        ) as st_etag:
+            st_etag.read()
+
+    # 5) Server capping Range size below requested range_chunk_bytes (no gap or duplication).
+    class _CappedRangeSession:
+        def get(self, url: str, headers: dict[str, str] | None = None, **_kw: Any) -> _FakeResp:
+            rng_hdr = (headers or {}).get("Range", "bytes=0-65535")
+            s_str, e_str = rng_hdr.split("=", 1)[1].split("-", 1)
+            start = int(s_str)
+            end = min(total_sz - 1, int(e_str), start + 32_768 - 1)
+            chunk = tar_bytes[start : end + 1]
+            return _FakeResp(
+                206,
+                chunk,
+                {"Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{total_sz}"},
+                url,
+            )
+
+        def close(self) -> None:
+            return None
+
+    with src_mod.ParallelRangeHTTPStream(
+        url_or_resolver="https://example.invalid/a.tar",
+        range_workers=3,
+        range_chunk_bytes=65_536,
+        session_factory=_CappedRangeSession,  # type: ignore[arg-type]
+    ) as st_cap:
+        assert st_cap.read() == tar_bytes
+
+    # 6) 0-byte file at start_offset=0 (416 bytes */0) returns clean EOF; truncated 200 raises.
+    class _ZeroByteSession:
+        def get(self, url: str, **_kw: Any) -> _FakeResp:
+            return _FakeResp(416, b"", {"Content-Range": "bytes */0"}, url)
+
+        def close(self) -> None:
+            return None
+
+    with src_mod.ParallelRangeHTTPStream(
+        url_or_resolver="https://example.invalid/empty.tar",
+        start_offset=0,
+        range_workers=2,
+        range_chunk_bytes=65_536,
+        session_factory=_ZeroByteSession,  # type: ignore[arg-type]
+    ) as st_zero:
+        assert st_zero.read() == b""
+
+    import requests
+
+    class _Truncated200Session:
+        def get(self, url: str, **_kw: Any) -> _FakeResp:
+            return _FakeResp(200, tar_bytes[:1024], {"Content-Length": str(total_sz)}, url)
+
+        def close(self) -> None:
+            return None
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        with src_mod.ParallelRangeHTTPStream(
+            url_or_resolver="https://example.invalid/trunc.tar",
+            start_offset=0,
+            range_workers=2,
+            range_chunk_bytes=65_536,
+            session_factory=_Truncated200Session,  # type: ignore[arg-type]
+        ) as st_trunc:
+            st_trunc.read()
+
+    # 7) open_hf_resumable_stream dispatches cleanly based on parallel_range_workers.
+    st_par = src_mod.open_hf_resumable_stream(
+        "nyanko-devs/danbooru2026", "original/data-0001.tar", None, cfg.http_stream
+    )
+    assert isinstance(st_par, src_mod.ParallelRangeHTTPStream)
+    st_par.close()
+    import copy as _copy
+
+    single_cfg = _copy.copy(cfg.http_stream)
+    single_cfg.parallel_range_workers = 1
+    st_seq = src_mod.open_hf_resumable_stream(
+        "nyanko-devs/danbooru2026", "original/data-0001.tar", None, single_cfg
+    )
+    assert isinstance(st_seq, src_mod.ResumableHTTPStream)
+    st_seq.close()

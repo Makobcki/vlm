@@ -34,7 +34,8 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     u32 = f32.view(np.uint32)
     rounding_bias = ((u32 >> 16) & np.uint32(1)) + np.uint32(0x7FFF)
-    return ((u32 + rounding_bias) >> 16).astype(np.uint16)
+    out = ((u32 + rounding_bias) >> 16).astype(np.uint16)
+    return np.where(np.isnan(f32), np.uint16(0x7FC0), out)
 
 
 def bf16_u16_to_f32(arr: np.ndarray) -> np.ndarray:
@@ -149,8 +150,28 @@ def _pack_shard_header(spec: ShardSpec) -> bytes:
     )
 
 
+def _validate_shard_spec(spec: ShardSpec) -> None:
+    """Validate ShardSpec dimensions before writing a .uditshard file."""
+    if spec.num_samples < 0:
+        raise ValueError(f"num_samples must be >= 0, got {spec.num_samples}")
+    if spec.latent_c <= 0 or spec.text_len <= 0 or spec.d_txt <= 0:
+        raise ValueError(
+            f"latent_c, text_len, and d_txt must be > 0, got "
+            f"({spec.latent_c}, {spec.text_len}, {spec.d_txt})"
+        )
+    if spec.height <= 0 or spec.width <= 0 or spec.height % 16 != 0 or spec.width % 16 != 0:
+        raise ValueError(
+            f"height and width must be positive multiples of 16, got ({spec.height}, {spec.width})"
+        )
+    if spec.d_dino < 0 or spec.d_teacher < 0:
+        raise ValueError(
+            f"d_dino and d_teacher must be >= 0, got ({spec.d_dino}, {spec.d_teacher})"
+        )
+
+
 def write_synthetic_shard(path: str | Path, spec: ShardSpec, seed: int = 1234) -> Path:
     """Write a deterministic synthetic .uditshard binary readable by C++ ShardDatasetReader."""
+    _validate_shard_spec(spec)
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
@@ -563,6 +584,10 @@ def build_from_parquet(
     Processes chunks sequentially and keeps only one encoder on GPU per pass so both peak
     host RAM and peak VRAM remain flat regardless of dataset size.
     """
+    if resolution <= 0 or resolution % 32 != 0:
+        raise ValueError(f"resolution must be a positive multiple of 32, got {resolution}")
+    if max_text_len <= 0:
+        raise ValueError(f"max_text_len must be > 0, got {max_text_len}")
     bundle, torch = _load_encoder_bundle(
         vae_id=vae_id,
         vae_subfolder=vae_subfolder,
@@ -638,6 +663,10 @@ def build_from_manifest(
     Opens each image file once, applies aspect-preserving center-crop + Lanczos resize,
     and runs batched sequential GPU encoding (one encoder resident on GPU at a time).
     """
+    if base_res <= 0 or base_res % 32 != 0:
+        raise ValueError(f"base_res must be a positive multiple of 32, got {base_res}")
+    if max_text_len <= 0:
+        raise ValueError(f"max_text_len must be > 0, got {max_text_len}")
     bundle, torch = _load_encoder_bundle(
         vae_id=vae_id,
         vae_subfolder=vae_subfolder,
@@ -682,12 +711,12 @@ def build_from_manifest(
         if hw not in bucket_files:
             shard_path = output_dir / f"shard_{bh}x{bw}.uditshard"
             fh = shard_path.open("wb")
-            fh.write(
-                _pack_shard_header(ShardSpec(0, 32, bh, bw, max_text_len, enc.d_txt, enc.d_dino, 0))
-            )
             bucket_files[hw] = fh
             bucket_paths[hw] = shard_path
             bucket_counts[hw] = 0
+            fh.write(
+                _pack_shard_header(ShardSpec(0, 32, bh, bw, max_text_len, enc.d_txt, enc.d_dino, 0))
+            )
 
         _write_encoded_chunk(bucket_files[hw], latents_u16, txt_u16, masks_u8, dino_u16)
         n_flushed = int(latents_u16.shape[0])

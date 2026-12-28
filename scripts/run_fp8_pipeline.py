@@ -53,18 +53,18 @@ def main() -> int:
     )
     parser.add_argument(
         "--sync-state",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Force pull of remote state.db / dino_pca.pt before start and push atomic "
-            "state.db backups periodically and on exit (overrides state_sync.enabled)."
+            "Enable or disable remote state.db / dino_pca.pt sync before start and on exit "
+            "(overrides state_sync.enabled)."
         ),
     )
     parser.add_argument(
         "--flush-tail-on-shutdown",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Flush partial tail buffer as a mini-shard on Ctrl+C / SIGTERM.",
+        help="Flush or discard partial tail buffer as a mini-shard on Ctrl+C / SIGTERM.",
     )
     parser.add_argument(
         "--device",
@@ -82,6 +82,10 @@ def main() -> int:
         help="Skip `rclone rcat` uploads completely (for local benchmarking/tests).",
     )
     args = parser.parse_args()
+    if args.max_samples is not None and args.max_samples <= 0:
+        parser.error("--max-samples must be a positive integer (> 0).")
+    if args.synthetic_samples is not None and args.synthetic_samples <= 0:
+        parser.error("--synthetic-samples must be a positive integer (> 0).")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -119,8 +123,8 @@ def main() -> int:
                         cfg.runtime.vram_ceiling_gb,
                         cfg.runtime.batch_size_512,
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.debug("Skipping GPU config compatibility check (%s).", exc)
     try:
         summary = run_streaming_pipeline(
             cfg=cfg,

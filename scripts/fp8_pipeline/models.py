@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import gc
 import io
 import json
 import logging
 import math
 import os
+import threading
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +24,7 @@ from PIL import Image
 
 from .bucketing import smart_crop_resize
 from .config import PipelineConfig
+from .device import resolve_accelerator, xla_sync
 
 logger = logging.getLogger(__name__)
 
@@ -55,32 +60,92 @@ class ModelsManifest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelsManifest:
-        """Deserialize manifest from a JSON dict."""
+        """Deserialize and validate manifest from a JSON dict."""
+        if not isinstance(data, dict):
+            raise ValueError(f"Models manifest must be a JSON object, got {type(data).__name__}.")
+        required_roles = ("flux2_vae", "text_encoder", "dino")
+        missing_roles = [r for r in required_roles if r not in data]
+        if missing_roles:
+            raise ValueError(f"Models manifest missing required role(s): {missing_roles}.")
+
+        allowed_fields = {f.name for f in fields(ResolvedModel)}
+        required_str_fields = ("role", "repo_id", "revision", "local_dir")
+        parsed: dict[str, ResolvedModel] = {}
+        for role in required_roles:
+            entry = data[role]
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"Models manifest entry '{role}' must be an object, got {type(entry).__name__}."
+                )
+            missing_fields = [k for k in required_str_fields if k not in entry]
+            if missing_fields:
+                raise ValueError(
+                    f"Models manifest entry '{role}' missing required field(s): {missing_fields}."
+                )
+            unknown_fields = [k for k in entry if k not in allowed_fields]
+            if unknown_fields:
+                raise ValueError(
+                    f"Models manifest entry '{role}' has unexpected field(s): {unknown_fields}."
+                )
+            for key in required_str_fields:
+                val = entry[key]
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(
+                        f"Models manifest entry '{role}.{key}' must be a non-empty string."
+                    )
+            for opt_str in ("subfolder", "timm_model_name"):
+                if (
+                    opt_str in entry
+                    and entry[opt_str] is not None
+                    and not isinstance(entry[opt_str], str)
+                ):
+                    raise ValueError(
+                        f"Models manifest entry '{role}.{opt_str}' must be a string or null."
+                    )
+            if "gated" in entry and not isinstance(entry["gated"], bool):
+                raise ValueError(f"Models manifest entry '{role}.gated' must be a boolean.")
+            parsed[role] = ResolvedModel(
+                role=entry["role"],
+                repo_id=entry["repo_id"],
+                revision=entry["revision"],
+                subfolder=entry.get("subfolder"),
+                local_dir=entry["local_dir"],
+                timm_model_name=entry.get("timm_model_name"),
+                gated=bool(entry.get("gated", False)),
+            )
+
         return cls(
-            flux2_vae=ResolvedModel(**data["flux2_vae"]),
-            text_encoder=ResolvedModel(**data["text_encoder"]),
-            dino=ResolvedModel(**data["dino"]),
+            flux2_vae=parsed["flux2_vae"],
+            text_encoder=parsed["text_encoder"],
+            dino=parsed["dino"],
         )
 
     def save(self, path: str | Path) -> Path:
-        """Save manifest atomically to disk."""
+        """Save manifest atomically to disk using a PID-scoped temp file."""
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        tmp.replace(out)
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+            os.replace(tmp, out)
+        finally:
+            tmp.unlink(missing_ok=True)
         return out
 
     @classmethod
     def load(cls, path: str | Path) -> ModelsManifest:
-        """Load manifest from disk."""
+        """Load and schema-validate manifest from disk."""
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(
                 f"Models manifest not found at {p}. "
                 "Run `uv run python scripts/setup_models.py` first."
             )
-        return cls.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in models manifest {p}: {exc}") from exc
+        return cls.from_dict(data)
 
 
 def _repo_has_required_files(
@@ -88,11 +153,22 @@ def _repo_has_required_files(
     subfolder: str | None,
     required_files: list[str],
 ) -> bool:
-    """Return True if all required files exist under optional subfolder."""
+    """Return True if all required files (exact names or glob patterns) exist under subfolder."""
     sibling_set = set(siblings)
     prefix = f"{subfolder.strip('/')}/" if subfolder else ""
     for req in required_files:
-        if f"{prefix}{req}" not in sibling_set:
+        if any(ch in req for ch in "*?["):
+            matched = False
+            for s in siblings:
+                if not s.startswith(prefix):
+                    continue
+                rel = s[len(prefix) :]
+                if "/" not in rel and fnmatch.fnmatch(rel, req):
+                    matched = True
+                    break
+            if not matched:
+                return False
+        elif f"{prefix}{req}" not in sibling_set:
             return False
     return True
 
@@ -129,7 +205,7 @@ def _check_repo_accessible(
     return True, str(info.sha or "main"), gated, siblings
 
 
-def _discover_candidate_repo(
+def _iter_candidate_repos(
     api: HfApi,
     role: str,
     primary_repo: str,
@@ -138,8 +214,8 @@ def _discover_candidate_repo(
     token: str | None,
     subfolder: str | None = None,
     required_files: list[str] | None = None,
-) -> tuple[str, str, str | None, bool]:
-    """Find the first accessible HF model repo (primary -> fallbacks -> Hub search)."""
+) -> Iterator[tuple[str, str, str | None, bool]]:
+    """Yield accessible HF model repos in priority order (primary -> fallbacks -> Hub search)."""
     candidates = [primary_repo, *fallback_repos]
     seen: set[str] = set()
 
@@ -155,7 +231,7 @@ def _discover_candidate_repo(
             if subfolder and required_files:
                 if not _repo_has_required_files(siblings, subfolder, required_files):
                     resolved_sub = None
-            return repo_id, sha, resolved_sub, gated
+            yield repo_id, sha, resolved_sub, gated
 
     logger.info("Searching Hugging Face Hub for open fallback for %s (%s)...", role, search_query)
     for model in api.list_models(search=search_query, sort="downloads", direction=-1, limit=25):
@@ -172,9 +248,91 @@ def _discover_candidate_repo(
                 if not _repo_has_required_files(siblings, subfolder, required_files):
                     resolved_sub = None
             logger.info("Selected Hub fallback %s for %s", repo_id, role)
-            return repo_id, sha, resolved_sub, gated
+            yield repo_id, sha, resolved_sub, gated
 
+
+def _discover_candidate_repo(
+    api: HfApi,
+    role: str,
+    primary_repo: str,
+    fallback_repos: list[str],
+    search_query: str,
+    token: str | None,
+    subfolder: str | None = None,
+    required_files: list[str] | None = None,
+) -> tuple[str, str, str | None, bool]:
+    """Find the first accessible HF model repo (primary -> fallbacks -> Hub search)."""
+    for candidate in _iter_candidate_repos(
+        api=api,
+        role=role,
+        primary_repo=primary_repo,
+        fallback_repos=fallback_repos,
+        search_query=search_query,
+        token=token,
+        subfolder=subfolder,
+        required_files=required_files,
+    ):
+        return candidate
     raise RuntimeError(f"Could not find an accessible Hugging Face repository for role '{role}'.")
+
+
+def _resolve_and_download_role(
+    *,
+    api: HfApi,
+    role: str,
+    primary_repo: str,
+    fallback_repos: list[str],
+    search_query: str,
+    token: str | None,
+    download: bool,
+    dl_workers: int,
+    allow_patterns_fn: Callable[[str | None], list[str]],
+    subfolder: str | None = None,
+    required_files: list[str] | None = None,
+    timm_model_name: str | None = None,
+) -> ResolvedModel:
+    """Resolve and optionally download a model role, falling back on gated/missing repos."""
+    for repo_id, sha, resolved_sub, gated in _iter_candidate_repos(
+        api=api,
+        role=role,
+        primary_repo=primary_repo,
+        fallback_repos=fallback_repos,
+        search_query=search_query,
+        token=token,
+        subfolder=subfolder,
+        required_files=required_files,
+    ):
+        local_dir = repo_id
+        if download:
+            try:
+                local_dir = snapshot_download(
+                    repo_id=repo_id,
+                    revision=sha,
+                    allow_patterns=allow_patterns_fn(resolved_sub),
+                    token=token,
+                    max_workers=dl_workers,
+                )
+            except (GatedRepoError, RepositoryNotFoundError) as exc:
+                logger.warning(
+                    "Snapshot download failed for %s (%s): %s; trying next candidate.",
+                    role,
+                    repo_id,
+                    exc,
+                )
+                continue
+        return ResolvedModel(
+            role=role,
+            repo_id=repo_id,
+            revision=sha,
+            subfolder=resolved_sub,
+            local_dir=str(local_dir),
+            timm_model_name=timm_model_name,
+            gated=gated,
+        )
+
+    raise RuntimeError(
+        f"Could not find an accessible and downloadable Hugging Face repository for role '{role}'."
+    )
 
 
 def setup_and_cache_models(
@@ -184,19 +342,21 @@ def setup_and_cache_models(
 ) -> ModelsManifest:
     """Discover, verify, and cache FLUX.2 VAE, Qwen3.5-0.8B, and DINOv3-Small in parallel."""
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-    models_cfg = cfg.raw.get("models", {})
+    models_cfg = cfg.raw.get("models") or {}
     dl_workers = max(1, int(max_download_workers))
 
     def _resolve_and_download_vae() -> ResolvedModel:
         api = HfApi(token=cfg.env.hf_token)
-        vae_cfg = models_cfg.get("flux2_vae", {})
-        vae_repo, vae_sha, vae_sub, vae_gated = _discover_candidate_repo(
+        vae_cfg = models_cfg.get("flux2_vae") or {}
+        return _resolve_and_download_role(
             api=api,
             role="flux2_vae",
             primary_repo=str(vae_cfg.get("primary_repo", "black-forest-labs/FLUX.2-klein-4B")),
             fallback_repos=list(vae_cfg.get("fallback_repos", ["Comfy-Org/Flux-2-Klein-4B"])),
             search_query=str(vae_cfg.get("search_query", "AutoencoderKLFlux2")),
             token=cfg.env.hf_token,
+            download=download,
+            dl_workers=dl_workers,
             subfolder=vae_cfg.get("subfolder", "vae"),
             required_files=list(
                 vae_cfg.get(
@@ -204,70 +364,39 @@ def setup_and_cache_models(
                     ["config.json", "diffusion_pytorch_model.safetensors"],
                 )
             ),
-        )
-        vae_local = vae_repo
-        if download:
-            allow_patterns = [f"{vae_sub}/*"] if vae_sub else ["config.json", "*.safetensors"]
-            vae_local = snapshot_download(
-                repo_id=vae_repo,
-                revision=vae_sha,
-                allow_patterns=allow_patterns,
-                token=cfg.env.hf_token,
-                max_workers=dl_workers,
-            )
-        return ResolvedModel(
-            role="flux2_vae",
-            repo_id=vae_repo,
-            revision=vae_sha,
-            subfolder=vae_sub,
-            local_dir=str(vae_local),
-            gated=vae_gated,
+            allow_patterns_fn=lambda sub: [f"{sub}/*"] if sub else ["config.json", "*.safetensors"],
         )
 
     def _resolve_and_download_text() -> ResolvedModel:
         api = HfApi(token=cfg.env.hf_token)
-        txt_cfg = models_cfg.get("text_encoder", {})
-        txt_repo, txt_sha, _, txt_gated = _discover_candidate_repo(
+        txt_cfg = models_cfg.get("text_encoder") or {}
+        return _resolve_and_download_role(
             api=api,
             role="text_encoder",
             primary_repo=str(txt_cfg.get("primary_repo", "Qwen/Qwen3.5-0.8B")),
             fallback_repos=list(txt_cfg.get("fallback_repos", ["Qwen/Qwen3.5-0.8B-Base"])),
             search_query=str(txt_cfg.get("search_query", "Qwen3.5-0.8B")),
             token=cfg.env.hf_token,
+            download=download,
+            dl_workers=dl_workers,
             subfolder=None,
-            required_files=["config.json", "tokenizer.json"],
-        )
-        txt_local = txt_repo
-        if download:
-            txt_local = snapshot_download(
-                repo_id=txt_repo,
-                revision=txt_sha,
-                allow_patterns=[
-                    "config.json",
-                    "tokenizer*",
-                    "vocab*",
-                    "merges.txt",
-                    "chat_template*",
-                    "special_tokens_map.json",
-                    "*.safetensors",
-                    "*.safetensors.index.json",
-                ],
-                token=cfg.env.hf_token,
-                max_workers=dl_workers,
-            )
-        return ResolvedModel(
-            role="text_encoder",
-            repo_id=txt_repo,
-            revision=txt_sha,
-            subfolder=None,
-            local_dir=str(txt_local),
-            gated=txt_gated,
+            required_files=["config.json", "tokenizer.json", "*.safetensors"],
+            allow_patterns_fn=lambda _sub: [
+                "config.json",
+                "tokenizer*",
+                "vocab*",
+                "merges.txt",
+                "chat_template*",
+                "special_tokens_map.json",
+                "*.safetensors",
+                "*.safetensors.index.json",
+            ],
         )
 
     def _resolve_and_download_dino() -> ResolvedModel:
         api = HfApi(token=cfg.env.hf_token)
-        dino_cfg = models_cfg.get("dino", {})
-        dino_repo, dino_sha, _, dino_gated = _discover_candidate_repo(
+        dino_cfg = models_cfg.get("dino") or {}
+        return _resolve_and_download_role(
             api=api,
             role="dino",
             primary_repo=str(
@@ -278,28 +407,18 @@ def setup_and_cache_models(
             ),
             search_query=str(dino_cfg.get("search_query", "vit_small_patch16_dinov3")),
             token=cfg.env.hf_token,
+            download=download,
+            dl_workers=dl_workers,
             subfolder=None,
             required_files=["config.json", "model.safetensors"],
-        )
-        dino_local = dino_repo
-        if download:
-            dino_local = snapshot_download(
-                repo_id=dino_repo,
-                revision=dino_sha,
-                allow_patterns=["config.json", "model.safetensors", "preprocessor_config.json"],
-                token=cfg.env.hf_token,
-                max_workers=dl_workers,
-            )
-        return ResolvedModel(
-            role="dino",
-            repo_id=dino_repo,
-            revision=dino_sha,
-            subfolder=None,
-            local_dir=str(dino_local),
             timm_model_name=str(
                 dino_cfg.get("timm_model_name", "vit_small_patch16_dinov3.lvd1689m")
             ),
-            gated=dino_gated,
+            allow_patterns_fn=lambda _sub: [
+                "config.json",
+                "model.safetensors",
+                "preprocessor_config.json",
+            ],
         )
 
     # Resolve & download all three repos concurrently to saturate high-speed links.
@@ -316,7 +435,8 @@ def setup_and_cache_models(
         text_encoder=resolved_txt,
         dino=resolved_dino,
     )
-    manifest.save(cfg.models_manifest_path)
+    if download:
+        manifest.save(cfg.models_manifest_path)
     return manifest
 
 
@@ -325,6 +445,7 @@ def load_real_verification_images(
     num_images: int = 16,
     resolution: int = 512,
     parquet_path: Path | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[np.ndarray, str]:
     """Load `num_images` real RGB images [N, H, W, 3] for FLUX.2 VAE `vae.bn` calibration checks.
 
@@ -333,6 +454,8 @@ def load_real_verification_images(
       2. Zero-disk HF HTTP stream from `BLIP3o/BLIP3o-Pretrain-JourneyDB` (16 real arts in RAM).
       3. Local `datasets/flickr8k/validation.parquet` if present in workspace.
     """
+    if num_images < 1:
+        raise ValueError(f"num_images must be >= 1, got {num_images}.")
     collected: list[np.ndarray] = []
 
     def _from_parquet(p: Path) -> list[np.ndarray]:
@@ -342,6 +465,8 @@ def load_real_verification_images(
         pf = pq.ParquetFile(p)
         for batch in pf.iter_batches(batch_size=64, columns=["image"]):
             for cell in batch.column("image").to_pylist():
+                if stop_event is not None and stop_event.is_set():
+                    return out
                 raw = cell["bytes"] if isinstance(cell, dict) else cell
                 if not raw:
                     continue
@@ -365,13 +490,16 @@ def load_real_verification_images(
                     return out
         return out
 
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Verification image loading cancelled.")
+
     if parquet_path is not None and parquet_path.is_file():
         collected = _from_parquet(parquet_path)
         if collected:
             return np.stack(collected, axis=0), f"parquet:{parquet_path}"
 
     # Stream real high-res illustrations directly via zero-disk HTTP Range stream
-    if cfg is not None:
+    if cfg is not None and not (stop_event is not None and stop_event.is_set()):
         try:
             from .sources import stream_hf_webdataset_tar_source
 
@@ -386,16 +514,27 @@ def load_real_verification_images(
                 max_text_len_1024=64,
                 seed=42,
             )
-            for sample in stream:
-                with Image.open(io.BytesIO(sample.raw_bytes)) as im:
-                    arr = smart_crop_resize(im.convert("RGB"), resolution, resolution)
-                    collected.append(arr)
-                if len(collected) >= num_images:
-                    return np.stack(collected, axis=0), "hf_stream:BLIP3o/BLIP3o-Pretrain-JourneyDB"
+            with contextlib.closing(stream):
+                for sample in stream:
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("Verification image loading cancelled.")
+                    with Image.open(io.BytesIO(sample.raw_bytes)) as im:
+                        arr = smart_crop_resize(im.convert("RGB"), resolution, resolution)
+                        collected.append(arr)
+                    if len(collected) >= num_images:
+                        return (
+                            np.stack(collected, axis=0),
+                            "hf_stream:BLIP3o/BLIP3o-Pretrain-JourneyDB",
+                        )
         except Exception as exc:
+            if stop_event is not None and stop_event.is_set():
+                raise
             logger.warning(
                 "HF real-image verification stream unavailable (%s); trying fallback.", exc
             )
+
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Verification image loading cancelled.")
 
     local_flickr = Path("datasets/flickr8k/validation.parquet")
     if local_flickr.is_file():
@@ -486,19 +625,21 @@ def verify_flux2_vae_bn_roundtrip(
             parquet_path=images_parquet,
         )
 
-    use_device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    accelerator = cfg.runtime.accelerator if cfg is not None else "auto"
+    backend, use_device = resolve_accelerator(requested_device=device, accelerator=accelerator)
     vae_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}
     if manifest.flux2_vae.subfolder:
         vae_kwargs["subfolder"] = manifest.flux2_vae.subfolder
-    vae = AutoencoderKLFlux2.from_pretrained(manifest.flux2_vae.local_dir, **vae_kwargs).eval()
-    vae.to(use_device)
 
+    vae: Any = None
     all_norm_latents: list[torch.Tensor] = []
     mse_sum = 0.0
     ch_drift_max = 0.0
     n_total = int(rgb_u8.shape[0])
 
     try:
+        vae = AutoencoderKLFlux2.from_pretrained(manifest.flux2_vae.local_dir, **vae_kwargs).eval()
+        vae.to(use_device)
         with torch.inference_mode():
             for start in range(0, n_total, 4):
                 batch_np = rgb_u8[start : start + 4]
@@ -510,6 +651,8 @@ def verify_flux2_vae_bn_roundtrip(
                 norm_lat = flux2_bn_normalize(raw_lat, vae)
                 denorm_lat = flux2_bn_denormalize(norm_lat, vae)
                 recon = vae.decode(denorm_lat.to(torch.bfloat16), return_dict=False)[0].float()
+                if backend == "xla":
+                    xla_sync()
 
                 all_norm_latents.append(norm_lat.cpu())
                 img_01 = (img + 1.0) * 0.5
@@ -538,7 +681,8 @@ def verify_flux2_vae_bn_roundtrip(
         assert_flux2_vae_health(stats)
         return stats
     finally:
-        del vae
+        if vae is not None:
+            del vae
         gc.collect()
-        if use_device == "cuda":
+        if backend == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()

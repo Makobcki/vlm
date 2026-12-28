@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import inspect
 import logging
 import multiprocessing as mp
 import os
@@ -59,11 +60,80 @@ class PendingGPUBatch:
     batch_size: int
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if `fn` accepts `kwarg` explicitly or via `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _pack_pretokenized_for_pipe(
+    pretokenized: dict[str, Any] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Pack `input_ids` + `attention_mask` into compact contiguous numpy arrays for Pipe IPC."""
+    if (
+        pretokenized is None
+        or "input_ids" not in pretokenized
+        or "attention_mask" not in pretokenized
+    ):
+        return None
+    raw_ids = pretokenized["input_ids"]
+    raw_mask = pretokenized["attention_mask"]
+    ids_np = raw_ids.detach().cpu().numpy() if hasattr(raw_ids, "detach") else np.asarray(raw_ids)
+    mask_np = (
+        raw_mask.detach().cpu().numpy() if hasattr(raw_mask, "detach") else np.asarray(raw_mask)
+    )
+    if ids_np.size == 0 or (int(ids_np.min()) >= 0 and int(ids_np.max()) <= 2_147_483_647):
+        ids_compact = np.ascontiguousarray(ids_np, dtype=np.int32)
+    else:
+        ids_compact = np.ascontiguousarray(ids_np, dtype=np.int64)
+    mask_compact = np.ascontiguousarray(mask_np.astype(np.uint8, copy=False))
+    return ids_compact, mask_compact
+
+
+def _unpack_pretokenized_from_pipe(
+    pretok_np: tuple[np.ndarray, np.ndarray] | None,
+) -> dict[str, Any] | None:
+    """Reconstruct `input_ids` + `attention_mask` long tensors from Pipe numpy arrays."""
+    if pretok_np is None:
+        return None
+    import torch
+
+    ids_np, mask_np = pretok_np
+    return {
+        "input_ids": torch.from_numpy(np.ascontiguousarray(ids_np)).to(torch.long),
+        "attention_mask": torch.from_numpy(np.ascontiguousarray(mask_np)).to(torch.long),
+    }
+
+
 def _resolve_factory(dotted: str) -> Any:
     """Import `module.path:attr` callable inside a spawned worker process."""
     mod_name, attr_name = dotted.split(":", 1)
     mod = importlib.import_module(mod_name)
     return getattr(mod, attr_name)
+
+
+def _open_shm_untracked(name: str) -> shared_memory.SharedMemory:
+    """Attach to an existing SharedMemory segment without registering it in resource_tracker.
+
+    The parent process owns creation and unlinking; unregistering in the child prevents Python's
+    resource_tracker from unlinking active segments or emitting leak warnings on child exit.
+    """
+    if sys.version_info >= (3, 13):
+        return shared_memory.SharedMemory(name=name, track=False)
+    shm = shared_memory.SharedMemory(name=name)
+    try:
+        from multiprocessing import resource_tracker
+
+        shm_rname = getattr(shm, "_name", f"/{shm.name}")
+        resource_tracker.unregister(shm_rname, "shared_memory")
+    except Exception:
+        pass
+    return shm
 
 
 def _pack_items_to_shm(
@@ -242,13 +312,14 @@ def _gpu_worker_main(
     encoder: Any | None = None
     cache_path_obj = Path(compile_cache_path) if compile_cache_path else None
     cache_saved_once = False
+    is_cuda = str(device).startswith("cuda")
 
     def _try_pin_shm(mv: memoryview) -> int | None:
         """Pin a SharedMemory buffer with CUDA (`cudaHostRegisterPortable`) for direct DMA."""
         try:
             import torch
 
-            if device != "cuda" or not torch.cuda.is_available():
+            if not is_cuda or not torch.cuda.is_available():
                 return None
             arr = np.ndarray((len(mv),), dtype=np.uint8, buffer=mv)
             ptr = int(arr.ctypes.data)
@@ -265,11 +336,17 @@ def _gpu_worker_main(
         return None
 
     try:
-        shm_in = shared_memory.SharedMemory(name=shm_in_name)
-        shm_out = shared_memory.SharedMemory(name=shm_out_name)
+        shm_in = _open_shm_untracked(shm_in_name)
+        shm_out = _open_shm_untracked(shm_out_name)
         in_mv = shm_in.buf
         out_mv = shm_out.buf
         assert in_mv is not None and out_mv is not None
+
+        if is_cuda:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.set_device(device)
 
         if cache_path_obj is not None and worker_encoder_factory is None:
             load_torch_compile_cache(cache_path_obj)
@@ -284,7 +361,7 @@ def _gpu_worker_main(
             encoder = UnifiedFP8Encoder(manifest=manifest, pca=pca, cfg=cfg, device=device)
 
         # Pin SharedMemory segments AFTER CUDA context init for direct H2D & D2H DMA.
-        if device == "cuda":
+        if is_cuda:
             in_ptr = _try_pin_shm(in_mv)
             if in_ptr is not None:
                 registered_ptrs.append(in_ptr)
@@ -310,6 +387,11 @@ def _gpu_worker_main(
             else int(cfg.runtime.batch_size_1024)
         )
         peak_gb = float(encoder.peak_vram_gb()) if hasattr(encoder, "peak_vram_gb") else 0.0
+        shm_accepts_pretok = hasattr(encoder, "encode_batch_into_shm") and _callable_accepts_kwarg(
+            encoder.encode_batch_into_shm, "pretokenized"
+        )
+        enc_accepts_pretok = _callable_accepts_kwarg(encoder.encode_batch, "pretokenized")
+        enc_accepts_stage_pause = _callable_accepts_kwarg(encoder.encode_batch, "stage_pause_fn")
         resp_conn.send(("READY", eff_512, eff_1024, peak_gb))
 
         while True:
@@ -317,14 +399,16 @@ def _gpu_worker_main(
             if msg is None or msg[0] == "CLOSE":
                 break
             if msg[0] == "SAVE_COMPILE_CACHE":
-                ok = (
-                    save_torch_compile_cache(cache_path_obj)
-                    if cache_path_obj is not None
-                    else False
-                )
-                if ok:
-                    cache_saved_once = True
-                resp_conn.send(("CACHE_SAVED", bool(ok)))
+                ok = False
+                try:
+                    if cache_path_obj is not None:
+                        ok = bool(save_torch_compile_cache(cache_path_obj))
+                    if ok:
+                        cache_saved_once = True
+                except Exception as exc:
+                    logger.warning("SAVE_COMPILE_CACHE failed in GPU worker: %s", exc)
+                    ok = False
+                resp_conn.send(("CACHE_SAVED", ok))
                 continue
             if msg[0] != "ENCODE":
                 raise ValueError(f"Unknown GPU worker message tag: {msg[0]!r}")
@@ -340,7 +424,10 @@ def _gpu_worker_main(
                 max_text_len,
                 encode_dino,
                 return_debug,
+                *extra_fields,
             ) = msg
+            pretok_np = extra_fields[0] if len(extra_fields) >= 1 else None
+            pace_budget_sec = float(extra_fields[1]) if len(extra_fields) >= 2 else 0.0
 
             in_slice_mv: memoryview | None = None
             out_slot_mv: memoryview | None = None
@@ -359,34 +446,74 @@ def _gpu_worker_main(
                         buffer=in_slice_mv,
                     )
 
+                pretok_tensors = (
+                    _unpack_pretokenized_from_pipe(pretok_np) if pretok_np is not None else None
+                )
+
                 out_base = slot_idx * out_slot_bytes
                 out_slot_mv = out_mv[out_base : out_base + out_slot_bytes]
                 direct_res: tuple[bool, list[tuple[Any, ...]]] | None = None
                 if (
                     not return_debug
+                    and pace_budget_sec <= 0.0
                     and shm_out_pinned
                     and hasattr(encoder, "encode_batch_into_shm")
                 ):
-                    direct_res = encoder.encode_batch_into_shm(
-                        rgb_batch_u8=rgb_arr,
-                        prompts=prompts,
-                        resolution_tier=resolution_tier,
-                        max_text_len=max_text_len,
-                        out_slot_mv=out_slot_mv,
-                        encode_dino=encode_dino,
-                        out_slot_pinned=True,
-                    )
+                    shm_kwargs: dict[str, Any] = {
+                        "rgb_batch_u8": rgb_arr,
+                        "prompts": prompts,
+                        "resolution_tier": resolution_tier,
+                        "max_text_len": max_text_len,
+                        "out_slot_mv": out_slot_mv,
+                        "encode_dino": encode_dino,
+                        "out_slot_pinned": True,
+                    }
+                    if shm_accepts_pretok and pretok_tensors is not None:
+                        shm_kwargs["pretokenized"] = pretok_tensors
+                    direct_res = encoder.encode_batch_into_shm(**shm_kwargs)
                 if direct_res is not None:
                     use_shm, metas = direct_res
                 else:
-                    items = encoder.encode_batch(
-                        rgb_batch_u8=rgb_arr,
-                        prompts=prompts,
-                        resolution_tier=resolution_tier,
-                        max_text_len=max_text_len,
-                        encode_dino=encode_dino,
-                        return_debug=return_debug,
-                    )
+                    enc_kwargs: dict[str, Any] = {
+                        "rgb_batch_u8": rgb_arr,
+                        "prompts": prompts,
+                        "resolution_tier": resolution_tier,
+                        "max_text_len": max_text_len,
+                        "encode_dino": encode_dino,
+                        "return_debug": return_debug,
+                    }
+                    if enc_accepts_pretok and pretok_tensors is not None:
+                        enc_kwargs["pretokenized"] = pretok_tensors
+                    if enc_accepts_stage_pause and pace_budget_sec > 0.0:
+                        eff_dino = (
+                            (True if resolution_tier == 512 else bool(cfg.runtime.save_dino_1024))
+                            if encode_dino is None
+                            else bool(encode_dino)
+                        )
+                        total_w = 20.1 + (2.0 if eff_dino else 0.0) + 6.0
+                        t_pace_0 = time.monotonic()
+                        cum_w = [0.0]
+
+                        def _worker_stage_pause(
+                            w: float,
+                            _tw: float = total_w,
+                            _b: float = pace_budget_sec,
+                            _t0: float = t_pace_0,
+                            _cw: list[float] = cum_w,
+                        ) -> None:
+                            _cw[0] += float(w)
+                            if is_cuda:
+                                import torch as _t
+
+                                if _t.cuda.is_available():
+                                    _t.cuda.current_stream(device).synchronize()
+                            target_t = _t0 + _b * min(1.0, _cw[0] / _tw)
+                            rem = target_t - time.monotonic()
+                            if rem > 0.0005:
+                                time.sleep(min(0.05, rem))
+
+                        enc_kwargs["stage_pause_fn"] = _worker_stage_pause
+                    items = encoder.encode_batch(**enc_kwargs)
                     use_shm, metas = _pack_items_to_shm(
                         items, out_slot_mv, return_debug=return_debug
                     )
@@ -419,9 +546,23 @@ def _gpu_worker_main(
             finally:
                 rgb_arr = None
                 if out_slot_mv is not None:
-                    out_slot_mv.release()
+                    try:
+                        out_slot_mv.release()
+                    except BufferError:
+                        gc.collect()
+                        try:
+                            out_slot_mv.release()
+                        except Exception:
+                            pass
                 if in_slice_mv is not None:
-                    in_slice_mv.release()
+                    try:
+                        in_slice_mv.release()
+                    except BufferError:
+                        gc.collect()
+                        try:
+                            in_slice_mv.release()
+                        except Exception:
+                            pass
     except BaseException as exc:
         try:
             resp_conn.send(
@@ -453,6 +594,14 @@ def _gpu_worker_main(
             resp_conn.send(("CLOSED", final_peak))
         except Exception:
             pass
+        if is_cuda:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
         if registered_ptrs:
             try:
                 import torch
@@ -534,6 +683,7 @@ class ProcessIsolatedFP8Encoder:
         self._next_req_id = 0
         self._free_slots: deque[int] = deque(range(self.max_in_flight))
         self._pending_results: dict[int, tuple[Any, ...]] = {}
+        self._unreceived_req_ids: set[int] = set()
 
         self._tokenizer_dir = manifest.text_encoder.local_dir if manifest is not None else None
         self._tokenizer_lock = threading.Lock()
@@ -613,16 +763,29 @@ class ProcessIsolatedFP8Encoder:
             self.close()
             raise
 
-    def _recv_response(self, timeout_sec: float | None = None) -> tuple[Any, ...]:
+    def _recv_response(
+        self,
+        timeout_sec: float | None = None,
+        *,
+        ignore_cache_saved: bool = False,
+    ) -> tuple[Any, ...]:
         """Receive next response from GPU worker while detecting unexpected worker exit."""
         assert self._resp_parent is not None
         deadline = None if timeout_sec is None else (time.monotonic() + float(timeout_sec))
         while True:
             if self._resp_parent.poll(0.5):
-                return tuple(self._resp_parent.recv())
+                msg = tuple(self._resp_parent.recv())
+                if ignore_cache_saved and msg and msg[0] == "CACHE_SAVED":
+                    logger.debug("Ignoring stray CACHE_SAVED reply from GPU worker.")
+                    continue
+                return msg
             if self._proc is not None and not self._proc.is_alive():
                 if self._resp_parent.poll(0.05):
-                    return tuple(self._resp_parent.recv())
+                    msg = tuple(self._resp_parent.recv())
+                    if ignore_cache_saved and msg and msg[0] == "CACHE_SAVED":
+                        logger.debug("Ignoring stray CACHE_SAVED reply from GPU worker.")
+                        continue
+                    return msg
                 raise RuntimeError(
                     f"Isolated GPU worker process exited unexpectedly "
                     f"(exitcode={self._proc.exitcode})."
@@ -663,24 +826,44 @@ class ProcessIsolatedFP8Encoder:
         )
 
     def save_compile_cache(self, timeout_sec: float = 60.0) -> bool:
-        """Ask the idle GPU worker to serialize TorchInductor cache artifacts to disk."""
+        """Ask the GPU worker to serialize TorchInductor cache artifacts to disk."""
         if self._closed or self._compile_cache_path is None:
             return False
         self.wait_ready()
         assert self._req_parent is not None
         self._req_parent.send(("SAVE_COMPILE_CACHE",))
+        deadline = time.monotonic() + float(timeout_sec)
         while True:
-            msg = self._recv_response(timeout_sec=timeout_sec)
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting {timeout_sec:.1f}s for GPU worker SAVE_COMPILE_CACHE reply."
+                )
+            remaining = max(0.05, deadline - now)
+            msg = self._recv_response(timeout_sec=remaining)
             if msg[0] == "CACHE_SAVED":
                 return bool(msg[1])
             if msg[0] == "RESULT":
-                self._pending_results[int(msg[1])] = msg
+                rid = int(msg[1])
+                self._unreceived_req_ids.discard(rid)
+                self._pending_results[rid] = msg
                 continue
             if msg[0] == "ERROR":
+                err_req_id = msg[1]
+                if err_req_id is not None:
+                    rid = int(err_req_id)
+                    self._unreceived_req_ids.discard(rid)
+                    self._pending_results[rid] = msg
+                    continue
                 _, _, exc_type, exc_msg, tb = msg
                 logger.warning("SAVE_COMPILE_CACHE error (%s: %s)\n%s", exc_type, exc_msg, tb)
                 return False
             return False
+
+    @property
+    def has_tokenizer(self) -> bool:
+        """Return True when a local tokenizer directory is available for `clone_tokenizer()`."""
+        return self._tokenizer_dir is not None
 
     def clone_tokenizer(self) -> Any:
         """Create an independent CPU tokenizer for `_PrefetchProducer` without touching CUDA."""
@@ -713,6 +896,8 @@ class ProcessIsolatedFP8Encoder:
         max_text_len: int,
         encode_dino: bool | None = None,
         return_debug: bool = False,
+        pretokenized: dict[str, Any] | None = None,
+        pace_budget_sec: float = 0.0,
     ) -> PendingGPUBatch:
         """Copy RGB batch into a free SharedMemory slot and dispatch asynchronously to GPU."""
         if self._closed:
@@ -734,40 +919,82 @@ class ProcessIsolatedFP8Encoder:
         rgb_contig = np.ascontiguousarray(rgb_batch_u8, dtype=np.uint8)
         nbytes = int(rgb_contig.nbytes)
         inline_rgb: np.ndarray | None = None
-        if b > 0:
-            if nbytes <= self._in_slot_bytes:
-                assert self._shm_in is not None and self._shm_in.buf is not None
-                base = slot_idx * self._in_slot_bytes
-                in_slice = self._shm_in.buf[base : base + nbytes]
-                try:
-                    dst = np.ndarray(
-                        shape=rgb_contig.shape,
-                        dtype=np.uint8,
-                        buffer=in_slice,
-                    )
-                    np.copyto(dst, rgb_contig)
-                    del dst
-                finally:
-                    in_slice.release()
-            else:
-                inline_rgb = rgb_contig
-
-        assert self._req_parent is not None
         try:
-            self._req_parent.send(
-                (
-                    "ENCODE",
-                    req_id,
-                    slot_idx,
-                    tuple(int(d) for d in rgb_contig.shape),
-                    inline_rgb,
-                    list(prompts),
-                    int(resolution_tier),
-                    int(max_text_len),
-                    encode_dino,
-                    bool(return_debug),
-                )
+            if b > 0:
+                if nbytes <= self._in_slot_bytes:
+                    assert self._shm_in is not None and self._shm_in.buf is not None
+                    base = slot_idx * self._in_slot_bytes
+                    in_slice = self._shm_in.buf[base : base + nbytes]
+                    dst: np.ndarray | None = None
+                    try:
+                        dst = np.ndarray(
+                            shape=rgb_contig.shape,
+                            dtype=np.uint8,
+                            buffer=in_slice,
+                        )
+                        np.copyto(dst, rgb_contig)
+                    finally:
+                        dst = None
+                        in_slice.release()
+                else:
+                    inline_rgb = rgb_contig
+
+            pretok_np = _pack_pretokenized_for_pipe(pretokenized) if b > 0 else None
+            pretok_bytes = (
+                int(pretok_np[0].nbytes) + int(pretok_np[1].nbytes) if pretok_np is not None else 0
             )
+            prompt_bytes = sum(len(p.encode("utf-8")) for p in prompts) if prompts else 0
+            est_req_bytes = prompt_bytes + pretok_bytes
+            if inline_rgb is not None or return_debug or est_req_bytes > 32768:
+                # Drain in-flight worker responses before sending large payloads over the pipe
+                # (or requesting large debug replies) to prevent bidirectional Pipe deadlock.
+                while self._unreceived_req_ids:
+                    msg = self._recv_response(ignore_cache_saved=True)
+                    if msg[0] == "CACHE_SAVED":
+                        continue
+                    if msg[0] == "RESULT":
+                        rid = int(msg[1])
+                        self._unreceived_req_ids.discard(rid)
+                        self._pending_results[rid] = msg
+                    elif msg[0] == "ERROR":
+                        err_req_id = msg[1]
+                        if err_req_id is not None:
+                            rid = int(err_req_id)
+                            self._unreceived_req_ids.discard(rid)
+                            self._pending_results[rid] = msg
+                        else:
+                            _, _, exc_type, exc_msg, tb = msg
+                            raise RuntimeError(
+                                f"Isolated GPU worker error ({exc_type}: {exc_msg})\n{tb}"
+                            )
+                    else:
+                        raise RuntimeError(f"Unexpected GPU worker reply: {msg[0]!r}")
+
+            assert self._req_parent is not None
+            try:
+                self._req_parent.send(
+                    (
+                        "ENCODE",
+                        req_id,
+                        slot_idx,
+                        tuple(int(d) for d in rgb_contig.shape),
+                        inline_rgb,
+                        list(prompts),
+                        int(resolution_tier),
+                        int(max_text_len),
+                        encode_dino,
+                        bool(return_debug),
+                        pretok_np,
+                        float(pace_budget_sec),
+                    )
+                )
+            except (BrokenPipeError, EOFError, OSError) as exc:
+                exitcode = self._proc.exitcode if self._proc is not None else None
+                raise RuntimeError(
+                    f"Isolated GPU worker pipe closed during submit_batch "
+                    f"(exitcode={exitcode}): {exc}"
+                ) from exc
+            self._unreceived_req_ids.add(req_id)
         except BaseException:
             self._free_slots.append(slot_idx)
             raise
@@ -775,10 +1002,21 @@ class ProcessIsolatedFP8Encoder:
 
     def collect_batch(self, pending: PendingGPUBatch) -> list[EncodedBatchItem]:
         """Wait for a submitted batch, unpack outputs from SharedMemory, and release its slot."""
+        slot_safe_to_release = False
         try:
             while pending.req_id not in self._pending_results:
-                msg = self._recv_response()
+                msg = self._recv_response(ignore_cache_saved=True)
+                if msg[0] == "CACHE_SAVED":
+                    continue
                 if msg[0] == "ERROR":
+                    err_req_id = msg[1]
+                    if err_req_id is not None:
+                        rid = int(err_req_id)
+                        self._unreceived_req_ids.discard(rid)
+                        if rid != pending.req_id:
+                            self._pending_results[rid] = msg
+                            continue
+                        slot_safe_to_release = True
                     _, err_req_id, exc_type, exc_msg, tb = msg
                     raise RuntimeError(
                         f"Isolated GPU worker error on req={err_req_id} "
@@ -786,9 +1024,17 @@ class ProcessIsolatedFP8Encoder:
                     )
                 if msg[0] != "RESULT":
                     raise RuntimeError(f"Unexpected GPU worker reply: {msg[0]!r}")
-                self._pending_results[int(msg[1])] = msg
+                rid = int(msg[1])
+                self._unreceived_req_ids.discard(rid)
+                self._pending_results[rid] = msg
 
             msg = self._pending_results.pop(pending.req_id)
+            slot_safe_to_release = True
+            if msg[0] == "ERROR":
+                _, err_req_id, exc_type, exc_msg, tb = msg
+                raise RuntimeError(
+                    f"Isolated GPU worker error on req={err_req_id} ({exc_type}: {exc_msg})\n{tb}"
+                )
             _, _, slot_idx, use_shm, metas, eff_512, eff_1024, peak_gb = msg
             self._effective_bs_512 = int(eff_512)
             self._effective_bs_1024 = int(eff_1024)
@@ -804,7 +1050,8 @@ class ProcessIsolatedFP8Encoder:
             finally:
                 out_slot_mv.release()
         finally:
-            self._free_slots.append(pending.slot_idx)
+            if slot_safe_to_release:
+                self._free_slots.append(pending.slot_idx)
 
     def encode_batch(
         self,
@@ -814,6 +1061,7 @@ class ProcessIsolatedFP8Encoder:
         max_text_len: int,
         encode_dino: bool | None = None,
         return_debug: bool = False,
+        pretokenized: dict[str, Any] | None = None,
     ) -> list[EncodedBatchItem]:
         """Synchronous drop-in equivalent of `UnifiedFP8Encoder.encode_batch`."""
         if int(rgb_batch_u8.shape[0]) == 0:
@@ -825,6 +1073,7 @@ class ProcessIsolatedFP8Encoder:
             max_text_len=max_text_len,
             encode_dino=encode_dino,
             return_debug=return_debug,
+            pretokenized=pretokenized,
         )
         return self.collect_batch(pending)
 
@@ -834,61 +1083,86 @@ class ProcessIsolatedFP8Encoder:
             return self._peak_vram_gb
         self._closed = True
 
-        if self._req_parent is not None:
+        try:
             try:
-                if self._proc is not None and self._proc.is_alive():
-                    self._req_parent.send(("CLOSE",))
-            except Exception:
-                pass
+                if self._req_parent is not None:
+                    try:
+                        if self._proc is not None and self._proc.is_alive():
+                            self._req_parent.send(("CLOSE",))
+                    except Exception:
+                        pass
 
-        if self._resp_parent is not None and self._proc is not None:
-            deadline = time.monotonic() + 15.0
+                if self._resp_parent is not None and self._proc is not None:
+                    deadline = time.monotonic() + 15.0
+                    try:
+                        while time.monotonic() < deadline:
+                            if self._resp_parent.poll(0.2):
+                                msg = self._resp_parent.recv()
+                                if isinstance(msg, tuple) and msg and msg[0] == "CLOSED":
+                                    self._peak_vram_gb = max(self._peak_vram_gb, float(msg[1]))
+                                    break
+                            elif not self._proc.is_alive():
+                                break
+                    except Exception:
+                        pass
+            finally:
+                proc = self._proc
+                self._proc = None
+                if proc is not None:
+                    try:
+                        proc.join(timeout=10.0)
+                    finally:
+                        if proc.is_alive():
+                            logger.warning(
+                                "Terminating unresponsive GPU worker process (pid=%s).",
+                                proc.pid,
+                            )
+                            try:
+                                proc.terminate()
+                                proc.join(timeout=5.0)
+                            finally:
+                                if proc.is_alive():
+                                    logger.warning(
+                                        "Force-killing unresponsive GPU worker process (pid=%s).",
+                                        proc.pid,
+                                    )
+                                    try:
+                                        proc.kill()
+                                    except Exception:
+                                        pass
+                                    try:
+                                        proc.join(timeout=5.0)
+                                    except BaseException:
+                                        pass
+        finally:
             try:
-                while time.monotonic() < deadline:
-                    if self._resp_parent.poll(0.2):
-                        msg = self._resp_parent.recv()
-                        if isinstance(msg, tuple) and msg and msg[0] == "CLOSED":
-                            self._peak_vram_gb = max(self._peak_vram_gb, float(msg[1]))
-                            break
-                    elif not self._proc.is_alive():
-                        break
-            except Exception:
-                pass
-
-        if self._proc is not None:
-            self._proc.join(timeout=10.0)
-            if self._proc.is_alive():
-                logger.warning(
-                    "Terminating unresponsive GPU worker process (pid=%s).", self._proc.pid
-                )
-                self._proc.terminate()
-                self._proc.join(timeout=5.0)
-            self._proc = None
-
-        for conn in (self._req_parent, self._resp_parent):
-            if conn is not None:
+                for conn in (self._req_parent, self._resp_parent):
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                self._req_parent = None
+                self._resp_parent = None
+            finally:
                 try:
-                    conn.close()
+                    gc.collect()
                 except Exception:
                     pass
-        self._req_parent = None
-        self._resp_parent = None
-
-        gc.collect()
-        for shm in (self._shm_in, self._shm_out):
-            if shm is not None:
-                try:
-                    shm.close()
-                except Exception:
-                    pass
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
-                except Exception:
-                    pass
-        self._shm_in = None
-        self._shm_out = None
+                for shm in (self._shm_in, self._shm_out):
+                    if shm is not None:
+                        try:
+                            shm.close()
+                        except Exception:
+                            pass
+                        try:
+                            shm.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except Exception:
+                            pass
+                self._shm_in = None
+                self._shm_out = None
         return self._peak_vram_gb
 
     def __enter__(self) -> ProcessIsolatedFP8Encoder:

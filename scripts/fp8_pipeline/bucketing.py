@@ -123,6 +123,8 @@ def _compute_smart_crop_box(
     portrait_y_offset: float = 0.28,
 ) -> tuple[int, int, int, int]:
     """Compute `(left, top, right, bottom)` smart crop box with strict no-upscale guards."""
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError(f"Bucket dimensions must be positive, got ({target_h}, {target_w})")
     if target_h % 32 != 0 or target_w % 32 != 0:
         raise ValueError(f"Bucket dimensions must be divisible by 32, got ({target_h}, {target_w})")
     if src_w < target_w or src_h < target_h:
@@ -236,6 +238,47 @@ def smart_crop_resize(
     return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
 
 
+def pil_to_rgb_white_bg(opened: Image.Image, *, copy_rgb: bool = True) -> Image.Image:
+    """Convert any PIL image (including tRNS RGB/L/P, RGBa, LA/PA, and 16-bit I;16) to RGB.
+
+    Transparent regions are composited onto a solid white (255, 255, 255) backdrop to prevent
+    dark halos on transparent anime sprites. 16-bit integer images (`I;16*` / `I`) are scaled down
+    to 8-bit cleanly rather than clamped by Pillow's default `.convert("RGB")`.
+    """
+    mode = opened.mode
+    has_trns = "transparency" in opened.info
+
+    if mode.startswith("I;16") or mode == "I":
+        arr = np.asarray(opened)
+        if mode.startswith("I;16"):
+            arr_u16 = arr.astype(np.uint16, copy=False)
+            gray_u8 = (arr_u16 >> 8).astype(np.uint8)
+        else:
+            max_v = int(arr.max()) if arr.size else 0
+            if max_v > 255:
+                gray_u8 = (np.clip(arr, 0, 65535).astype(np.uint16) >> 8).astype(np.uint8)
+            else:
+                gray_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+        if has_trns and isinstance(opened.info.get("transparency"), int):
+            trans_val = int(opened.info["transparency"])
+            gray_u8 = np.where(arr == trans_val, np.uint8(255), gray_u8)
+        rgb_arr = np.repeat(gray_u8[:, :, None], 3, axis=2)
+        return Image.fromarray(rgb_arr, mode="RGB")
+
+    img: Image.Image = opened
+    if (mode in ("P", "RGB", "L") and has_trns) or mode in ("LA", "La", "PA", "RGBa"):
+        img = opened.convert("RGBA")
+
+    if img.mode == "RGBA":
+        # Composite onto white backdrop to avoid dark halo on transparent anime sprites.
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        return bg
+    if img.mode != "RGB":
+        return img.convert("RGB")
+    return img.copy() if copy_rgb else img
+
+
 def decode_and_validate_image(
     raw_bytes: bytes,
     min_short_side: int,
@@ -270,21 +313,7 @@ def decode_and_validate_image(
                 return None, hdr_check
 
             ImageOps.exif_transpose(opened, in_place=True)
-            if opened.mode == "P" and "transparency" in opened.info:
-                img = opened.convert("RGBA")
-            elif opened.mode in ("LA", "PA"):
-                img = opened.convert("RGBA")
-            else:
-                img = opened
-            if img.mode == "RGBA":
-                # Composite onto white backdrop to avoid dark halo on transparent anime sprites.
-                bg = Image.new("RGB", img.size, (255, 255, 255))
-                bg.paste(img, mask=img.split()[-1])
-                img = bg
-            elif img.mode != "RGB":
-                img = img.convert("RGB")
-            else:
-                img = img.copy()
+            img = pil_to_rgb_white_bg(opened, copy_rgb=True)
     except Exception:
         return None, ImageCheckResult(False, "corrupt_image", 0, 0, n_bytes)
 

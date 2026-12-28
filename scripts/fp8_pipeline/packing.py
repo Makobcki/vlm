@@ -7,11 +7,27 @@ import io
 import json
 import random
 import tarfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .fp8 import FP8TensorPayload, dequantize_fp8_e4m3fn
+
+_USTAR_TEMPLATE = bytearray(512)
+_USTAR_TEMPLATE[100:108] = b"0000644\x00"  # mode
+_USTAR_TEMPLATE[108:116] = b"0000000\x00"  # uid
+_USTAR_TEMPLATE[116:124] = b"0000000\x00"  # gid
+_USTAR_TEMPLATE[136:148] = b"00000000000\x00"  # mtime
+_USTAR_TEMPLATE[148:156] = b"        "  # checksum placeholder (8 spaces)
+_USTAR_TEMPLATE[156:157] = b"0"  # REGTYPE
+_USTAR_TEMPLATE[257:263] = b"ustar\x00"  # POSIX USTAR magic
+_USTAR_TEMPLATE[263:265] = b"00"  # USTAR version
+_USTAR_BASE_CHKSUM = sum(_USTAR_TEMPLATE)
+_USTAR_MAX_SIZE = 0o100000000000  # 8 GiB (11 octal digits)
+_ZERO_PADS: tuple[bytes, ...] = tuple(b"\x00" * i for i in range(512))
+_TAR_EOF_BLOCKS = b"\x00" * 1024
+_PARALLEL_HASH_MIN_BYTES = 1024 * 1024
 
 
 @dataclass
@@ -109,7 +125,11 @@ class EncodedSample:
         if self.dino_pca is not None:
             total += ((self.dino_pca.nbytes + 511) // 512) * 512
         total += ((self.text_emb.nbytes + 511) // 512) * 512
-        meta_est = 1024 + len(self.original_caption) + len(self.formatted_caption)
+        meta_est = (
+            1024
+            + len(self.original_caption.encode("utf-8"))
+            + len(self.formatted_caption.encode("utf-8"))
+        )
         total += ((meta_est + 511) // 512) * 512
         return total
 
@@ -130,10 +150,35 @@ class PackedShardBuffer:
     md5: str = ""
 
 
-def _add_bytes_member(tf: tarfile.TarFile, name: str, data: bytes) -> None:
+def _build_tar_header(name: str, size: int) -> bytes:
+    """Encode a 512-byte POSIX USTAR header, falling back to PAX for long/non-ASCII names."""
+    name_bytes = name.encode("utf-8")
+    if len(name_bytes) <= 100 and name.isascii() and 0 <= size < _USTAR_MAX_SIZE:
+        hdr = bytearray(_USTAR_TEMPLATE)
+        hdr[: len(name_bytes)] = name_bytes
+        size_bytes = f"{size:011o}\x00".encode("ascii")
+        hdr[124:136] = size_bytes
+        chksum = _USTAR_BASE_CHKSUM + sum(name_bytes) + sum(size_bytes)
+        hdr[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+        return bytes(hdr)
     info = tarfile.TarInfo(name=name)
-    info.size = len(data)
-    tf.addfile(info, io.BytesIO(data))
+    info.size = size
+    return info.tobuf(format=tarfile.PAX_FORMAT)
+
+
+def _append_tar_member(parts: list[bytes], name: str, data: bytes) -> int:
+    """Append header, raw payload, and 512-byte alignment padding to `parts`; return total bytes."""
+    hdr = _build_tar_header(name, len(data))
+    parts.append(hdr)
+    data_len = len(data)
+    if data_len:
+        parts.append(data)
+        rem = data_len & 511
+        if rem:
+            pad_len = 512 - rem
+            parts.append(_ZERO_PADS[pad_len])
+            return len(hdr) + data_len + pad_len
+    return len(hdr) + data_len
 
 
 def pack_samples_to_bytesio(
@@ -146,7 +191,10 @@ def pack_samples_to_bytesio(
     """Shuffle encoded samples in memory and pack into a WebDataset `.tar` inside `io.BytesIO`.
 
     Writes zero bytes to disk. Omits `<prefix>.dino.u8` whenever `sample.dino_pca is None`
-    (marking `"has_dino": false` in `.meta.json`).
+    (marking `"has_dino": false` in `.meta.json`). Encodes POSIX USTAR headers directly (with
+    PAX fallback for names > 100 bytes or non-ASCII), assembles the shard in one contiguous
+    `bytes` allocation wrapped zero-copy by `io.BytesIO`, and overlaps incremental MD5 hashing
+    with shard join + SHA-256 hashing.
     """
     if not samples:
         raise ValueError("Cannot pack an empty sample list into a shard.")
@@ -155,55 +203,83 @@ def pack_samples_to_bytesio(
     rng = random.Random(shuffle_seed)
     rng.shuffle(ordered)
 
-    tar_buf = io.BytesIO()
+    parts: list[bytes] = []
+    size_bytes = 0
     sample_records: list[tuple[str, str, str, str]] = []
     metadata_rows: list[dict[str, Any]] = []
 
-    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        for idx, sample in enumerate(ordered):
-            meta_bytes = json.dumps(sample.build_meta_dict(), ensure_ascii=False).encode("utf-8")
-            prefix = f"{idx:06d}_{sample.sample_key}"
-            _add_bytes_member(tf, f"{prefix}.latent.u8", sample.latent.raw_bytes)
-            if sample.dino_pca is not None:
-                _add_bytes_member(tf, f"{prefix}.dino.u8", sample.dino_pca.raw_bytes)
-            _add_bytes_member(tf, f"{prefix}.text.u8", sample.text_emb.raw_bytes)
-            _add_bytes_member(tf, f"{prefix}.meta.json", meta_bytes)
+    for idx, sample in enumerate(ordered):
+        meta_bytes = json.dumps(sample.build_meta_dict(), ensure_ascii=False).encode("utf-8")
+        prefix = f"{idx:06d}_{sample.sample_key}"
+        size_bytes += _append_tar_member(parts, f"{prefix}.latent.u8", sample.latent.raw_bytes)
+        if sample.dino_pca is not None:
+            size_bytes += _append_tar_member(parts, f"{prefix}.dino.u8", sample.dino_pca.raw_bytes)
+        size_bytes += _append_tar_member(parts, f"{prefix}.text.u8", sample.text_emb.raw_bytes)
+        size_bytes += _append_tar_member(parts, f"{prefix}.meta.json", meta_bytes)
 
-            sample_records.append((sample.sample_uid, sample.orig_id, sample.source, sample.pool))
-            metadata_rows.append(
-                {
-                    "sample_uid": sample.sample_uid,
-                    "orig_id": sample.orig_id,
-                    "source": sample.source,
-                    "pool": sample.pool,
-                    "resolution_tier": resolution_tier,
-                    "bucket_h": sample.bucket_hw[0],
-                    "bucket_w": sample.bucket_hw[1],
-                    "has_dino": sample.has_dino,
-                    "rating": sample.rating,
-                    "year": sample.year,
-                    "quality_tag": sample.quality_tag,
-                    "caption_len": sample.caption_len,
-                    "original_caption": sample.original_caption,
-                    "formatted_caption": sample.formatted_caption,
-                    "shard_name": shard_name,
-                }
-            )
+        sample_records.append((sample.sample_uid, sample.orig_id, sample.source, sample.pool))
+        metadata_rows.append(
+            {
+                "sample_uid": sample.sample_uid,
+                "orig_id": sample.orig_id,
+                "source": sample.source,
+                "pool": sample.pool,
+                "resolution_tier": resolution_tier,
+                "bucket_h": sample.bucket_hw[0],
+                "bucket_w": sample.bucket_hw[1],
+                "has_dino": sample.has_dino,
+                "rating": sample.rating,
+                "year": sample.year,
+                "quality_tag": sample.quality_tag,
+                "caption_len": sample.caption_len,
+                "original_caption": sample.original_caption,
+                "formatted_caption": sample.formatted_caption,
+                "shard_name": shard_name,
+            }
+        )
 
-    raw_view = tar_buf.getbuffer()
-    size_bytes = len(raw_view)
-    h_sha256 = hashlib.sha256()
-    h_md5 = hashlib.md5()
-    # Single cache-warm pass over 4 MiB chunks computes both SHA-256 (state.db) and MD5 (GDrive).
-    chunk_step = 4 * 1024 * 1024
-    for pos in range(0, size_bytes, chunk_step):
-        chunk = raw_view[pos : pos + chunk_step]
-        h_sha256.update(chunk)
-        h_md5.update(chunk)
-    sha256 = h_sha256.hexdigest()
-    md5_hex = h_md5.hexdigest()
-    raw_view.release()
-    tar_buf.seek(0)
+    parts.append(_TAR_EOF_BLOCKS)
+    size_bytes += len(_TAR_EOF_BLOCKS)
+
+    if size_bytes >= _PARALLEL_HASH_MIN_BYTES:
+        # Overlap incremental MD5 across `parts` with contiguous join + SHA-256 on main thread;
+        # both OpenSSL digest implementations release the GIL.
+        md5_result: list[str] = [""]
+        md5_err: list[BaseException | None] = [None]
+
+        def _compute_md5(chunks: list[bytes]) -> None:
+            try:
+                h_md5 = hashlib.md5()
+                update = h_md5.update
+                for chunk in chunks:
+                    update(chunk)
+                md5_result[0] = h_md5.hexdigest()
+            except BaseException as exc:
+                md5_err[0] = exc
+
+        md5_thread = threading.Thread(
+            target=_compute_md5,
+            args=(parts,),
+            name="shard-md5",
+            daemon=True,
+        )
+        md5_thread.start()
+        try:
+            raw_tar = b"".join(parts)
+            sha256 = hashlib.sha256(raw_tar).hexdigest()
+        finally:
+            md5_thread.join()
+        if md5_err[0] is not None:
+            raise md5_err[0]
+        md5_hex = md5_result[0]
+    else:
+        raw_tar = b"".join(parts)
+        sha256 = hashlib.sha256(raw_tar).hexdigest()
+        md5_hex = hashlib.md5(raw_tar).hexdigest()
+
+    del parts
+    tar_buf = io.BytesIO(raw_tar)
+    del raw_tar
 
     return PackedShardBuffer(
         shard_name=shard_name,
@@ -225,8 +301,9 @@ def read_webdataset_shard(
 ) -> list[dict[str, Any]]:
     """Read and optionally dequantize samples from a WebDataset `.tar` path or BytesIO buffer."""
     grouped: dict[str, dict[str, bytes]] = {}
+    stream: io.BytesIO | None = None
     if isinstance(source, (bytes, bytearray)):
-        stream: io.BytesIO | None = io.BytesIO(source)
+        stream = io.BytesIO(source)
         tf_ctx = tarfile.open(fileobj=stream, mode="r")
     elif isinstance(source, io.BytesIO):
         source.seek(0)
@@ -234,27 +311,41 @@ def read_webdataset_shard(
     else:
         tf_ctx = tarfile.open(source, mode="r")
 
-    with tf_ctx as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                continue
-            raw = fobj.read()
-            name = member.name
-            for ext in (".latent.u8", ".dino.u8", ".text.u8", ".meta.json"):
-                if name.endswith(ext):
-                    prefix = name[: -len(ext)]
-                    grouped.setdefault(prefix, {})[ext] = raw
-                    break
+    try:
+        with tf_ctx as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                raw = fobj.read()
+                name = member.name
+                for ext in (".latent.u8", ".dino.u8", ".text.u8", ".meta.json"):
+                    if name.endswith(ext):
+                        prefix = name[: -len(ext)]
+                        grouped.setdefault(prefix, {})[ext] = raw
+                        break
+    finally:
+        if stream is not None:
+            stream.close()
 
     samples: list[dict[str, Any]] = []
     for prefix in sorted(grouped):
         files = grouped[prefix]
+        for req_ext in (".meta.json", ".latent.u8", ".text.u8"):
+            if req_ext not in files:
+                raise ValueError(
+                    f"WebDataset shard sample {prefix!r} is missing required member {req_ext!r}."
+                )
         meta = json.loads(files[".meta.json"].decode("utf-8"))
         tinfo = meta["tensors"]
         has_dino = bool(meta.get("has_dino", "dino_pca" in tinfo and ".dino.u8" in files))
+        if has_dino and ".dino.u8" not in files:
+            raise ValueError(
+                f"WebDataset shard sample {prefix!r} declares has_dino=True "
+                "but is missing '.dino.u8'."
+            )
 
         if dequantize:
             latent: Any = dequantize_fp8_e4m3fn(
@@ -264,7 +355,7 @@ def read_webdataset_shard(
                 dequantize_fp8_e4m3fn(
                     files[".dino.u8"], tinfo["dino_pca"]["shape"], tinfo["dino_pca"]["scale"]
                 )
-                if has_dino and ".dino.u8" in files
+                if has_dino
                 else None
             )
             text: Any = dequantize_fp8_e4m3fn(
@@ -272,7 +363,7 @@ def read_webdataset_shard(
             )
         else:
             latent = files[".latent.u8"]
-            dino = files.get(".dino.u8") if has_dino else None
+            dino = files[".dino.u8"] if has_dino else None
             text = files[".text.u8"]
 
         samples.append(

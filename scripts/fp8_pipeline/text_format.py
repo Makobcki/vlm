@@ -10,28 +10,48 @@ from typing import Any
 from .filtering import BooruRecord, normalize_booru_rating
 
 # Subject-count / solo tags pulled to the front of booru prompts right after rating.
+# Includes both underscore and space-separated variants for canonical matching.
 COUNT_SOLO_TAGS = frozenset(
     {
         "solo",
         "1girl",
+        "1 girl",
         "2girls",
+        "2 girls",
         "3girls",
+        "3 girls",
         "4girls",
+        "4 girls",
         "5girls",
+        "5 girls",
         "6+girls",
+        "6+ girls",
         "multiple_girls",
+        "multiple girls",
         "1boy",
+        "1 boy",
         "2boys",
+        "2 boys",
         "3boys",
+        "3 boys",
         "4boys",
+        "4 boys",
         "5boys",
+        "5 boys",
         "6+boys",
+        "6+ boys",
         "multiple_boys",
+        "multiple boys",
         "1other",
+        "1 other",
         "2others",
+        "2 others",
         "multiple_others",
+        "multiple others",
         "no_humans",
+        "no humans",
         "solo_focus",
+        "solo focus",
     }
 )
 
@@ -99,10 +119,11 @@ def format_booru_prompt(
         t_norm = t.strip().lower()
         if not t_norm:
             continue
-        if t_norm in COUNT_SOLO_TAGS:
-            count_tags.append(clean_tag(t_norm))
+        t_cleaned = clean_tag(t_norm)
+        if t_norm in COUNT_SOLO_TAGS or t_cleaned in COUNT_SOLO_TAGS:
+            count_tags.append(t_cleaned)
         else:
-            other_general.append(clean_tag(t_norm))
+            other_general.append(t_cleaned)
 
     # Deterministic per-sample shuffle of general tags
     rng.shuffle(other_general)
@@ -160,12 +181,18 @@ def format_booru_prompt(
                 hi = mid_n - 1
         return _join(head_parts, other_general[:best], tail_parts)
 
-    # Extreme case: even head + tail alone exceeds max_tokens -> trim head from right while
-    # ALWAYS preserving rating (head_parts[0]) and tail (year + quality_tag).
-    trimmed_head = list(head_parts)
-    while len(trimmed_head) > 1 and count_tokens(_join(trimmed_head, [], tail_parts)) > max_tokens:
-        trimmed_head.pop()
-    return _join(trimmed_head, [], tail_parts)
+    # Extreme case: even head + tail alone exceeds max_tokens -> binary-search head from right
+    # while ALWAYS preserving rating (head_parts[0]) and tail (year + quality_tag).
+    lo, hi = 1, len(head_parts)
+    best_head = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if count_tokens(_join(head_parts[:mid], [], tail_parts)) <= max_tokens:
+            best_head = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return _join(head_parts[:best_head], [], tail_parts)
 
 
 def strip_vlm_cliche(caption: str, rng: random.Random, prob: float = 0.50) -> str:
@@ -211,7 +238,8 @@ def truncate_to_sentence_boundary(
     if kept:
         return " ".join(kept)
 
-    # Fallback when single first sentence exceeds max_tokens: prefer clause boundary, else words
+    # Fallback when single first sentence exceeds max_tokens: prefer clause boundary (`,` / `;`),
+    # else word boundary within `max_tokens`.
     words = sentences[0].split()
     lo, hi = 1, len(words)
     best = 1
@@ -222,6 +250,15 @@ def truncate_to_sentence_boundary(
             lo = mid + 1
         else:
             hi = mid - 1
+
+    clause_idx = -1
+    for idx in range(best - 1, -1, -1):
+        if words[idx].endswith((",", ";")):
+            clause_idx = idx
+            break
+    if clause_idx >= 0 and (clause_idx + 1) >= (best / 3.0):
+        return " ".join(words[: clause_idx + 1]).rstrip(",;:")
+
     prefix = " ".join(words[:best]).rstrip(",;:")
     return prefix
 

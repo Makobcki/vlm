@@ -5,15 +5,19 @@ from __future__ import annotations
 import contextlib
 import gzip
 import hashlib
+import inspect
 import io
 import json
 import logging
 import os
+import random
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +38,17 @@ _STREAM_IO_CHUNK_SIZE = 1024 * 1024
 _RETRYABLE_STATUS_CODES = frozenset({401, 429, 500, 502, 503, 504})
 _RETRYABLE_STATUS_CODES_WITH_403 = frozenset({401, 403, 429, 500, 502, 503, 504})
 _SESSION_EXPIRED_STATUS_CODES = frozenset({404, 410})
+_RCLONE_SHORT_TIMEOUT_SEC = 120.0
+_RCLONE_TRANSFER_TIMEOUT_SEC = 600.0
+_RCLONE_MIN_TRANSFER_TIMEOUT_SEC = 300.0
 
 
 class DailyUploadLimitReachedError(RuntimeError):
     """Raised when uploading the next shard would exceed the 700 GB/day Google Drive guard."""
+
+
+class _NonRetryableUploadError(RuntimeError):
+    """Permanent HTTP 4xx error that must fail fast without being caught by retry handlers."""
 
 
 class _HttpStatusError(RuntimeError):
@@ -116,15 +127,16 @@ def _pick_latest_file(files: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _is_rate_limit_403(status_code: int, body: str) -> bool:
-    """Return True if a 403 response looks like a Google Drive rate/quota throttling error."""
+    """Return True if a 403 response is a retryable Google Drive rate-limit error."""
     if status_code != 403:
         return False
     lowered = body.lower()
+    if "storagequotaexceeded" in lowered or "dailylimitexceeded" in lowered:
+        return False
     return (
         "ratelimitexceeded" in lowered
         or "userratelimitexceeded" in lowered
         or "rate limit" in lowered
-        or "quota" in lowered
     )
 
 
@@ -180,6 +192,8 @@ def build_rclone_rcat_cmd(
         "--low-level-retries",
         str(cfg.rclone.low_level_retries),
     ]
+    if int(getattr(cfg.rclone, "drive_chunk_mb", 0)) > 0:
+        cmd.extend(["--drive-chunk-size", f"{int(cfg.rclone.drive_chunk_mb)}M"])
     if dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -213,6 +227,8 @@ def build_rclone_copyto_cmd(
             str(cfg.rclone.low_level_retries),
         ]
     )
+    if int(getattr(cfg.rclone, "drive_chunk_mb", 0)) > 0:
+        cmd.extend(["--drive-chunk-size", f"{int(cfg.rclone.drive_chunk_mb)}M"])
     if dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -295,6 +311,7 @@ class _BaseUploader:
         remote_path: str,
         *,
         expected_md5: str | None = None,
+        expected_sha256: str | None = None,
         use_folder_cache: bool = False,
     ) -> int:
         raise NotImplementedError
@@ -355,53 +372,76 @@ class _BaseUploader:
                 ("state.db", False),
                 ("state.db.bak", False),
             )
-            chosen_remote: str | None = None
-            chosen_label: str | None = None
-            chosen_is_gzip = False
+            restored_state = False
+            found_any_candidate = False
+            last_restore_err: Exception | None = None
             for fname, is_gz in candidates:
                 cand_remote = self.remote_state_path(fname)
-                if self.remote_exists(cand_remote):
-                    chosen_remote = cand_remote
-                    chosen_label = fname
-                    chosen_is_gzip = is_gz
-                    break
-
-            if chosen_remote is not None:
+                if not self.remote_exists(cand_remote):
+                    continue
+                found_any_candidate = True
                 tmp_pull = local_db.with_suffix(".db.pull.tmp")
                 tmp_gz = local_db.with_suffix(".db.gz.pull.tmp")
                 tmp_pull.unlink(missing_ok=True)
                 tmp_gz.unlink(missing_ok=True)
                 try:
-                    if chosen_is_gzip:
-                        self.download_file(chosen_remote, tmp_gz)
+                    if is_gz:
+                        self.download_file(cand_remote, tmp_gz)
                         with gzip.open(tmp_gz, "rb") as src_fh, tmp_pull.open("wb") as dst_fh:
                             shutil.copyfileobj(src_fh, dst_fh, length=_STREAM_IO_CHUNK_SIZE)
                     else:
-                        self.download_file(chosen_remote, tmp_pull)
+                        self.download_file(cand_remote, tmp_pull)
+
+                    conn = sqlite3.connect(str(tmp_pull))
+                    try:
+                        conn.execute("PRAGMA query_only = ON;")
+                        qc_rows = conn.execute("PRAGMA quick_check;").fetchall()
+                    finally:
+                        conn.close()
+                    if not qc_rows or any(str(row[0]).lower() != "ok" for row in qc_rows):
+                        raise RuntimeError(
+                            f"SQLite PRAGMA quick_check failed for {fname}: {qc_rows!r}"
+                        )
+
                     # Remove any stale WAL/SHM sidecars before swapping in the fresh snapshot
                     for suffix in ("-wal", "-shm"):
                         Path(f"{local_db}{suffix}").unlink(missing_ok=True)
                     os.replace(tmp_pull, local_db)
-                    result["state_db_source"] = chosen_label
-                    if chosen_is_gzip:
+                    result["state_db_source"] = fname
+                    restored_state = True
+                    if is_gz:
                         logger.info(
                             "Restored and decompressed %s from %s -> %s",
-                            chosen_label,
-                            chosen_remote,
+                            fname,
+                            cand_remote,
                             local_db,
                         )
                     else:
                         logger.info(
                             "Migrated legacy uncompressed %s from %s -> %s "
                             "(next backup will push state.db.gz)",
-                            chosen_label,
-                            chosen_remote,
+                            fname,
+                            cand_remote,
                             local_db,
                         )
+                    break
+                except Exception as exc:
+                    last_restore_err = exc
+                    logger.warning(
+                        "Failed to restore/verify remote state candidate %s (%s); "
+                        "trying next fallback...",
+                        cand_remote,
+                        exc,
+                    )
                 finally:
                     tmp_pull.unlink(missing_ok=True)
                     tmp_gz.unlink(missing_ok=True)
-            else:
+
+            if not restored_state:
+                if found_any_candidate and last_restore_err is not None:
+                    raise RuntimeError(
+                        f"All remote state.db candidates failed verification: {last_restore_err}"
+                    ) from last_restore_err
                 logger.info(
                     "No remote state.db(.gz) or .bak found under %s; starting fresh.",
                     self.remote_state_path(""),
@@ -478,27 +518,32 @@ class _BaseUploader:
         *,
         gzip_compress: bool = False,
     ) -> bool:
-        """Upload an optional auxiliary artifact from `local_path` into remote `state/`."""
+        """Atomically upload an auxiliary artifact from `local_path` into remote `state/`."""
         if self.local_only or self.dry_run or not local_path.is_file():
             return False
         remote_path = self.remote_state_path(remote_filename)
+        remote_tmp = self.remote_state_path(f"{remote_filename}.tmp")
         buf = io.BytesIO()
         try:
             if gzip_compress:
-                with local_path.open("rb") as src_fh, gzip.GzipFile(
-                    fileobj=buf,
-                    mode="wb",
-                    compresslevel=self.cfg.state_sync.gzip_level,
-                ) as gz_fh:
+                with (
+                    local_path.open("rb") as src_fh,
+                    gzip.GzipFile(
+                        fileobj=buf,
+                        mode="wb",
+                        compresslevel=self.cfg.state_sync.gzip_level,
+                    ) as gz_fh,
+                ):
                     shutil.copyfileobj(src_fh, gz_fh, length=_STREAM_IO_CHUNK_SIZE)
             else:
                 with local_path.open("rb") as src_fh:
                     shutil.copyfileobj(src_fh, buf, length=_STREAM_IO_CHUNK_SIZE)
             size_mb = buf.tell() / (1024**2)
             buf.seek(0)
-            self.upload_bytes(buf, remote_path)
+            self.upload_bytes(buf, remote_tmp)
+            self.moveto(remote_tmp, remote_path)
             logger.info(
-                "Uploaded cached state artifact %s -> %s (%.2f MB)",
+                "Atomically uploaded cached state artifact %s -> %s (%.2f MB)",
                 local_path,
                 remote_path,
                 size_mb,
@@ -520,24 +565,32 @@ class _BaseUploader:
         state_db: PipelineStateDB,
         *,
         tar_md5: str | None = None,
+        tar_sha256: str | None = None,
     ) -> tuple[str, str]:
         """Verify 700 GB/day quota and upload both `.tar` shard and `metadata/part_*.parquet`.
 
         Returns:
             Tuple of `(remote_tar_path, remote_metadata_path)`.
         """
-        tar_size = len(tar_buffer.getbuffer())
+        with tar_buffer.getbuffer() as mv:
+            tar_size = len(mv)
         meta_size = len(metadata_parquet_bytes)
         total_bytes = tar_size + meta_size
+        utc_day = datetime.now(UTC).strftime("%Y-%m-%d")
 
         quota_lock = getattr(self, "_quota_lock", None)
         if quota_lock is not None:
             with quota_lock:
                 reserved = int(getattr(self, "_reserved_upload_bytes", 0))
+                orphan_map: dict[str, int] = getattr(self, "_orphan_daily_bytes", {})
+                orphan_today = int(orphan_map.get(utc_day, 0))
                 if not state_db.can_upload_today(
-                    reserved + total_bytes, self.cfg.rclone.daily_upload_limit_bytes
+                    reserved + orphan_today + total_bytes,
+                    self.cfg.rclone.daily_upload_limit_bytes,
                 ):
-                    used_gb = (state_db.get_daily_uploaded_bytes() + reserved) / (1024**3)
+                    used_gb = (state_db.get_daily_uploaded_bytes() + reserved + orphan_today) / (
+                        1024**3
+                    )
                     raise DailyUploadLimitReachedError(
                         f"Daily upload limit reached ({used_gb:.2f} GB used/in-flight / "
                         f"{self.cfg.rclone.daily_upload_limit_gb:.1f} GB cap). "
@@ -555,20 +608,48 @@ class _BaseUploader:
 
         remote_tar = self.remote_shard_path(shard_name, resolution_tier)
         remote_meta = self.remote_metadata_part_path(metadata_part_name)
+        tar_uploaded = False
 
         try:
             self.upload_bytes(
                 tar_buffer,
                 remote_tar,
                 expected_md5=tar_md5,
+                expected_sha256=tar_sha256,
                 use_folder_cache=True,
             )
+            tar_uploaded = True
             self.upload_bytes(
                 metadata_parquet_bytes,
                 remote_meta,
                 use_folder_cache=True,
             )
             return remote_tar, remote_meta
+        except Exception as exc:
+            if tar_uploaded:
+                # Debit the already-uploaded shard bytes against today's 700 GB guard
+                # and attempt best-effort cleanup of the orphaned remote .tar shard.
+                if quota_lock is not None:
+                    with quota_lock:
+                        orphan_map = getattr(self, "_orphan_daily_bytes", None)
+                        if isinstance(orphan_map, dict):
+                            orphan_map[utc_day] = int(orphan_map.get(utc_day, 0)) + tar_size
+                logger.warning(
+                    "Metadata upload failed for %s after shard %s succeeded (%s); "
+                    "attempting cleanup of orphaned remote shard.",
+                    remote_meta,
+                    remote_tar,
+                    exc,
+                )
+                try:
+                    self.deletefile(remote_tar)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to delete orphaned remote shard %s after metadata failure: %s",
+                        remote_tar,
+                        cleanup_exc,
+                    )
+            raise
         finally:
             if quota_lock is not None:
                 with quota_lock:
@@ -602,8 +683,49 @@ class RcloneRcatUploader(_BaseUploader):
         self._state_push_lock = threading.Lock()
         self._quota_lock = threading.Lock()
         self._reserved_upload_bytes = 0
+        self._orphan_daily_bytes: dict[str, int] = {}
+        self._runner_accepts_timeout = self._probe_runner_timeout(runner)
         if not local_only and runner is subprocess.run and shutil.which("rclone") is None:
             raise RuntimeError("`rclone` executable not found on PATH.")
+
+    @staticmethod
+    def _probe_runner_timeout(runner: Callable[..., Any]) -> bool:
+        """Return True if `runner` accepts a `timeout` keyword argument."""
+        if runner is subprocess.run:
+            return True
+        try:
+            sig = inspect.signature(runner)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "timeout":
+                return True
+        return False
+
+    @staticmethod
+    def _transfer_timeout_sec(size_bytes: int | None = None) -> float:
+        """Return a size-scaled timeout in seconds for rclone transfer operations."""
+        if size_bytes is None or size_bytes < 0:
+            return _RCLONE_TRANSFER_TIMEOUT_SEC
+        # Allow a conservative floor of 256 KiB/s plus 120s overhead (min 300s).
+        return max(_RCLONE_MIN_TRANSFER_TIMEOUT_SEC, 120.0 + float(size_bytes) / (256.0 * 1024.0))
+
+    def _invoke_runner(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke `self._run` with `timeout` when supported by the configured runner."""
+        if timeout is not None and self._runner_accepts_timeout:
+            try:
+                return self._run(cmd, timeout=timeout, **kwargs)
+            except TypeError as exc:
+                if "timeout" not in str(exc):
+                    raise
+                self._runner_accepts_timeout = False
+        return self._run(cmd, **kwargs)
 
     def remote_path(self, subpath: str = "") -> str:
         """Join `<RCLONE_REMOTE>` with a relative subpath using rclone notation."""
@@ -615,13 +737,20 @@ class RcloneRcatUploader(_BaseUploader):
         op_label: str,
         *,
         text: bool = True,
+        timeout: float | None = _RCLONE_SHORT_TIMEOUT_SEC,
     ) -> Any:
         """Run an rclone subcommand with exponential backoff up to `cfg.rclone.retries`."""
         max_attempts = max(1, int(self.cfg.rclone.retries))
         last_err: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                proc = self._run(cmd, capture_output=True, text=text, check=False)
+                proc = self._invoke_runner(
+                    cmd,
+                    timeout=timeout,
+                    capture_output=True,
+                    text=text,
+                    check=False,
+                )
                 if proc.returncode != 0:
                     stderr_raw = proc.stderr
                     stderr_txt = (
@@ -663,7 +792,13 @@ class RcloneRcatUploader(_BaseUploader):
         last_err: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                proc = self._run(cmd, capture_output=True, text=True, check=False)
+                proc = self._invoke_runner(
+                    cmd,
+                    timeout=_RCLONE_SHORT_TIMEOUT_SEC,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
                 if proc.returncode in (3, 4):
                     return False
                 if proc.returncode != 0:
@@ -707,8 +842,18 @@ class RcloneRcatUploader(_BaseUploader):
         if self.local_only:
             logger.info("[local-only] Skipping rclone copyto %s -> %s", src, dst)
             return
+        size_hint: int | None = None
+        if ":" not in src:
+            src_path = Path(src)
+            if src_path.is_file():
+                size_hint = src_path.stat().st_size
         cmd = build_rclone_copyto_cmd(src, dst, self.cfg, checksum=checksum, dry_run=self.dry_run)
-        self._run_with_retries(cmd, f"rclone copyto {src} -> {dst}", text=True)
+        self._run_with_retries(
+            cmd,
+            f"rclone copyto {src} -> {dst}",
+            text=True,
+            timeout=self._transfer_timeout_sec(size_hint),
+        )
 
     def moveto(self, src: str, dst: str) -> None:
         """Atomically rename/move a remote file via `rclone moveto` with retries."""
@@ -716,12 +861,22 @@ class RcloneRcatUploader(_BaseUploader):
             logger.info("[local-only] Skipping rclone moveto %s -> %s", src, dst)
             return
         cmd = build_rclone_moveto_cmd(src, dst, self.cfg, dry_run=self.dry_run)
-        self._run_with_retries(cmd, f"rclone moveto {src} -> {dst}", text=True)
+        self._run_with_retries(
+            cmd,
+            f"rclone moveto {src} -> {dst}",
+            text=True,
+            timeout=_RCLONE_SHORT_TIMEOUT_SEC,
+        )
 
     def cat_bytes(self, remote_path: str) -> bytes:
         """Read a remote file completely into memory via `rclone cat`."""
         cmd = build_rclone_cat_cmd(remote_path)
-        proc = self._run_with_retries(cmd, f"rclone cat {remote_path}", text=False)
+        proc = self._run_with_retries(
+            cmd,
+            f"rclone cat {remote_path}",
+            text=False,
+            timeout=_RCLONE_TRANSFER_TIMEOUT_SEC,
+        )
         out = proc.stdout
         return out if isinstance(out, bytes) else str(out).encode("utf-8")
 
@@ -742,9 +897,14 @@ class RcloneRcatUploader(_BaseUploader):
         return dst
 
     def upload_file(self, local_path: str | Path, remote_path: str) -> int:
-        """Upload a local file via `rclone rcat --size` with retries and verification."""
+        """Stream a local file to remote via `rclone copyto --checksum` without loading into RAM."""
         src = Path(local_path)
-        return self.upload_bytes(src.read_bytes(), remote_path)
+        size_bytes = src.stat().st_size
+        if self.local_only:
+            logger.info("[local-only] Skipping rclone copyto %s -> %s", src, remote_path)
+            return size_bytes
+        self.copyto(str(src), remote_path, checksum=True)
+        return size_bytes
 
     def deletefile(self, remote_path: str) -> None:
         """Delete a single remote file via `rclone deletefile`."""
@@ -752,14 +912,24 @@ class RcloneRcatUploader(_BaseUploader):
             logger.info("[local-only] Skipping rclone deletefile %s", remote_path)
             return
         cmd = build_rclone_deletefile_cmd(remote_path, dry_run=self.dry_run)
-        self._run_with_retries(cmd, f"rclone deletefile {remote_path}", text=True)
+        self._run_with_retries(
+            cmd,
+            f"rclone deletefile {remote_path}",
+            text=True,
+            timeout=_RCLONE_SHORT_TIMEOUT_SEC,
+        )
 
     def list_remote_files(self, remote_dir: str, suffix: str = "") -> list[dict[str, Any]]:
         """List files inside `remote_dir` via `rclone lsjson --files-only`."""
         if self.local_only:
             return []
         cmd = build_rclone_lsjson_cmd(remote_dir, with_hash=False)
-        proc = self._run_with_retries(cmd, f"rclone lsjson {remote_dir}", text=True)
+        proc = self._run_with_retries(
+            cmd,
+            f"rclone lsjson {remote_dir}",
+            text=True,
+            timeout=_RCLONE_SHORT_TIMEOUT_SEC,
+        )
         entries = json.loads(proc.stdout or "[]")
         if not isinstance(entries, list):
             raise RuntimeError(
@@ -846,12 +1016,12 @@ class RcloneRcatUploader(_BaseUploader):
 
         want_hash = self.cfg.rclone.verify_remote_hash
         cmd = build_rclone_lsjson_cmd(remote_path, with_hash=want_hash)
-        proc = self._run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"rclone lsjson verification failed (rc={proc.returncode}) for {remote_path}: "
-                f"{proc.stderr}"
-            )
+        proc = self._run_with_retries(
+            cmd,
+            f"rclone lsjson verification for {remote_path}",
+            text=True,
+            timeout=_RCLONE_SHORT_TIMEOUT_SEC,
+        )
         entries = json.loads(proc.stdout or "[]")
         if not isinstance(entries, list) or len(entries) == 0:
             raise RuntimeError(f"Remote file not found after rclone rcat: {remote_path}")
@@ -887,86 +1057,229 @@ class RcloneRcatUploader(_BaseUploader):
                     remote_path,
                 )
 
+    @staticmethod
+    def _stream_rcat_subprocess(
+        cmd: list[str],
+        view: memoryview,
+        *,
+        chunk_bytes: int = 4 * 1024 * 1024,
+        timeout_sec: float | None = None,
+    ) -> tuple[int, bytes]:
+        """Stream `view` to `rclone rcat` stdin in chunks without duplicating the buffer in RAM."""
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        stderr_chunks: list[bytes] = []
+        timed_out = threading.Event()
+        timer: threading.Timer | None = None
+        deadline: float | None = None
+        eff_timeout = max(0.0, float(timeout_sec)) if timeout_sec is not None else None
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                stderr_chunks.append(proc.stderr.read())
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+        if eff_timeout is not None:
+            deadline = time.monotonic() + eff_timeout
+            timer = threading.Timer(eff_timeout, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+        try:
+            assert proc.stdin is not None
+            total = len(view)
+            try:
+                for off in range(0, total, chunk_bytes):
+                    if timed_out.is_set():
+                        break
+                    with view[off : off + chunk_bytes] as chunk:
+                        proc.stdin.write(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if timed_out.is_set():
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise subprocess.TimeoutExpired(cmd, eff_timeout or 0.0)
+            if deadline is not None:
+                rem = max(0.0, deadline - time.monotonic())
+                rc = proc.wait(timeout=rem)
+            else:
+                rc = proc.wait()
+            if timed_out.is_set():
+                raise subprocess.TimeoutExpired(cmd, eff_timeout or 0.0)
+        except BaseException:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            err_thread.join(timeout=10.0)
+        return rc, b"".join(stderr_chunks)
+
     def upload_bytes(
         self,
         data: bytes | io.BytesIO,
         remote_path: str,
         *,
         expected_md5: str | None = None,
+        expected_sha256: str | None = None,
         use_folder_cache: bool = False,
     ) -> int:
         """Stream in-memory bytes directly to `remote_path` via `rclone rcat --size` with retries.
 
-        Retries up to `cfg.rclone.retries` (default 5) times with exponential backoff using the
-        exact same in-memory buffer, then verifies remote size + SHA-256 via `rclone lsjson`.
+        Avoids duplicating large `io.BytesIO` shard buffers in RAM when invoking real `rclone`,
+        reuses precomputed SHA-256/MD5 digests when supplied, retries up to `cfg.rclone.retries`
+        times with exponential backoff, and verifies remote size + hash via `rclone lsjson`.
         """
         _ = use_folder_cache
-        payload = data.getvalue() if isinstance(data, io.BytesIO) else bytes(data)
-        size_bytes = len(payload)
-        expected_sha256 = hashlib.sha256(payload).hexdigest()
-        expected_md5 = expected_md5 if expected_md5 else hashlib.md5(payload).hexdigest()
+        use_streaming_popen = self._run is subprocess.run
+        raw_payload: bytes | None = None
+        if isinstance(data, io.BytesIO):
+            view_cm = data.getbuffer()
+        else:
+            raw_payload = bytes(data)
+            view_cm = memoryview(raw_payload)
 
-        if self.local_only:
-            logger.info(
-                "[local-only] Skipping rclone rcat (%.2f MB -> %s)",
-                size_bytes / (1024**2),
-                remote_path,
-            )
-            return size_bytes
+        with view_cm as view:
+            size_bytes = len(view)
+            payload: bytes | None = raw_payload
+            if not use_streaming_popen and payload is None:
+                payload = bytes(view)
 
-        cmd = build_rclone_rcat_cmd(remote_path, size_bytes, self.cfg, dry_run=self.dry_run)
-        max_attempts = max(1, int(self.cfg.rclone.retries))
-        last_err: Exception | None = None
+            need_sha = not expected_sha256
+            need_md5 = not expected_md5
+            if need_sha or need_md5:
+                h_sha = hashlib.sha256() if need_sha else None
+                h_md5 = hashlib.md5() if need_md5 else None
+                step = 4 * 1024 * 1024
+                for off in range(0, size_bytes, step):
+                    with view[off : off + step] as chunk:
+                        if h_sha is not None:
+                            h_sha.update(chunk)
+                        if h_md5 is not None:
+                            h_md5.update(chunk)
+                if h_sha is not None:
+                    expected_sha256 = h_sha.hexdigest()
+                if h_md5 is not None:
+                    expected_md5 = h_md5.hexdigest()
+            assert expected_sha256 is not None and expected_md5 is not None
 
-        for attempt in range(1, max_attempts + 1):
-            try:
+            if self.local_only:
                 logger.info(
-                    "Streaming %.2f MB via `%s` (attempt %d/%d)",
+                    "[local-only] Skipping rclone rcat (%.2f MB -> %s)",
                     size_bytes / (1024**2),
-                    " ".join(cmd),
-                    attempt,
-                    max_attempts,
-                )
-                proc = self._run(
-                    cmd,
-                    input=payload,
-                    capture_output=True,
-                    check=False,
-                )
-                if proc.returncode != 0:
-                    stderr_txt = (
-                        proc.stderr.decode("utf-8", errors="replace")
-                        if isinstance(proc.stderr, (bytes, bytearray))
-                        else str(proc.stderr)
-                    )
-                    raise RuntimeError(
-                        f"rclone rcat failed (rc={proc.returncode}) for {remote_path}: {stderr_txt}"
-                    )
-                self._verify_remote_integrity(
                     remote_path,
-                    expected_size=size_bytes,
-                    expected_sha256=expected_sha256,
-                    expected_md5=expected_md5,
                 )
                 return size_bytes
-            except Exception as exc:
-                last_err = exc
-                if attempt >= max_attempts:
-                    break
-                delay = self.cfg.rclone.rcat_backoff_base_sec * (2 ** (attempt - 1))
-                logger.warning(
-                    "rclone rcat attempt %d/%d failed for %s (%s); retrying in %.1fs...",
-                    attempt,
-                    max_attempts,
-                    remote_path,
-                    exc,
-                    delay,
-                )
-                self._sleep(delay)
 
-        raise RuntimeError(
-            f"rclone rcat exhausted {max_attempts} attempts for {remote_path}: {last_err}"
-        ) from last_err
+            cmd = build_rclone_rcat_cmd(remote_path, size_bytes, self.cfg, dry_run=self.dry_run)
+            transfer_timeout = self._transfer_timeout_sec(size_bytes)
+            max_attempts = max(1, int(self.cfg.rclone.retries))
+            last_err: Exception | None = None
+
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    logger.info(
+                        "Streaming %.2f MB via `%s` (attempt %d/%d)",
+                        size_bytes / (1024**2),
+                        " ".join(cmd),
+                        attempt,
+                        max_attempts,
+                    )
+                    if use_streaming_popen:
+                        rc, stderr_bytes = self._stream_rcat_subprocess(
+                            cmd,
+                            view,
+                            timeout_sec=transfer_timeout,
+                        )
+                        if rc != 0:
+                            stderr_txt = stderr_bytes.decode("utf-8", errors="replace")
+                            raise RuntimeError(
+                                f"rclone rcat failed (rc={rc}) for {remote_path}: {stderr_txt}"
+                            )
+                    else:
+                        proc = self._invoke_runner(
+                            cmd,
+                            timeout=transfer_timeout,
+                            input=payload,
+                            capture_output=True,
+                            check=False,
+                        )
+                        if proc.returncode != 0:
+                            stderr_txt = (
+                                proc.stderr.decode("utf-8", errors="replace")
+                                if isinstance(proc.stderr, (bytes, bytearray))
+                                else str(proc.stderr)
+                            )
+                            raise RuntimeError(
+                                f"rclone rcat failed (rc={proc.returncode}) for {remote_path}: "
+                                f"{stderr_txt}"
+                            )
+                    self._verify_remote_integrity(
+                        remote_path,
+                        expected_size=size_bytes,
+                        expected_sha256=expected_sha256,
+                        expected_md5=expected_md5,
+                    )
+                    return size_bytes
+                except Exception as exc:
+                    last_err = exc
+                    if attempt >= max_attempts:
+                        break
+                    delay = self.cfg.rclone.rcat_backoff_base_sec * (2 ** (attempt - 1))
+                    logger.warning(
+                        "rclone rcat attempt %d/%d failed for %s (%s); retrying in %.1fs...",
+                        attempt,
+                        max_attempts,
+                        remote_path,
+                        exc,
+                        delay,
+                    )
+                    self._sleep(delay)
+
+            raise RuntimeError(
+                f"rclone rcat exhausted {max_attempts} attempts for {remote_path}: {last_err}"
+            ) from last_err
 
 
 class GDriveAPIUploader(_BaseUploader):
@@ -1011,16 +1324,38 @@ class GDriveAPIUploader(_BaseUploader):
         self._creds_lock = threading.Lock()
         self._creds: Any | None = None
         self._local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._created_sessions: list[Any] = []
 
         self._folder_lock = threading.Lock()
         self._folder_create_lock = threading.Lock()
         self._state_push_lock = threading.Lock()
         self._quota_lock = threading.Lock()
         self._reserved_upload_bytes = 0
+        self._orphan_daily_bytes: dict[str, int] = {}
         self._folder_cache: dict[tuple[str, str], str] = {}
         self._known_files_lock = threading.Lock()
         self._known_files_by_folder: dict[str, set[str]] = {}
+        self._folder_preload_locks: dict[str, threading.Lock] = {}
         self._enable_folder_cache = session_factory is None
+
+    def close(self) -> None:
+        """Close all thread-local HTTP sessions created by this uploader."""
+        with self._sessions_lock:
+            sessions = list(self._created_sessions)
+            self._created_sessions.clear()
+        for sess in sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        if hasattr(self._local, "session"):
+            try:
+                delattr(self._local, "session")
+            except Exception:
+                pass
 
     def remote_path(self, subpath: str = "") -> str:
         """Join the configured remote root with a relative subpath."""
@@ -1054,6 +1389,8 @@ class GDriveAPIUploader(_BaseUploader):
                     creds = self._creds
                 sess = AuthorizedSession(creds)
             self._local.session = sess
+            with self._sessions_lock:
+                self._created_sessions.append(sess)
         return sess
 
     def _make_auth_request(self) -> Any:
@@ -1063,26 +1400,63 @@ class GDriveAPIUploader(_BaseUploader):
 
         return Request()
 
+    @staticmethod
+    def _credentials_need_refresh(creds: Any, margin_sec: float = 60.0) -> bool:
+        """Return True if `creds` are invalid or within `margin_sec` seconds of expiry."""
+        if not getattr(creds, "valid", True):
+            return True
+        expiry = getattr(creds, "expiry", None)
+        if isinstance(expiry, datetime):
+            if expiry.tzinfo is not None:
+                now = datetime.now(UTC)
+            else:
+                now = datetime.now(UTC).replace(tzinfo=None)
+            if (expiry - now).total_seconds() <= margin_sec:
+                return True
+        return False
+
     def _ensure_valid_credentials(self, session: Any) -> None:
-        """Refresh expired credentials once under lock before sending a request."""
+        """Refresh expired or soon-expiring credentials once under lock before sending a request."""
         creds = getattr(session, "credentials", None)
-        if creds is None or getattr(creds, "valid", True):
+        if creds is None or not self._credentials_need_refresh(creds):
             return
         with self._creds_lock:
-            if not getattr(creds, "valid", True) and hasattr(creds, "refresh"):
+            if self._credentials_need_refresh(creds) and hasattr(creds, "refresh"):
                 creds.refresh(self._make_auth_request())
 
-    def _force_refresh_credentials(self, session: Any) -> None:
-        """Force-refresh credentials under lock after a 401 Unauthorized response."""
+    def _current_token(self, session: Any) -> str | None:
+        """Return the current OAuth bearer token associated with `session`, if available."""
+        creds = getattr(session, "credentials", None) or self._creds
+        tok = getattr(creds, "token", None)
+        return str(tok) if tok is not None else None
+
+    def _force_refresh_credentials(
+        self,
+        session: Any,
+        failed_token: str | None = None,
+    ) -> None:
+        """Force-refresh credentials under lock after a 401 Unauthorized response.
+
+        When `failed_token` is supplied, skips refreshing if another worker thread already
+        rotated credentials to a newer token under `self._creds_lock`.
+        """
         with self._creds_lock:
             creds = getattr(session, "credentials", None) or self._creds
-            if creds is not None and hasattr(creds, "refresh"):
-                creds.refresh(self._make_auth_request())
+            if creds is None or not hasattr(creds, "refresh"):
+                return
+            if failed_token is not None:
+                cur_token = getattr(creds, "token", None)
+                if cur_token is not None and str(cur_token) != failed_token:
+                    return
+            creds.refresh(self._make_auth_request())
 
     def _backoff_delay(self, attempt: int, retry_after: float | None = None) -> float:
-        base = self.cfg.rclone.rcat_backoff_base_sec * (2 ** (attempt - 1))
+        max_backoff = 60.0
+        base = min(max_backoff, float(self.cfg.rclone.rcat_backoff_base_sec) * (2 ** (attempt - 1)))
+        if self._sleep is time.sleep:
+            base *= random.uniform(0.5, 1.0)
         if retry_after is not None and retry_after > base:
-            return retry_after
+            return min(300.0, float(retry_after))
         return base
 
     def _close_response(self, resp: Any) -> None:
@@ -1106,6 +1480,7 @@ class GDriveAPIUploader(_BaseUploader):
         max_attempts = max(1, int(self.cfg.rclone.retries))
         kwargs.setdefault("timeout", self.timeout_sec)
         retry_codes = _RETRYABLE_STATUS_CODES_WITH_403 if retry_403 else _RETRYABLE_STATUS_CODES
+        refreshed_401 = False
         last_err: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
@@ -1113,6 +1488,7 @@ class GDriveAPIUploader(_BaseUploader):
             try:
                 session = self._get_session()
                 self._ensure_valid_credentials(session)
+                used_token = self._current_token(session)
                 resp = session.request(method, url, **kwargs)
                 status = int(resp.status_code)
                 if status in expected_statuses:
@@ -1123,8 +1499,14 @@ class GDriveAPIUploader(_BaseUploader):
                 self._close_response(resp)
                 resp = None
 
-                if status == 401 and attempt < max_attempts:
-                    self._force_refresh_credentials(session)
+                if status == 401:
+                    if refreshed_401:
+                        raise _NonRetryableUploadError(
+                            f"{op_label} failed with HTTP 401 after credential refresh: {snippet}"
+                        )
+                    if attempt < max_attempts:
+                        self._force_refresh_credentials(session, failed_token=used_token)
+                        refreshed_401 = True
 
                 err = _HttpStatusError(
                     status,
@@ -1133,15 +1515,18 @@ class GDriveAPIUploader(_BaseUploader):
                 )
                 is_retryable = status in retry_codes or _is_rate_limit_403(status, snippet)
                 if not is_retryable:
-                    raise err
+                    raise _NonRetryableUploadError(str(err)) from err
                 last_err = err
+            except _NonRetryableUploadError:
+                self._close_response(resp)
+                raise
             except _HttpStatusError as exc:
                 self._close_response(resp)
                 last_err = exc
                 if exc.status_code not in retry_codes and not _is_rate_limit_403(
                     exc.status_code, str(exc)
                 ):
-                    raise RuntimeError(str(exc)) from exc
+                    raise _NonRetryableUploadError(str(exc)) from exc
             except (requests.RequestException, OSError, ValueError) as exc:
                 self._close_response(resp)
                 last_err = exc
@@ -1207,6 +1592,7 @@ class GDriveAPIUploader(_BaseUploader):
             try:
                 session = self._get_session()
                 self._ensure_valid_credentials(session)
+                used_token = self._current_token(session)
                 resp = session.request(
                     "GET",
                     f"{GDRIVE_API_BASE}/files",
@@ -1218,14 +1604,14 @@ class GDriveAPIUploader(_BaseUploader):
                     snippet = _response_text_snippet(resp)
                     retry_after = _parse_retry_after(getattr(resp, "headers", None))
                     if status == 401 and attempt < max_attempts:
-                        self._force_refresh_credentials(session)
+                        self._force_refresh_credentials(session, failed_token=used_token)
                     err = _HttpStatusError(
                         status,
                         f"Drive files.list failed with HTTP {status} for {name!r}: {snippet}",
                         retry_after=retry_after,
                     )
                     if status not in retry_codes and not _is_rate_limit_403(status, snippet):
-                        raise err
+                        raise _NonRetryableUploadError(str(err)) from err
                     last_err = err
                 else:
                     payload = resp.json()
@@ -1234,12 +1620,14 @@ class GDriveAPIUploader(_BaseUploader):
                             f"Unexpected Drive API files.list payload for {name!r}: {payload!r}"
                         )
                     return list(payload["files"])
+            except _NonRetryableUploadError:
+                raise
             except _HttpStatusError as exc:
                 last_err = exc
                 if exc.status_code not in retry_codes and not _is_rate_limit_403(
                     exc.status_code, str(exc)
                 ):
-                    raise RuntimeError(str(exc)) from exc
+                    raise _NonRetryableUploadError(str(exc)) from exc
             except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
                 last_err = exc
             finally:
@@ -1471,6 +1859,7 @@ class GDriveAPIUploader(_BaseUploader):
               - `("expired", status_code)` on 404/410
         """
         self._ensure_valid_credentials(session)
+        used_token = self._current_token(session)
         resp = session.request(
             "PUT",
             session_uri,
@@ -1492,7 +1881,7 @@ class GDriveAPIUploader(_BaseUploader):
             snippet = _response_text_snippet(resp)
             retry_after = _parse_retry_after(getattr(resp, "headers", None))
             if status == 401:
-                self._force_refresh_credentials(session)
+                self._force_refresh_credentials(session, failed_token=used_token)
             raise _HttpStatusError(
                 status,
                 f"Drive resumable status check failed with HTTP {status}: {snippet}",
@@ -1502,60 +1891,73 @@ class GDriveAPIUploader(_BaseUploader):
             self._close_response(resp)
 
     def _folder_may_contain(self, parent_id: str, filename: str) -> bool:
-        """Return True if `filename` might already exist in `parent_id` (populates once lazily)."""
+        """Return True if `filename` might already exist in `parent_id` (single-flight preload)."""
         with self._known_files_lock:
             known = self._known_files_by_folder.get(parent_id)
             if known is not None:
                 return filename in known
+            preload_lock = self._folder_preload_locks.setdefault(parent_id, threading.Lock())
 
-        # Lazily fetch existing filenames in this folder once (avoids 2 API calls per shard).
-        query = (
-            f"'{_escape_drive_query_value(parent_id)}' in parents "
-            f"and mimeType!='{GDRIVE_FOLDER_MIME}' and trashed=false"
-        )
-        names: set[str] = set()
-        page_token: str | None = None
-        while True:
-            params: dict[str, Any] = {
-                "q": query,
-                "fields": "nextPageToken,files(name)",
-                "pageSize": 1000,
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = self._request_with_retries(
-                "GET",
-                f"{GDRIVE_API_BASE}/files",
-                op_label=f"Drive preload folder listing {parent_id}",
-                params=params,
-                expected_statuses=frozenset({200}),
-                retry_403=True,
+        with preload_lock:
+            with self._known_files_lock:
+                known = self._known_files_by_folder.get(parent_id)
+                if known is not None:
+                    return filename in known
+
+            # Lazily fetch existing filenames in this folder once (avoids 2 API calls per shard).
+            query = (
+                f"'{_escape_drive_query_value(parent_id)}' in parents "
+                f"and mimeType!='{GDRIVE_FOLDER_MIME}' and trashed=false"
             )
-            try:
-                payload = resp.json()
-            finally:
-                self._close_response(resp)
-            if isinstance(payload, dict) and isinstance(payload.get("files"), list):
-                for entry in payload["files"]:
-                    nm = str(entry.get("name") or "")
-                    if nm:
-                        names.add(nm)
-            page_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
-            if not page_token:
-                break
+            names: set[str] = set()
+            page_token: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "q": query,
+                    "fields": "nextPageToken,files(name)",
+                    "pageSize": 1000,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = self._request_with_retries(
+                    "GET",
+                    f"{GDRIVE_API_BASE}/files",
+                    op_label=f"Drive preload folder listing {parent_id}",
+                    params=params,
+                    expected_statuses=frozenset({200}),
+                    retry_403=True,
+                )
+                try:
+                    payload = resp.json()
+                finally:
+                    self._close_response(resp)
+                if isinstance(payload, dict) and isinstance(payload.get("files"), list):
+                    for entry in payload["files"]:
+                        nm = str(entry.get("name") or "")
+                        if nm:
+                            names.add(nm)
+                page_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
+                if not page_token:
+                    break
 
-        with self._known_files_lock:
-            existing_set = self._known_files_by_folder.setdefault(parent_id, set())
-            existing_set.update(names)
-            return filename in existing_set
+            with self._known_files_lock:
+                existing_set = self._known_files_by_folder.setdefault(parent_id, set())
+                existing_set.update(names)
+                return filename in existing_set
 
     def _record_known_file(self, parent_id: str, filename: str) -> None:
         with self._known_files_lock:
             known = self._known_files_by_folder.get(parent_id)
             if known is not None:
                 known.add(filename)
+
+    def _forget_known_file(self, parent_id: str, filename: str) -> None:
+        with self._known_files_lock:
+            known = self._known_files_by_folder.get(parent_id)
+            if known is not None:
+                known.discard(filename)
 
     def _upload_resumable(
         self,
@@ -1592,9 +1994,7 @@ class GDriveAPIUploader(_BaseUploader):
                 ):
                     existing_id = None
                 else:
-                    existing = self._list_files_in_folder(
-                        parent_id, filename, exclude_folders=True
-                    )
+                    existing = self._list_files_in_folder(parent_id, filename, exclude_folders=True)
                     existing_id = str(_pick_latest_file(existing)["id"]) if existing else None
                 session_uri = self._initiate_resumable_upload(
                     parent_id=parent_id,
@@ -1612,33 +2012,37 @@ class GDriveAPIUploader(_BaseUploader):
 
                 offset = 0
                 restart_session = False
+                refreshed_401_for_offset = False
+                stalled_308_hits = 0
 
                 while not restart_session:
-                    if total_size == 0:
-                        chunk = b""
-                        headers = {
-                            "Content-Length": "0",
-                            "Content-Range": "bytes */0",
-                        }
-                    else:
-                        chunk_len = min(self.chunk_size, total_size - offset)
-                        chunk = read_chunk(offset, chunk_len)
-                        if not chunk:
-                            raise RuntimeError(
-                                "Unexpected EOF reading upload chunk "
-                                f"at offset {offset}/{total_size}"
-                            )
-                        end = offset + len(chunk) - 1
-                        headers = {
-                            "Content-Length": str(len(chunk)),
-                            "Content-Range": f"bytes {offset}-{end}/{total_size}",
-                            "Content-Type": content_type,
-                        }
-
+                    chunk: bytes | memoryview = b""
                     resp: Any = None
                     try:
+                        if total_size == 0:
+                            chunk = b""
+                            headers = {
+                                "Content-Length": "0",
+                                "Content-Range": "bytes */0",
+                            }
+                        else:
+                            chunk_len = min(self.chunk_size, total_size - offset)
+                            chunk = read_chunk(offset, chunk_len)
+                            if not chunk:
+                                raise RuntimeError(
+                                    "Unexpected EOF reading upload chunk "
+                                    f"at offset {offset}/{total_size}"
+                                )
+                            end = offset + len(chunk) - 1
+                            headers = {
+                                "Content-Length": str(len(chunk)),
+                                "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                                "Content-Type": content_type,
+                            }
+
                         session = self._get_session()
                         self._ensure_valid_credentials(session)
+                        used_token = self._current_token(session)
                         resp = session.request(
                             "PUT",
                             session_uri,
@@ -1656,12 +2060,40 @@ class GDriveAPIUploader(_BaseUploader):
                             return dict(meta)
                         if status == 308:
                             new_offset = _parse_range_end(resp.headers.get("Range"))
-                            if total_size > 0 and new_offset >= total_size:
+                            if total_size > 0 and not (0 <= new_offset < total_size):
                                 raise RuntimeError(
-                                    f"Drive returned 308 at EOF ({new_offset}/{total_size}) "
-                                    f"for {remote_path}"
+                                    f"Drive returned invalid 308 offset ({new_offset}/{total_size})"
+                                    f" for {remote_path}"
                                 )
+                            if new_offset > offset:
+                                rate_limit_hits = 0
+                                refreshed_401_for_offset = False
+                                stalled_308_hits = 0
+                                offset = new_offset
+                                continue
+                            stalled_308_hits += 1
+                            if stalled_308_hits >= max_attempts:
+                                raise RuntimeError(
+                                    f"Drive resumable upload stalled at byte offset "
+                                    f"{offset}/{total_size} after {stalled_308_hits} consecutive "
+                                    f"non-advancing HTTP 308 responses for {remote_path}"
+                                )
+                            delay = self._backoff_delay(stalled_308_hits)
+                            logger.warning(
+                                "Drive returned non-advancing HTTP 308 (offset %d -> %d/%d) "
+                                "for %s; retrying in %.1fs (stalled 308 %d/%d)...",
+                                offset,
+                                new_offset,
+                                total_size,
+                                remote_path,
+                                delay,
+                                stalled_308_hits,
+                                max_attempts,
+                            )
+                            self._close_response(resp)
+                            resp = None
                             offset = new_offset
+                            self._sleep(delay)
                             continue
                         if status in _SESSION_EXPIRED_STATUS_CODES:
                             raise _HttpStatusError(
@@ -1673,7 +2105,13 @@ class GDriveAPIUploader(_BaseUploader):
                         snippet = _response_text_snippet(resp)
                         retry_after = _parse_retry_after(getattr(resp, "headers", None))
                         if status == 401:
-                            self._force_refresh_credentials(session)
+                            if refreshed_401_for_offset:
+                                raise _NonRetryableUploadError(
+                                    f"Drive chunk PUT failed (HTTP 401 after refresh) "
+                                    f"for {remote_path}: {snippet}"
+                                )
+                            self._force_refresh_credentials(session, failed_token=used_token)
+                            refreshed_401_for_offset = True
                         err = _HttpStatusError(
                             status,
                             f"Drive chunk PUT failed (HTTP {status}) for {remote_path}: {snippet}",
@@ -1682,8 +2120,10 @@ class GDriveAPIUploader(_BaseUploader):
                         if status not in _RETRYABLE_STATUS_CODES and not _is_rate_limit_403(
                             status, snippet
                         ):
-                            raise RuntimeError(str(err))
+                            raise _NonRetryableUploadError(str(err)) from err
                         raise err
+                    except _NonRetryableUploadError:
+                        raise
                     except _HttpStatusError as exc:
                         if exc.status_code in _SESSION_EXPIRED_STATUS_CODES:
                             last_err = exc
@@ -1707,7 +2147,7 @@ class GDriveAPIUploader(_BaseUploader):
                         if exc.status_code not in _RETRYABLE_STATUS_CODES and not (
                             _is_rate_limit_403(exc.status_code, str(exc))
                         ):
-                            raise
+                            raise _NonRetryableUploadError(str(exc)) from exc
                         last_err = exc
                     except (requests.RequestException, OSError) as exc:
                         last_err = exc
@@ -1781,7 +2221,17 @@ class GDriveAPIUploader(_BaseUploader):
                             self._record_known_file(parent_id, filename)
                             return dict(value)
                         if state == "resume":
-                            offset = int(value)
+                            resumed_offset = int(value)
+                            if total_size > 0 and not (0 <= resumed_offset < total_size):
+                                raise RuntimeError(
+                                    f"Drive returned invalid resume offset "
+                                    f"({resumed_offset}/{total_size}) for {remote_path}"
+                                )
+                            if resumed_offset > offset:
+                                rate_limit_hits = 0
+                                refreshed_401_for_offset = False
+                                stalled_308_hits = 0
+                            offset = resumed_offset
                             logger.info(
                                 "Resuming Drive upload %s from byte offset %d/%d",
                                 remote_path,
@@ -1792,7 +2242,11 @@ class GDriveAPIUploader(_BaseUploader):
                         # expired session -> restart outer loop
                         restart_session = True
                         break
-                    except (_HttpStatusError, requests.RequestException, OSError) as status_exc:
+                    except _HttpStatusError as status_exc:
+                        if status_exc.status_code not in _RETRYABLE_STATUS_CODES and not (
+                            _is_rate_limit_403(status_exc.status_code, str(status_exc))
+                        ):
+                            raise _NonRetryableUploadError(str(status_exc)) from status_exc
                         last_err = status_exc
                         logger.warning(
                             "Drive status probe failed for %s (%s); will retry from offset %d",
@@ -1800,6 +2254,16 @@ class GDriveAPIUploader(_BaseUploader):
                             status_exc,
                             offset,
                         )
+                    except (requests.RequestException, OSError) as status_exc:
+                        last_err = status_exc
+                        logger.warning(
+                            "Drive status probe failed for %s (%s); will retry from offset %d",
+                            remote_path,
+                            status_exc,
+                            offset,
+                        )
+            except _NonRetryableUploadError:
+                raise
             except RuntimeError as exc:
                 last_err = exc
                 attempts_used += 1
@@ -1826,12 +2290,13 @@ class GDriveAPIUploader(_BaseUploader):
         remote_path: str,
         *,
         expected_md5: str | None = None,
+        expected_sha256: str | None = None,
         use_folder_cache: bool = False,
     ) -> int:
         """Upload in-memory bytes to Drive via resumable upload with size and MD5 verification."""
+        _ = expected_sha256
         if isinstance(data, io.BytesIO):
-            view = data.getbuffer()
-            try:
+            with data.getbuffer() as view:
                 size_bytes = len(view)
                 resolved_md5 = expected_md5 if expected_md5 else hashlib.md5(view).hexdigest()
 
@@ -1858,8 +2323,6 @@ class GDriveAPIUploader(_BaseUploader):
                     use_folder_cache=use_folder_cache,
                 )
                 return size_bytes
-            finally:
-                view.release()
 
         payload = bytes(data)
         size_bytes = len(payload)
@@ -1956,6 +2419,7 @@ class GDriveAPIUploader(_BaseUploader):
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         max_attempts = max(1, int(self.cfg.rclone.retries))
+        refreshed_401 = False
         last_err: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
@@ -1964,6 +2428,7 @@ class GDriveAPIUploader(_BaseUploader):
             try:
                 session = self._get_session()
                 self._ensure_valid_credentials(session)
+                used_token = self._current_token(session)
                 resp = session.request(
                     "GET",
                     f"{GDRIVE_API_BASE}/files/{file_id}",
@@ -1976,7 +2441,13 @@ class GDriveAPIUploader(_BaseUploader):
                     snippet = _response_text_snippet(resp)
                     retry_after = _parse_retry_after(getattr(resp, "headers", None))
                     if status == 401:
-                        self._force_refresh_credentials(session)
+                        if refreshed_401:
+                            raise _NonRetryableUploadError(
+                                f"Drive download failed with HTTP 401 after refresh "
+                                f"for {remote_path}: {snippet}"
+                            )
+                        self._force_refresh_credentials(session, failed_token=used_token)
+                        refreshed_401 = True
                     err = _HttpStatusError(
                         status,
                         f"Drive download failed with HTTP {status} for {remote_path}: {snippet}",
@@ -1985,7 +2456,7 @@ class GDriveAPIUploader(_BaseUploader):
                     if status not in _RETRYABLE_STATUS_CODES and not _is_rate_limit_403(
                         status, snippet
                     ):
-                        raise RuntimeError(str(err))
+                        raise _NonRetryableUploadError(str(err)) from err
                     raise err
 
                 md5 = hashlib.md5()
@@ -2001,6 +2472,9 @@ class GDriveAPIUploader(_BaseUploader):
                 self._verify_download_integrity(meta, remote_path, written, md5.hexdigest())
                 os.replace(tmp_path, dst)
                 return dst
+            except _NonRetryableUploadError:
+                tmp_path.unlink(missing_ok=True)
+                raise
             except (_HttpStatusError, requests.RequestException, OSError, RuntimeError) as exc:
                 tmp_path.unlink(missing_ok=True)
                 last_err = exc
@@ -2008,7 +2482,7 @@ class GDriveAPIUploader(_BaseUploader):
                     exc.status_code not in _RETRYABLE_STATUS_CODES
                     and not _is_rate_limit_403(exc.status_code, str(exc))
                 ):
-                    raise RuntimeError(str(exc)) from exc
+                    raise _NonRetryableUploadError(str(exc)) from exc
                 if attempt >= max_attempts:
                     break
                 ra = exc.retry_after if isinstance(exc, _HttpStatusError) else None
@@ -2041,6 +2515,7 @@ class GDriveAPIUploader(_BaseUploader):
         file_id = str(meta["id"])
 
         max_attempts = max(1, int(self.cfg.rclone.retries))
+        refreshed_401 = False
         last_err: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
@@ -2048,6 +2523,7 @@ class GDriveAPIUploader(_BaseUploader):
             try:
                 session = self._get_session()
                 self._ensure_valid_credentials(session)
+                used_token = self._current_token(session)
                 resp = session.request(
                     "GET",
                     f"{GDRIVE_API_BASE}/files/{file_id}",
@@ -2060,7 +2536,13 @@ class GDriveAPIUploader(_BaseUploader):
                     snippet = _response_text_snippet(resp)
                     retry_after = _parse_retry_after(getattr(resp, "headers", None))
                     if status == 401:
-                        self._force_refresh_credentials(session)
+                        if refreshed_401:
+                            raise _NonRetryableUploadError(
+                                f"Drive cat failed with HTTP 401 after refresh "
+                                f"for {remote_path}: {snippet}"
+                            )
+                        self._force_refresh_credentials(session, failed_token=used_token)
+                        refreshed_401 = True
                     err = _HttpStatusError(
                         status,
                         f"Drive cat failed with HTTP {status} for {remote_path}: {snippet}",
@@ -2069,7 +2551,7 @@ class GDriveAPIUploader(_BaseUploader):
                     if status not in _RETRYABLE_STATUS_CODES and not _is_rate_limit_403(
                         status, snippet
                     ):
-                        raise RuntimeError(str(err))
+                        raise _NonRetryableUploadError(str(err)) from err
                     raise err
 
                 buf = io.BytesIO()
@@ -2084,8 +2566,15 @@ class GDriveAPIUploader(_BaseUploader):
 
                 self._verify_download_integrity(meta, remote_path, written, md5.hexdigest())
                 return buf.getvalue()
+            except _NonRetryableUploadError:
+                raise
             except (_HttpStatusError, requests.RequestException, OSError, RuntimeError) as exc:
                 last_err = exc
+                if isinstance(exc, _HttpStatusError) and (
+                    exc.status_code not in _RETRYABLE_STATUS_CODES
+                    and not _is_rate_limit_403(exc.status_code, str(exc))
+                ):
+                    raise _NonRetryableUploadError(str(exc)) from exc
                 if attempt >= max_attempts:
                     break
                 ra = exc.retry_after if isinstance(exc, _HttpStatusError) else None
@@ -2180,10 +2669,6 @@ class GDriveAPIUploader(_BaseUploader):
             raise RuntimeError(f"Failed to resolve destination folder for {dst!r}")
 
         dst_existing = self._list_files_in_folder(dst_parent, dst_name, exclude_folders=True)
-        for entry in dst_existing:
-            entry_id = str(entry["id"])
-            if entry_id != src_id:
-                self._delete_file_by_id(entry_id, label=dst)
 
         if src_parent != dst_parent:
             self._patch_file(
@@ -2194,6 +2679,16 @@ class GDriveAPIUploader(_BaseUploader):
             )
         else:
             self._patch_file(src_id, dst_name)
+
+        # Delete old destination duplicates only AFTER PATCH succeeds so dst is never lost on error.
+        for entry in dst_existing:
+            entry_id = str(entry["id"])
+            if entry_id != src_id:
+                self._delete_file_by_id(entry_id, label=dst)
+
+        if len(src_files) <= 1:
+            self._forget_known_file(src_parent, src_name)
+        self._record_known_file(dst_parent, dst_name)
 
     def deletefile(self, remote_path: str) -> None:
         """Delete all non-trashed files matching `remote_path` (handles duplicate names)."""
@@ -2209,6 +2704,7 @@ class GDriveAPIUploader(_BaseUploader):
         files = self._list_files_in_folder(parent_id, filename, exclude_folders=True)
         for entry in files:
             self._delete_file_by_id(str(entry["id"]), label=remote_path)
+        self._forget_known_file(parent_id, filename)
 
     def list_remote_files(self, remote_dir: str, suffix: str = "") -> list[dict[str, Any]]:
         """List all non-trashed files in `remote_dir` via paginated Drive API v3 `files.list`."""
@@ -2283,49 +2779,58 @@ class GDriveAPIUploader(_BaseUploader):
             raise FileNotFoundError(f"Remote file not found on Google Drive: {remote_path}")
         file_id = str(meta["id"])
 
-        session = self._get_session()
-        self._ensure_valid_credentials(session)
-        resp = session.request(
+        resp = self._request_with_retries(
             "GET",
             f"{GDRIVE_API_BASE}/files/{file_id}",
+            op_label=f"Drive open_remote_stream {remote_path}",
             params={"alt": "media", "supportsAllDrives": "true"},
             stream=True,
-            timeout=self.timeout_sec,
+            expected_statuses=frozenset({200}),
+            retry_403=False,
         )
-        status = int(resp.status_code)
-        if status != 200:
-            snippet = _response_text_snippet(resp)
-            self._close_response(resp)
-            if status == 401:
-                self._force_refresh_credentials(session)
-            raise RuntimeError(
-                f"Drive open_remote_stream failed with HTTP {status} for {remote_path}: {snippet}"
-            )
 
         class _ChunkedRawReader(io.RawIOBase):
             def __init__(self, chunk_iter: Any) -> None:
                 self._iter = iter(chunk_iter)
-                self._buf = bytearray()
+                self._buf: memoryview | None = None
+                self._buf_pos: int = 0
 
             def readable(self) -> bool:
                 return True
 
             def readinto(self, b: Any) -> int:
-                view = memoryview(b).cast("B")
-                need = len(view)
-                if need == 0:
-                    return 0
-                while len(self._buf) == 0:
-                    try:
-                        chunk = next(self._iter)
-                    except StopIteration:
+                with memoryview(b).cast("B") as view:
+                    need = len(view)
+                    if need == 0:
                         return 0
-                    if chunk:
-                        self._buf.extend(chunk)
-                take = min(need, len(self._buf))
-                view[:take] = self._buf[:take]
-                del self._buf[:take]
-                return take
+                    while self._buf is None or self._buf_pos >= len(self._buf):
+                        if self._buf is not None:
+                            self._buf.release()
+                            self._buf = None
+                            self._buf_pos = 0
+                        try:
+                            chunk = next(self._iter)
+                        except StopIteration:
+                            return 0
+                        if chunk:
+                            self._buf = memoryview(chunk).cast("B")
+                            self._buf_pos = 0
+                    end = min(len(self._buf), self._buf_pos + need)
+                    take = end - self._buf_pos
+                    view[:take] = self._buf[self._buf_pos : end]
+                    self._buf_pos = end
+                    if self._buf_pos >= len(self._buf):
+                        self._buf.release()
+                        self._buf = None
+                        self._buf_pos = 0
+                    return take
+
+            def close(self) -> None:
+                if self._buf is not None:
+                    self._buf.release()
+                    self._buf = None
+                    self._buf_pos = 0
+                super().close()
 
         raw_reader = _ChunkedRawReader(resp.iter_content(chunk_size=_STREAM_IO_CHUNK_SIZE))
         buffered = io.BufferedReader(raw_reader, buffer_size=_STREAM_IO_CHUNK_SIZE)

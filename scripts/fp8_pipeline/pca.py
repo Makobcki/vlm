@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -58,14 +59,17 @@ class FrozenDinoPCA:
             "n_patches": int(self.n_patches),
             "model_id": str(self.model_id),
         }
-        tmp = out.with_suffix(".pt.tmp")
-        torch.save(payload, tmp)
-        tmp.replace(out)
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+        try:
+            torch.save(payload, tmp)
+            os.replace(tmp, out)
+        finally:
+            tmp.unlink(missing_ok=True)
         return out
 
     @classmethod
     def load(cls, path: str | Path) -> FrozenDinoPCA:
-        """Load frozen dino_pca.pt; raises FileNotFoundError if missing."""
+        """Load frozen dino_pca.pt; raises FileNotFoundError if missing or ValueError if invalid."""
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(
@@ -73,10 +77,37 @@ class FrozenDinoPCA:
                 "Run `uv run python scripts/fit_pca.py` before starting the main pipeline."
             )
         data: dict[str, Any] = torch.load(p, map_location="cpu", weights_only=True)
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid dino_pca.pt payload in {p}: expected dict")
+        for key in ("mean", "components", "explained_variance_ratio"):
+            if key not in data or not isinstance(data[key], torch.Tensor):
+                raise ValueError(f"Missing or non-tensor key {key!r} in {p}")
         mean = data["mean"].float()
         components = data["components"].float()
         evr = data["explained_variance_ratio"].float()
+        if mean.ndim != 1 or components.ndim != 2 or evr.ndim != 1:
+            raise ValueError(
+                f"Invalid PCA tensor ranks in {p}: mean={tuple(mean.shape)}, "
+                f"components={tuple(components.shape)}, evr={tuple(evr.shape)}"
+            )
         d_out, d_in = int(components.shape[0]), int(components.shape[1])
+        if d_out <= 0 or d_in <= 0:
+            raise ValueError(f"Invalid PCA dimensions in {p}: d_in={d_in}, d_out={d_out}")
+        if int(mean.shape[0]) != d_in:
+            raise ValueError(
+                f"PCA mean/components dim mismatch in {p}: mean={mean.shape[0]} vs d_in={d_in}"
+            )
+        if int(evr.shape[0]) != d_out:
+            raise ValueError(
+                f"PCA explained_variance_ratio dim mismatch in {p}: "
+                f"evr={evr.shape[0]} vs d_out={d_out}"
+            )
+        if (
+            not torch.isfinite(mean).all()
+            or not torch.isfinite(components).all()
+            or not torch.isfinite(evr).all()
+        ):
+            raise ValueError(f"Corrupted non-finite values in {p}")
         return cls(
             mean=mean,
             components=components,
@@ -125,6 +156,8 @@ class StreamingDinoPCABuilder:
         arr = np.ascontiguousarray(patches, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] == 0:
             return
+        if not np.isfinite(arr).all():
+            raise ValueError("Non-finite (NaN/Inf) values in DINOv3 patch features.")
         if self.d_in is None:
             self.d_in = int(arr.shape[1])
         elif arr.shape[1] != self.d_in:

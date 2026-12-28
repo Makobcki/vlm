@@ -60,6 +60,11 @@ class BucketSmokeReport:
     recompile_warnings: int
 
 
+def _infer_shape_tier(height: int, width: int) -> int:
+    """Infer canonical resolution tier (`512` or `1024`) from bucket dimensions."""
+    return 1024 if max(height, width) > 768 else 512
+
+
 def parse_shapes(text: str) -> list[tuple[int, int]]:
     """Parse comma-separated `HxW` bucket resolutions."""
     shapes: list[tuple[int, int]] = []
@@ -131,9 +136,7 @@ def _verify_encoded_items(
             )
         if not (math.isfinite(item.latent.scale) and item.latent.scale > 0.0):
             raise AssertionError(f"Sample {idx} invalid latent scale: {item.latent.scale}")
-        lat_f32 = dequantize_fp8_e4m3fn(
-            item.latent.raw_bytes, item.latent.shape, item.latent.scale
-        )
+        lat_f32 = dequantize_fp8_e4m3fn(item.latent.raw_bytes, item.latent.shape, item.latent.scale)
         if not bool(torch.isfinite(lat_f32).all()):
             raise AssertionError(f"Sample {idx} dequantized latent contains NaN/Inf!")
         lat_tensors.append(lat_f32)
@@ -152,6 +155,10 @@ def _verify_encoded_items(
             )
             if not bool(torch.isfinite(dino_f32).all()):
                 raise AssertionError(f"Sample {idx} dequantized dino_pca contains NaN/Inf!")
+        elif item.dino_pca is not None:
+            raise AssertionError(
+                f"Sample {idx} unexpectedly included dino_pca payload when expect_dino=False."
+            )
 
         if item.text_emb.shape != (item.caption_len, d_txt_expected):
             raise AssertionError(
@@ -166,6 +173,11 @@ def _verify_encoded_items(
             )
             if not bool(torch.isfinite(txt_f32).all()):
                 raise AssertionError(f"Sample {idx} dequantized text_emb contains NaN/Inf!")
+        elif item.text_emb.raw_bytes != b"" or item.text_emb.scale != 1.0:
+            raise AssertionError(
+                f"Sample {idx} empty caption (caption_len=0) must have raw_bytes=b'' and "
+                f"scale=1.0, got len={len(item.text_emb.raw_bytes)}, scale={item.text_emb.scale}."
+            )
 
     cat_lat = torch.stack(lat_tensors, dim=0)
     return float(cat_lat.mean().item()), float(cat_lat.std().item())
@@ -187,16 +199,36 @@ def run_tpu_smoke_check(
     resolution_tier: int = 512,
 ) -> list[BucketSmokeReport]:
     """Execute synthetic multi-bucket + partial-tail smoke test on an encoder instance."""
+    if not shapes:
+        raise ValueError("shapes must contain at least one (height, width) bucket.")
     if iters < 2:
         raise ValueError("iters must be >= 2 to verify repeat-pass non-recompilation.")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+    if max_text_len < 1:
+        raise ValueError(f"max_text_len must be >= 1, got {max_text_len}.")
+
+    inferred_tiers = {_infer_shape_tier(h, w) for h, w in shapes}
+    if len(inferred_tiers) > 1:
+        raise ValueError(
+            "Mixed 512px and 1024px bucket shapes in a single smoke run are not supported: "
+            f"{shapes}."
+        )
+
+    is_xla_backend = str(getattr(encoder, "backend", "xla")).strip().lower() == "xla"
+    if hasattr(encoder, "_xla_warmup_buckets_target"):
+        cur_target = int(getattr(encoder, "_xla_warmup_buckets_target", 8))
+        encoder._xla_warmup_buckets_target = max(cur_target, 8, len(shapes))
 
     expect_dino = (
         True if resolution_tier == 512 else bool(getattr(encoder, "save_dino_1024", False))
     )
     reports: list[BucketSmokeReport] = []
     cur_bs = max(1, int(batch_size))
+    initial_warns = int(getattr(encoder, "_xla_recompile_warnings", 0))
 
     for s_idx, (h, w) in enumerate(shapes):
+        warns_before = int(getattr(encoder, "_xla_recompile_warnings", 0))
         if hasattr(encoder, "effective_batch_size"):
             cur_bs = min(cur_bs, int(encoder.effective_batch_size(resolution_tier)))
         rgb = generate_synthetic_rgb_batch(cur_bs, h, w, seed=100 + s_idx)
@@ -251,15 +283,17 @@ def run_tpu_smoke_check(
                         prompts = prompts[:cur_bs]
             else:
                 repeat_secs.append(elapsed)
-                if timing.get("xla_first_compile") is True:
-                    raise AssertionError(
-                        f"Unexpected XLA first-compile flag on repeat iter {it + 1} for {h}x{w}!"
-                    )
-                if elapsed > recompile_threshold_sec:
-                    raise AssertionError(
-                        f"Repeat pass #{it + 1} for bucket {h}x{w} took {elapsed:.2f}s "
-                        f"(> {recompile_threshold_sec:.1f}s — possible XLA recompilation)!"
-                    )
+                if is_xla_backend:
+                    if timing.get("xla_first_compile") is True:
+                        raise AssertionError(
+                            f"Unexpected XLA first-compile flag on repeat iter {it + 1} "
+                            f"for {h}x{w}!"
+                        )
+                    if elapsed > recompile_threshold_sec:
+                        raise AssertionError(
+                            f"Repeat pass #{it + 1} for bucket {h}x{w} took {elapsed:.2f}s "
+                            f"(> {recompile_threshold_sec:.1f}s — possible XLA recompilation)!"
+                        )
 
         # Verify partial tail batch padding + CPU slicing on the first bucket without recompiling
         if s_idx == 0 and cur_bs > 1:
@@ -291,19 +325,21 @@ def run_tpu_smoke_check(
                     f"Empty prompt in tail batch must produce caption_len=0, got "
                     f"{tail_items[-1].caption_len}."
                 )
-            tail_timing = getattr(encoder, "last_batch_timing_ms", None) or {}
-            if tail_timing.get("xla_first_compile") is True:
-                raise AssertionError(
-                    f"Partial tail batch (N={tail_n} < B={cur_bs}) triggered XLA compile!"
-                )
-            if tail_sec > recompile_threshold_sec:
-                raise AssertionError(
-                    f"Partial tail batch (N={tail_n}) took {tail_sec:.2f}s "
-                    f"(> {recompile_threshold_sec:.1f}s threshold — possible XLA recompilation)!"
-                )
+            if is_xla_backend:
+                tail_timing = getattr(encoder, "last_batch_timing_ms", None) or {}
+                if tail_timing.get("xla_first_compile") is True:
+                    raise AssertionError(
+                        f"Partial tail batch (N={tail_n} < B={cur_bs}) triggered XLA compile!"
+                    )
+                if tail_sec > recompile_threshold_sec:
+                    raise AssertionError(
+                        f"Partial tail batch (N={tail_n}) took {tail_sec:.2f}s "
+                        f"(> {recompile_threshold_sec:.1f}s threshold — possible XLA recompile)!"
+                    )
 
         mean_repeat = sum(repeat_secs) / max(1, len(repeat_secs))
         steady_ips = cur_bs / max(1e-6, mean_repeat)
+        warns_delta = int(getattr(encoder, "_xla_recompile_warnings", 0)) - warns_before
         reports.append(
             BucketSmokeReport(
                 height=h,
@@ -314,12 +350,12 @@ def run_tpu_smoke_check(
                 steady_img_per_sec=steady_ips,
                 latent_mean=lat_mean,
                 latent_std=lat_std,
-                recompile_warnings=int(getattr(encoder, "_xla_recompile_warnings", 0)),
+                recompile_warnings=warns_delta,
             )
         )
 
-    total_warns = int(getattr(encoder, "_xla_recompile_warnings", 0))
-    if total_warns > 0:
+    total_warns = int(getattr(encoder, "_xla_recompile_warnings", 0)) - initial_warns
+    if is_xla_backend and total_warns > 0:
         raise AssertionError(f"Detected {total_warns} XLA recompilation warning(s) during smoke.")
     return reports
 
@@ -385,22 +421,29 @@ def main() -> int:
 
     cfg = load_config(args.config)
     shapes = parse_shapes(args.shapes)
-    resolution_tier = 1024 if max(max(h, w) for h, w in shapes) > 768 else 512
+    tiers = {_infer_shape_tier(h, w) for h, w in shapes}
+    if len(tiers) > 1:
+        parser.error(
+            "Mixed 512px and 1024px bucket shapes in --shapes are not supported in one run; "
+            "specify shapes from a single resolution tier."
+        )
+    resolution_tier = next(iter(tiers))
     if args.batch_size is not None:
+        if args.batch_size < 1:
+            parser.error("--batch-size must be >= 1.")
         if resolution_tier == 1024:
-            cfg.runtime.batch_size_1024 = max(1, int(args.batch_size))
+            cfg.runtime.batch_size_1024 = int(args.batch_size)
         else:
-            cfg.runtime.batch_size_512 = max(1, int(args.batch_size))
+            cfg.runtime.batch_size_512 = int(args.batch_size)
 
     pool_key = "golden_pool" if resolution_tier == 1024 else "base_pool"
     default_text_len = 128 if resolution_tier == 1024 else 64
-    max_text_len = int(
-        cfg.raw.get("dataset_mix", {}).get(pool_key, {}).get("max_text_len", default_text_len)
-    )
-    d_txt_expected = int(
-        cfg.raw.get("models", {}).get("text_encoder", {}).get("expected_hidden_size", 1024)
-    )
-    dino_pca_dim = int(cfg.raw.get("tensor_contract", {}).get("dino_pca_dim", 64))
+    mix_sec = cfg.raw.get("dataset_mix") or {}
+    pool_sec = mix_sec.get(pool_key) or {}
+    max_text_len = int(pool_sec.get("max_text_len", default_text_len))
+    txt_sec = (cfg.raw.get("models") or {}).get("text_encoder") or {}
+    d_txt_expected = int(txt_sec.get("expected_hidden_size", 1024))
+    dino_pca_dim = int((cfg.raw.get("tensor_contract") or {}).get("dino_pca_dim", 64))
 
     manifest = ModelsManifest.load(cfg.models_manifest_path)
     pca = require_dino_pca(cfg.pca_path)

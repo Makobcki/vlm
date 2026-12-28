@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import io
 import json
 import logging
 import math
@@ -23,7 +22,11 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from fp8_pipeline.bucketing import assign_bucket_no_upscale, smart_crop_resize  # noqa: E402
+from fp8_pipeline.bucketing import (  # noqa: E402
+    assign_bucket_no_upscale,
+    decode_and_validate_image,
+    smart_crop_resize,
+)
 from fp8_pipeline.config import PipelineConfig, load_config  # noqa: E402
 from fp8_pipeline.encoders import UnifiedFP8Encoder, flux2_bn_denormalize  # noqa: E402
 from fp8_pipeline.fp8 import dequantize_fp8_e4m3fn  # noqa: E402
@@ -57,7 +60,8 @@ def _iter_validation_samples(
 ) -> list[RawStreamSample]:
     """Collect `num_samples` samples strictly in RAM (zero disk writes)."""
     if source_mode == "synthetic":
-        return list(generate_synthetic_stream("base", count=num_samples, resolution=resolution))
+        pool_name = "golden" if resolution == 1024 else "base"
+        return list(generate_synthetic_stream(pool_name, count=num_samples, resolution=resolution))
 
     if source_mode == "danbooru2026":
         pool_name = "golden" if resolution == 1024 else "base"
@@ -95,10 +99,15 @@ def _iter_validation_samples(
             stats_out=stream_stats,
         )
         out_booru: list[RawStreamSample] = []
-        for sample in stream:
-            out_booru.append(sample)
-            if len(out_booru) >= num_samples:
-                break
+        try:
+            for sample in stream:
+                out_booru.append(sample)
+                if len(out_booru) >= num_samples:
+                    break
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
         if stream_stats is not None:
             logger.info(
                 "Danbooru2026 validation hit-rate: archives=%d scanned=%d matched=%d "
@@ -123,10 +132,15 @@ def _iter_validation_samples(
         seed=42,
     )
     out: list[RawStreamSample] = []
-    for sample in stream:
-        out.append(sample)
-        if len(out) >= num_samples:
-            break
+    try:
+        for sample in stream:
+            out.append(sample)
+            if len(out) >= num_samples:
+                break
+    finally:
+        close_fn = getattr(stream, "close", None)
+        if callable(close_fn):
+            close_fn()
     return out
 
 
@@ -193,11 +207,20 @@ def run_validation(
     if not raw_samples:
         raise RuntimeError("No valid samples collected for validation.")
 
-    # Bucket & smart crop in memory
+    # Bucket & smart crop in memory (EXIF + alpha composite + corrupt/geometry guards)
     bucketed: dict[tuple[int, int], list[tuple[RawStreamSample, np.ndarray]]] = {}
+    min_file_bytes = 0 if source_mode == "synthetic" else cfg.filters.min_file_bytes
     for s in raw_samples:
-        with Image.open(io.BytesIO(s.raw_bytes)) as opened:
-            rgb_im = opened.convert("RGB")
+        rgb_im, check = decode_and_validate_image(
+            s.raw_bytes,
+            min_short_side=resolution,
+            min_file_bytes=min_file_bytes,
+            max_aspect_ratio=cfg.filters.max_aspect_ratio,
+        )
+        s.raw_bytes = b""
+        if rgb_im is None or not check.ok:
+            continue
+        try:
             b_hw = assign_bucket_no_upscale(rgb_im.width, rgb_im.height, base_res=resolution)
             if b_hw is None:
                 continue
@@ -207,8 +230,13 @@ def run_validation(
                 target_w=b_hw[1],
                 portrait_y_offset=cfg.filters.portrait_crop_y_offset,
             )
-            s.raw_bytes = b""
-            bucketed.setdefault(b_hw, []).append((s, cropped))
+        finally:
+            rgb_im.close()
+        bucketed.setdefault(b_hw, []).append((s, cropped))
+    if not bucketed:
+        raise RuntimeError(
+            f"No valid samples remained after decode/bucketing for resolution={resolution}."
+        )
 
     max_text_len = (
         int(cfg.raw["dataset_mix"]["golden_pool"]["max_text_len"])
@@ -336,7 +364,7 @@ def run_validation(
                 sample_key=f"val_{idx_counter:05d}",
                 orig_id=s.orig_id,
                 source=s.source,
-                pool="base",
+                pool=s.pool,
                 resolution_tier=resolution,
                 bucket_hw=(bh, bw),
                 rating=s.rating,
@@ -351,18 +379,63 @@ def run_validation(
             )
         )
 
-    # Pack into in-memory BytesIO WebDataset .tar and verify zero-disk readback
+    # Pack into in-memory BytesIO WebDataset .tar and verify zero-disk round-trip integrity
+    shard_pool = encoded_samples[0].pool
     packed = pack_samples_to_bytesio(
         samples=encoded_samples,
         shard_name=f"validate_{resolution}px.tar",
-        pool="base",
+        pool=shard_pool,
         resolution_tier=resolution,
         shuffle_seed=42,
     )
-    read_back = read_webdataset_shard(packed.tar_buffer, dequantize=True)
-    assert len(read_back) == len(encoded_samples)
-    avg_sample_kb = (packed.size_bytes / max(1, packed.num_samples)) / 1024.0
-    packed.tar_buffer.close()
+    try:
+        read_back = read_webdataset_shard(packed.tar_buffer, dequantize=True)
+        assert len(read_back) == len(encoded_samples)
+        by_key = {es.sample_key: es for es in encoded_samples}
+        for rb in read_back:
+            prefix = str(rb["prefix"])
+            _, sample_key = prefix.split("_", 1)
+            orig = by_key[sample_key]
+            meta = rb["meta"]
+            assert meta["orig_id"] == orig.orig_id
+            assert meta["source"] == orig.source
+            assert meta["pool"] == orig.pool
+            assert meta["resolution_tier"] == orig.resolution_tier
+            assert meta["bucket_hw"] == [orig.bucket_hw[0], orig.bucket_hw[1]]
+            assert meta["has_dino"] is orig.has_dino
+            assert meta["caption_len"] == orig.caption_len
+            assert meta["formatted_caption"] == orig.formatted_caption
+
+            tinfo = meta["tensors"]
+            assert tuple(tinfo["latent"]["shape"]) == orig.latent.shape
+            assert math.isclose(
+                float(tinfo["latent"]["scale"]), orig.latent.scale, rel_tol=1e-6, abs_tol=1e-12
+            )
+            assert tuple(rb["latent"].shape) == orig.latent.shape
+
+            assert tuple(tinfo["text_emb"]["shape"]) == orig.text_emb.shape
+            assert math.isclose(
+                float(tinfo["text_emb"]["scale"]), orig.text_emb.scale, rel_tol=1e-6, abs_tol=1e-12
+            )
+            assert tuple(rb["text_emb"].shape) == orig.text_emb.shape
+
+            if orig.dino_pca is not None:
+                assert rb["dino_pca"] is not None
+                assert tuple(tinfo["dino_pca"]["shape"]) == orig.dino_pca.shape
+                assert math.isclose(
+                    float(tinfo["dino_pca"]["scale"]),
+                    orig.dino_pca.scale,
+                    rel_tol=1e-6,
+                    abs_tol=1e-12,
+                )
+                assert tuple(rb["dino_pca"].shape) == orig.dino_pca.shape
+            else:
+                assert rb["dino_pca"] is None
+                assert "dino_pca" not in tinfo
+
+        avg_sample_kb = (packed.size_bytes / max(1, packed.num_samples)) / 1024.0
+    finally:
+        packed.tar_buffer.close()
 
     # Latent distribution & step-0 Rectified Flow MSE E[(eps - x0)^2]
     cat_lat = torch.cat(all_norm_latents, dim=0)

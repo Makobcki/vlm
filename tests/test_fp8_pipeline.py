@@ -2426,7 +2426,7 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_l4.runtime.qwen_compile_mode == "default"
     assert cfg_l4.runtime.isolate_gpu_process is True
     assert cfg_a100.runtime.cudnn_benchmark is True
-    assert cfg_a100.runtime.upload_workers == 4
+    assert cfg_a100.runtime.upload_workers == 2
     assert cfg_a100.runtime.isolate_gpu_process is True
     assert cfg_a100.runtime.gpu_pacing_enabled is False
     assert cfg_a100.runtime.resize_resample == "bicubic"
@@ -7235,3 +7235,119 @@ def test_parallel_range_http_stream_order_auth_redirect_and_errors() -> None:
     )
     assert isinstance(st_seq, src_mod.ResumableHTTPStream)
     st_seq.close()
+
+
+def test_gdrive_rate_limit_403_truncated_qpm_retries_on_post(tmp_path: Path) -> None:
+    """Verify 403 QPM rateLimitExceeded (>500-char JSON body) retries cleanly on POST initiate."""
+    from fp8_pipeline.uploader import GDriveAPIUploader, _is_rate_limit_403
+
+    qpm_body = (
+        '{\n  "error": {\n    "code": 403,\n'
+        '    "message": "Quota exceeded for quota metric \'Queries\' and limit '
+        "'Previous quota: Requests per minute' of service 'drive.googleapis.com' "
+        "for consumer 'project_number:522309567947'.\",\n"
+        '    "errors": [\n      {\n'
+        '        "message": "Quota exceeded for quota metric \'Queries\' and limit '
+        "'Previous quota: Requests per minute' of service 'drive.googleapis.com' "
+        "for consumer 'project_number:522309567947'.\",\n"
+        '        "domain": "usageLimits",\n'
+        '        "reason": "rateLimitExceeded"\n      }\n    ]\n  }\n}'
+    )
+    assert _is_rate_limit_403(403, qpm_body) is True
+    # Even if pre-truncated at 500 chars mid-word ("rateLimitExceede..."), QPM is still retryable
+    assert _is_rate_limit_403(403, qpm_body[:500] + "...") is True
+    assert _is_rate_limit_403(403, '{"reason": "storageQuotaExceeded"}') is False
+    assert _is_rate_limit_403(403, '{"reason": "dailyLimitExceeded"}') is False
+
+    cfg = load_config(ROOT / "config_colab_a100_10m.yaml")
+    cfg.env.state_dir = tmp_path / "st_403"
+    cfg.rclone.retries = 3
+    calls = {"post": 0}
+
+    class _Fake403Resp:
+        def __init__(self, status_code: int, text: str = "", headers: dict[str, str] | None = None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {}
+
+        def close(self) -> None:
+            return None
+
+    class _Fake403Session:
+        def request(self, method: str, url: str, **_kw: Any) -> _Fake403Resp:
+            if (
+                method == "POST"
+                and "uploadType=resumable" in url
+                or (method == "POST" and _kw.get("params", {}).get("uploadType") == "resumable")
+            ):
+                calls["post"] += 1
+                if calls["post"] == 1:
+                    return _Fake403Resp(403, qpm_body)
+                return _Fake403Resp(200, "", {"Location": "https://upload.example/session-1"})
+            return _Fake403Resp(200, "{}")
+
+    uploader = GDriveAPIUploader(
+        cfg,
+        session_factory=_Fake403Session,  # type: ignore[arg-type]
+        sleep_fn=lambda _: None,
+    )
+    session_uri = uploader._initiate_resumable_upload(
+        parent_id="parent123",
+        filename="base_512px_005718.tar",
+        total_size=1024,
+    )
+    assert session_uri == "https://upload.example/session-1"
+    assert calls["post"] == 2
+
+
+def test_fast_webp_header_and_fused_libwebp_decode() -> None:
+    """Verify 0-GIL RIFF/WEBP header parser and fused libwebp decode+crop+scale accuracy."""
+    from fp8_pipeline.bucketing import (
+        decode_webp_crop_resize_rgb,
+        parse_webp_header,
+        smart_crop_resize,
+    )
+
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 256, size=(960, 1280, 3), dtype=np.uint8)
+    # Smooth gradient so lossy/area comparison is meaningful
+    yy, xx = np.meshgrid(
+        np.linspace(0, 255, 960, dtype=np.float32),
+        np.linspace(0, 255, 1280, dtype=np.float32),
+        indexing="ij",
+    )
+    arr[:, :, 0] = yy.astype(np.uint8)
+    arr[:, :, 1] = xx.astype(np.uint8)
+    arr[:, :, 2] = ((xx + yy) * 0.5).astype(np.uint8)
+    im = Image.fromarray(arr, mode="RGB")
+
+    # 1. Lossy VP8 WebP
+    buf_lossy = io.BytesIO()
+    im.save(buf_lossy, format="WEBP", quality=95)
+    raw_lossy = buf_lossy.getvalue()
+    hdr_lossy = parse_webp_header(raw_lossy)
+    assert hdr_lossy == (1280, 960, False, False, False)
+
+    # 2. Lossless VP8L WebP (opaque & RGBA)
+    buf_ll = io.BytesIO()
+    im.save(buf_ll, format="WEBP", lossless=True)
+    hdr_ll = parse_webp_header(buf_ll.getvalue())
+    assert hdr_ll == (1280, 960, False, False, False)
+
+    rgba_arr = np.concatenate([arr, np.full((960, 1280, 1), 128, dtype=np.uint8)], axis=2)
+    buf_rgba = io.BytesIO()
+    Image.fromarray(rgba_arr, mode="RGBA").save(buf_rgba, format="WEBP", lossless=True)
+    hdr_rgba = parse_webp_header(buf_rgba.getvalue())
+    assert hdr_rgba is not None
+    assert hdr_rgba[:2] == (1280, 960) and hdr_rgba[2] is True
+
+    # 3. Fused libwebp decode+crop+scale vs PIL reference (when libwebp is available)
+    out_fast = decode_webp_crop_resize_rgb(
+        raw_lossy, src_w=1280, src_h=960, target_h=448, target_w=608
+    )
+    if out_fast is not None:
+        assert out_fast.shape == (448, 608, 3) and out_fast.dtype == np.uint8
+        with Image.open(io.BytesIO(raw_lossy)) as opened:
+            ref = smart_crop_resize(opened.convert("RGB"), target_h=448, target_w=608)
+        mae = float(np.abs(out_fast.astype(np.float32) - ref.astype(np.float32)).mean())
+        assert mae < 2.0, f"libwebp fused decode MAE too high: {mae:.2f}"

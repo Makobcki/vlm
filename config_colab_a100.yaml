@@ -189,7 +189,8 @@ runtime:
   qwen_compile_mode: "reduce-overhead"
   cudnn_benchmark: true
   qwen_quantization: "none"
-  # Larger shards halve Drive API overhead (~480-512 MB per shard, 4 parallel pack+upload workers)
+  # Larger shards halve Drive API overhead (~480-512 MB per shard, 2 parallel pack+upload workers
+  # avoid Colab shared Drive API QPM bursts while sustaining ~175 img/s)
   shard_target_mb: 480
   shard_max_mb: 512
   # Must stay >= 8 buckets * batch_size_512 (384) so partial batches never bypass torch.compile
@@ -198,7 +199,7 @@ runtime:
   prefetch_per_source: 64
   decode_workers: 12
   danbooru_stream_workers: 8
-  upload_workers: 4
+  upload_workers: 2
   # Run GPU encoders in a dedicated spawn process (zero GIL contention from I/O/decode/pack threads)
   isolate_gpu_process: true
   # Datacenter A100-SXM4: disable thermal micro-batch pacing so compiled CUDA Graphs never drop to eager

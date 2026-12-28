@@ -131,17 +131,22 @@ def _is_rate_limit_403(status_code: int, body: str) -> bool:
     if status_code != 403:
         return False
     lowered = body.lower()
-    if "storagequotaexceeded" in lowered or "dailylimitexceeded" in lowered:
+    if (
+        "storagequotaexceeded" in lowered
+        or "dailylimitexceeded" in lowered
+        or "teamdrivefilelimitexceeded" in lowered
+    ):
         return False
     return (
-        "ratelimitexceeded" in lowered
-        or "userratelimitexceeded" in lowered
+        "ratelimitexceed" in lowered
         or "rate limit" in lowered
+        or "requests per minute" in lowered
+        or ("quota exceeded" in lowered and ("queries" in lowered or "usagelimits" in lowered))
     )
 
 
-def _response_text_snippet(resp: Any, limit: int = 500) -> str:
-    """Safely extract a short error snippet from a requests-like response object."""
+def _response_text_snippet(resp: Any, limit: int = 1024) -> str:
+    """Safely extract an error snippet from a requests-like response object."""
     try:
         text = getattr(resp, "text", "") or ""
     except Exception:
@@ -1494,6 +1499,7 @@ class GDriveAPIUploader(_BaseUploader):
                 if status in expected_statuses:
                     return resp
 
+                raw_body = _response_text_snippet(resp, limit=8192)
                 snippet = _response_text_snippet(resp)
                 retry_after = _parse_retry_after(getattr(resp, "headers", None))
                 self._close_response(resp)
@@ -1513,7 +1519,9 @@ class GDriveAPIUploader(_BaseUploader):
                     f"{op_label} failed with HTTP {status}: {snippet}",
                     retry_after=retry_after,
                 )
-                is_retryable = status in retry_codes or _is_rate_limit_403(status, snippet)
+                is_retryable = status in retry_codes or _is_rate_limit_403(
+                    status, raw_body or snippet
+                )
                 if not is_retryable:
                     raise _NonRetryableUploadError(str(err)) from err
                 last_err = err
@@ -1601,6 +1609,7 @@ class GDriveAPIUploader(_BaseUploader):
                 )
                 status = int(resp.status_code)
                 if status != 200:
+                    raw_body = _response_text_snippet(resp, limit=8192)
                     snippet = _response_text_snippet(resp)
                     retry_after = _parse_retry_after(getattr(resp, "headers", None))
                     if status == 401 and attempt < max_attempts:
@@ -1610,7 +1619,9 @@ class GDriveAPIUploader(_BaseUploader):
                         f"Drive files.list failed with HTTP {status} for {name!r}: {snippet}",
                         retry_after=retry_after,
                     )
-                    if status not in retry_codes and not _is_rate_limit_403(status, snippet):
+                    if status not in retry_codes and not _is_rate_limit_403(
+                        status, raw_body or snippet
+                    ):
                         raise _NonRetryableUploadError(str(err)) from err
                     last_err = err
                 else:

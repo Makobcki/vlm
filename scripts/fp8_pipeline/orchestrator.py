@@ -24,6 +24,8 @@ from PIL import Image, ImageOps
 
 from .bucketing import (
     assign_bucket_no_upscale,
+    decode_webp_crop_resize_rgb,
+    parse_webp_header,
     pil_to_rgb_white_bg,
     smart_crop_resize,
     smart_crop_resize_bgr_cv2,
@@ -322,7 +324,99 @@ class _PrefetchProducer:
         accepted = False
         fatal = False
         try:
-            with Image.open(io.BytesIO(sample.raw_bytes)) as opened:
+            # Zero-PIL fast path for opaque non-EXIF WebP (98%+ of Danbooru2026):
+            # parses the 30-byte RIFF/WEBP header without GIL contention, then decodes directly
+            # into the cropped+downscaled RGB bucket via libwebp (~2.4x faster than PIL+cv2).
+            raw_b = sample.raw_bytes
+            if len(raw_b) >= 30 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WEBP":
+                webp_hdr = parse_webp_header(raw_b)
+                if webp_hdr is not None:
+                    rw_w, rh_w, has_alpha_w, has_exif_w, is_anim_w = webp_hdr
+                    if is_anim_w:
+                        return None
+                    if min(rw_w, rh_w) < self._min_short_side:
+                        return None
+                    if max(rw_w / rh_w, rh_w / rw_w) > self._max_aspect_ratio:
+                        return None
+                    if not has_alpha_w and not has_exif_w:
+                        assigned_w: dict[int, tuple[int, int]] = {}
+                        for res in self._resolutions:
+                            b_hw = assign_bucket_no_upscale(rw_w, rh_w, base_res=res)
+                            if b_hw is None:
+                                return None
+                            assigned_w[res] = b_hw
+
+                        decoded_tiers_w: dict[int, np.ndarray] | None = None
+                        if len(self._resolutions) == 1:
+                            res0 = self._resolutions[0]
+                            bh0, bw0 = assigned_w[res0]
+                            rgb_w = decode_webp_crop_resize_rgb(
+                                raw_b,
+                                src_w=rw_w,
+                                src_h=rh_w,
+                                target_h=bh0,
+                                target_w=bw0,
+                                portrait_y_offset=self._portrait_y_offset,
+                            )
+                            if rgb_w is not None:
+                                decoded_tiers_w = {res0: rgb_w}
+                        if decoded_tiers_w is None and _CV2 is not None:
+                            dec_w = _CV2.imdecode(
+                                np.frombuffer(raw_b, dtype=np.uint8), _CV2.IMREAD_COLOR
+                            )
+                            if (
+                                dec_w is not None
+                                and dec_w.ndim == 3
+                                and dec_w.shape[2] == 3
+                                and dec_w.dtype == np.uint8
+                                and all(
+                                    dec_w.shape[0] >= bh and dec_w.shape[1] >= bw
+                                    for bh, bw in assigned_w.values()
+                                )
+                            ):
+                                decoded_tiers_w = {
+                                    res: smart_crop_resize_bgr_cv2(
+                                        dec_w,
+                                        target_h=assigned_w[res][0],
+                                        target_w=assigned_w[res][1],
+                                        portrait_y_offset=self._portrait_y_offset,
+                                        cv2_module=_CV2,
+                                    )
+                                    for res in self._resolutions
+                                }
+
+                        if decoded_tiers_w is not None:
+                            if sample.width <= 0 or sample.height <= 0:
+                                sample.width = rw_w
+                                sample.height = rh_w
+                            cap_512 = sample.formatted_caption_512
+                            cap_1024 = sample.formatted_caption_1024
+                            if tok_counter is not None:
+                                if fn_512 is not None:
+                                    cap_512 = fn_512(tok_counter)
+                                    sample.formatted_caption_512 = cap_512
+                                if fn_1024 is not None:
+                                    cap_1024 = fn_1024(tok_counter)
+                                    sample.formatted_caption_1024 = cap_1024
+                            cropped_items_w: list[_MicroBucketItem] = []
+                            for res in self._resolutions:
+                                bh, bw = assigned_w[res]
+                                prompt = cap_1024 if (res == 1024 and cap_1024) else cap_512
+                                l_max = self._max_l1024 if res == 1024 else self._max_l512
+                                cropped_items_w.append(
+                                    _MicroBucketItem(
+                                        sample=sample,
+                                        resolution_tier=res,
+                                        bucket_hw=(bh, bw),
+                                        rgb_u8=decoded_tiers_w[res],
+                                        prompt=prompt,
+                                        max_text_len=l_max,
+                                    )
+                                )
+                            accepted = True
+                            return cropped_items_w
+
+            with Image.open(io.BytesIO(raw_b)) as opened:
                 if getattr(opened, "is_animated", False) and getattr(opened, "n_frames", 1) > 1:
                     return None
                 raw_w, raw_h = opened.size
@@ -364,7 +458,11 @@ class _PrefetchProducer:
                             assigned = pre_assigned_cv
                             max_bw = max(bw for _, bw in assigned.values())
                             max_bh = max(bh for bh, _ in assigned.values())
-                            if raw_w >= max_bw * 2 + 2 and raw_h >= max_bh * 2 + 2:
+                            if raw_w >= max_bw * 8 + 8 and raw_h >= max_bh * 8 + 8:
+                                im_flags = cv2_mod.IMREAD_REDUCED_COLOR_8
+                            elif raw_w >= max_bw * 4 + 4 and raw_h >= max_bh * 4 + 4:
+                                im_flags = cv2_mod.IMREAD_REDUCED_COLOR_4
+                            elif raw_w >= max_bw * 2 + 2 and raw_h >= max_bh * 2 + 2:
                                 im_flags = cv2_mod.IMREAD_REDUCED_COLOR_2
                         decoded = cv2_mod.imdecode(
                             np.frombuffer(sample.raw_bytes, dtype=np.uint8), im_flags

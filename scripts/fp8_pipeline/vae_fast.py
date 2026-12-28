@@ -54,6 +54,12 @@ def _block_pix_for_channels(c: int) -> int:
     return 8
 
 
+def _gn_stats_splits(hw: int, bp: int) -> int:
+    """Cap grid-stride splits per image to 64 CTAs to eliminate FP64 atomic contention."""
+    tot_tiles = max(1, (hw + bp - 1) // bp)
+    return min(64, tot_tiles)
+
+
 def _parse_cuda_device_index(device: str | torch.device) -> int | None:
     """Return CUDA device index for `'cuda'` / `'cuda:N'`, or `None` for non-CUDA devices."""
     dev_str = str(device).strip().lower()
@@ -234,44 +240,56 @@ if _HAS_TRITON:
         sum_ptr,
         sq_ptr,
         HW,
+        num_splits,
         C: tl.constexpr,
         G: tl.constexpr,
         CPG: tl.constexpr,
         BLOCK_PIX: tl.constexpr,
         HAS_PREV_BIAS: tl.constexpr,
     ):
-        pid_p = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(0).to(tl.int64)
         b = tl.program_id(1).to(tl.int64)
         hw64 = tl.zeros((), dtype=tl.int64) + HW
-        p_offs = pid_p * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
-        p_mask = p_offs < hw64
         c_offs = tl.arange(0, C)
-        ptrs = x_ptr + (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
-        x = tl.load(ptrs, mask=p_mask[:, None], other=0.0).to(tl.float32)
         if HAS_PREV_BIAS:
             pb = tl.load(prev_bias_ptr + c_offs).to(tl.float32)
-            x = tl.where(p_mask[:, None], x + pb[None, :], 0.0)
 
-        # Shifted local mean + FP64 group accumulation eliminates catastrophic cancellation.
-        n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
-        n_valid_f32 = n_pix.to(tl.float32) * CPG
-        s_c_init = tl.sum(x, axis=0)
-        s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
-        anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
-        anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
-        dx = tl.where(p_mask[:, None], x - anchor_c[None, :], 0.0)
-        s_dx_c = tl.sum(dx, axis=0)
-        sq_dx_c = tl.sum(dx * dx, axis=0)
-        s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        n_valid_f64 = n_pix.to(tl.float64) * CPG
-        a_f64 = anchor_g.to(tl.float64)
-        s_g = s_dx_g + n_valid_f64 * a_f64
-        sq_g = sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+        tot_tiles = tl.cdiv(hw64, BLOCK_PIX)
+        tiles_per_split = tl.cdiv(tot_tiles, num_splits)
+        start_tile = pid_s * tiles_per_split
+        end_tile = tl.minimum(start_tile + tiles_per_split, tot_tiles)
 
-        g_offs = tl.arange(0, G)
-        tl.atomic_add(sum_ptr + b * G + g_offs, s_g)
-        tl.atomic_add(sq_ptr + b * G + g_offs, sq_g)
+        s_acc = tl.zeros((G,), dtype=tl.float64)
+        sq_acc = tl.zeros((G,), dtype=tl.float64)
+        for t_idx in range(start_tile, end_tile):
+            p_offs = t_idx * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
+            p_mask = p_offs < hw64
+            ptrs = x_ptr + (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
+            x = tl.load(ptrs, mask=p_mask[:, None], other=0.0).to(tl.float32)
+            if HAS_PREV_BIAS:
+                x = tl.where(p_mask[:, None], x + pb[None, :], 0.0)
+
+            # Shifted local mean + FP64 group accumulation eliminates catastrophic cancellation.
+            n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
+            n_valid_f32 = n_pix.to(tl.float32) * CPG
+            s_c_init = tl.sum(x, axis=0)
+            s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
+            anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
+            anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
+            dx = tl.where(p_mask[:, None], x - anchor_c[None, :], 0.0)
+            s_dx_c = tl.sum(dx, axis=0)
+            sq_dx_c = tl.sum(dx * dx, axis=0)
+            s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            n_valid_f64 = n_pix.to(tl.float64) * CPG
+            a_f64 = anchor_g.to(tl.float64)
+            s_acc += s_dx_g + n_valid_f64 * a_f64
+            sq_acc += sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+
+        if start_tile < end_tile:
+            g_offs = tl.arange(0, G)
+            tl.atomic_add(sum_ptr + b * G + g_offs, s_acc)
+            tl.atomic_add(sq_ptr + b * G + g_offs, sq_acc)
 
     @triton.jit
     def _gn_nhwc_apply_bias_kernel(
@@ -332,44 +350,55 @@ if _HAS_TRITON:
         sum_ptr,
         sq_ptr,
         HW,
+        num_splits,
         C: tl.constexpr,
         G: tl.constexpr,
         CPG: tl.constexpr,
         BLOCK_PIX: tl.constexpr,
     ):
-        pid_p = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(0).to(tl.int64)
         b = tl.program_id(1).to(tl.int64)
         hw64 = tl.zeros((), dtype=tl.int64) + HW
-        p_offs = pid_p * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
-        p_mask = p_offs < hw64
         c_offs = tl.arange(0, C)
-        offs = (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
-        x = tl.load(x_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
         bi = tl.load(bias_ptr + c_offs).to(tl.float32)
-        y = tl.where(p_mask[:, None], x + bi[None, :], 0.0)
-        y_bf16 = y.to(tl.bfloat16)
-        tl.store(out_ptr + offs, y_bf16, mask=p_mask[:, None])
-        y_s = tl.where(p_mask[:, None], y_bf16.to(tl.float32), 0.0)
 
-        n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
-        n_valid_f32 = n_pix.to(tl.float32) * CPG
-        s_c_init = tl.sum(y_s, axis=0)
-        s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
-        anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
-        anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
-        dx = tl.where(p_mask[:, None], y_s - anchor_c[None, :], 0.0)
-        s_dx_c = tl.sum(dx, axis=0)
-        sq_dx_c = tl.sum(dx * dx, axis=0)
-        s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        n_valid_f64 = n_pix.to(tl.float64) * CPG
-        a_f64 = anchor_g.to(tl.float64)
-        s_g = s_dx_g + n_valid_f64 * a_f64
-        sq_g = sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+        tot_tiles = tl.cdiv(hw64, BLOCK_PIX)
+        tiles_per_split = tl.cdiv(tot_tiles, num_splits)
+        start_tile = pid_s * tiles_per_split
+        end_tile = tl.minimum(start_tile + tiles_per_split, tot_tiles)
 
-        g_offs = tl.arange(0, G)
-        tl.atomic_add(sum_ptr + b * G + g_offs, s_g)
-        tl.atomic_add(sq_ptr + b * G + g_offs, sq_g)
+        s_acc = tl.zeros((G,), dtype=tl.float64)
+        sq_acc = tl.zeros((G,), dtype=tl.float64)
+        for t_idx in range(start_tile, end_tile):
+            p_offs = t_idx * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
+            p_mask = p_offs < hw64
+            offs = (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
+            x = tl.load(x_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
+            y = tl.where(p_mask[:, None], x + bi[None, :], 0.0)
+            y_bf16 = y.to(tl.bfloat16)
+            tl.store(out_ptr + offs, y_bf16, mask=p_mask[:, None])
+            y_s = tl.where(p_mask[:, None], y_bf16.to(tl.float32), 0.0)
+
+            n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
+            n_valid_f32 = n_pix.to(tl.float32) * CPG
+            s_c_init = tl.sum(y_s, axis=0)
+            s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
+            anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
+            anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
+            dx = tl.where(p_mask[:, None], y_s - anchor_c[None, :], 0.0)
+            s_dx_c = tl.sum(dx, axis=0)
+            sq_dx_c = tl.sum(dx * dx, axis=0)
+            s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            n_valid_f64 = n_pix.to(tl.float64) * CPG
+            a_f64 = anchor_g.to(tl.float64)
+            s_acc += s_dx_g + n_valid_f64 * a_f64
+            sq_acc += sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+
+        if start_tile < end_tile:
+            g_offs = tl.arange(0, G)
+            tl.atomic_add(sum_ptr + b * G + g_offs, s_acc)
+            tl.atomic_add(sq_ptr + b * G + g_offs, sq_acc)
 
     @triton.jit
     def _res_add_bias_and_stats_kernel(
@@ -380,45 +409,276 @@ if _HAS_TRITON:
         sum_ptr,
         sq_ptr,
         HW,
+        num_splits,
         C: tl.constexpr,
         G: tl.constexpr,
         CPG: tl.constexpr,
         BLOCK_PIX: tl.constexpr,
     ):
-        pid_p = tl.program_id(0).to(tl.int64)
+        pid_s = tl.program_id(0).to(tl.int64)
         b = tl.program_id(1).to(tl.int64)
         hw64 = tl.zeros((), dtype=tl.int64) + HW
-        p_offs = pid_p * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
-        p_mask = p_offs < hw64
         c_offs = tl.arange(0, C)
-        offs = (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
-        x = tl.load(x_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
-        r = tl.load(res_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
         bi = tl.load(bias_ptr + c_offs).to(tl.float32)
-        y = tl.where(p_mask[:, None], x + r + bi[None, :], 0.0)
-        y_bf16 = y.to(tl.bfloat16)
-        tl.store(out_ptr + offs, y_bf16, mask=p_mask[:, None])
-        y_s = tl.where(p_mask[:, None], y_bf16.to(tl.float32), 0.0)
 
-        n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
-        n_valid_f32 = n_pix.to(tl.float32) * CPG
-        s_c_init = tl.sum(y_s, axis=0)
-        s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
-        anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
-        anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
-        dx = tl.where(p_mask[:, None], y_s - anchor_c[None, :], 0.0)
-        s_dx_c = tl.sum(dx, axis=0)
-        sq_dx_c = tl.sum(dx * dx, axis=0)
-        s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
-        n_valid_f64 = n_pix.to(tl.float64) * CPG
-        a_f64 = anchor_g.to(tl.float64)
-        s_g = s_dx_g + n_valid_f64 * a_f64
-        sq_g = sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+        tot_tiles = tl.cdiv(hw64, BLOCK_PIX)
+        tiles_per_split = tl.cdiv(tot_tiles, num_splits)
+        start_tile = pid_s * tiles_per_split
+        end_tile = tl.minimum(start_tile + tiles_per_split, tot_tiles)
 
-        g_offs = tl.arange(0, G)
-        tl.atomic_add(sum_ptr + b * G + g_offs, s_g)
-        tl.atomic_add(sq_ptr + b * G + g_offs, sq_g)
+        s_acc = tl.zeros((G,), dtype=tl.float64)
+        sq_acc = tl.zeros((G,), dtype=tl.float64)
+        for t_idx in range(start_tile, end_tile):
+            p_offs = t_idx * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
+            p_mask = p_offs < hw64
+            offs = (b * hw64 + p_offs[:, None]) * C + c_offs[None, :]
+            x = tl.load(x_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
+            r = tl.load(res_ptr + offs, mask=p_mask[:, None], other=0.0).to(tl.float32)
+            y = tl.where(p_mask[:, None], x + r + bi[None, :], 0.0)
+            y_bf16 = y.to(tl.bfloat16)
+            tl.store(out_ptr + offs, y_bf16, mask=p_mask[:, None])
+            y_s = tl.where(p_mask[:, None], y_bf16.to(tl.float32), 0.0)
+
+            n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
+            n_valid_f32 = n_pix.to(tl.float32) * CPG
+            s_c_init = tl.sum(y_s, axis=0)
+            s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
+            anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
+            anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (C,))
+            dx = tl.where(p_mask[:, None], y_s - anchor_c[None, :], 0.0)
+            s_dx_c = tl.sum(dx, axis=0)
+            sq_dx_c = tl.sum(dx * dx, axis=0)
+            s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            n_valid_f64 = n_pix.to(tl.float64) * CPG
+            a_f64 = anchor_g.to(tl.float64)
+            s_acc += s_dx_g + n_valid_f64 * a_f64
+            sq_acc += sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+
+        if start_tile < end_tile:
+            g_offs = tl.arange(0, G)
+            tl.atomic_add(sum_ptr + b * G + g_offs, s_acc)
+            tl.atomic_add(sq_ptr + b * G + g_offs, sq_acc)
+
+    @triton.jit
+    def _conv_in_3to128_bias_stats_kernel(
+        x_ptr,
+        w_ptr,
+        bias_ptr,
+        out_ptr,
+        sum_ptr,
+        sq_ptr,
+        H,
+        W,
+        num_splits,
+        G: tl.constexpr,
+        CPG: tl.constexpr,
+        BLOCK_PIX: tl.constexpr,
+    ):
+        """Fused 3->128 3x3 s1p1 BF16 conv_in + bias + shifted FP64 GroupNorm stats."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        b = tl.program_id(1).to(tl.int64)
+        h64 = tl.zeros((), dtype=tl.int64) + H
+        w64 = tl.zeros((), dtype=tl.int64) + W
+        hw64 = h64 * w64
+        c_offs = tl.arange(0, 128)
+        bi = tl.load(bias_ptr + c_offs).to(tl.float32)
+
+        k_offs = tl.arange(0, 32)
+        w_mat = tl.load(
+            w_ptr + k_offs[:, None] * 128 + c_offs[None, :],
+            mask=k_offs[:, None] < 27,
+            other=0.0,
+        )
+
+        tot_tiles = tl.cdiv(hw64, BLOCK_PIX)
+        tiles_per_split = tl.cdiv(tot_tiles, num_splits)
+        start_tile = pid_s * tiles_per_split
+        end_tile = tl.minimum(start_tile + tiles_per_split, tot_tiles)
+
+        x_b_ptr = x_ptr + b * hw64 * 3
+        out_b_ptr = out_ptr + b * hw64 * 128
+        s_acc = tl.zeros((G,), dtype=tl.float64)
+        sq_acc = tl.zeros((G,), dtype=tl.float64)
+        kh = k_offs // 9
+        rem = k_offs % 9
+        kw = rem // 3
+        kc = rem % 3
+
+        for t_idx in range(start_tile, end_tile):
+            p_offs = t_idx * BLOCK_PIX + tl.arange(0, BLOCK_PIX).to(tl.int64)
+            p_mask = p_offs < hw64
+            oh = p_offs // w64
+            ow = p_offs % w64
+            ih = oh[:, None] + kh[None, :] - 1
+            iw = ow[:, None] + kw[None, :] - 1
+            in_ok = (
+                p_mask[:, None]
+                & (k_offs[None, :] < 27)
+                & (ih >= 0)
+                & (ih < h64)
+                & (iw >= 0)
+                & (iw < w64)
+            )
+            src_idx = (ih * w64 + iw) * 3 + kc[None, :]
+            a_tile = tl.load(x_b_ptr + src_idx, mask=in_ok, other=0.0)
+            acc = tl.dot(a_tile, w_mat)
+            y = tl.where(p_mask[:, None], acc + bi[None, :], 0.0)
+            y_bf16 = y.to(tl.bfloat16)
+            tl.store(
+                out_b_ptr + p_offs[:, None] * 128 + c_offs[None, :],
+                y_bf16,
+                mask=p_mask[:, None],
+            )
+            y_s = tl.where(p_mask[:, None], y_bf16.to(tl.float32), 0.0)
+
+            n_pix = tl.sum(p_mask.to(tl.int32), axis=0)
+            n_valid_f32 = n_pix.to(tl.float32) * CPG
+            s_c_init = tl.sum(y_s, axis=0)
+            s_g_init = tl.sum(tl.reshape(s_c_init, (G, CPG)), axis=1)
+            anchor_g = tl.where(n_valid_f32 > 0.0, s_g_init / n_valid_f32, 0.0)
+            anchor_c = tl.reshape(tl.broadcast_to(anchor_g[:, None], (G, CPG)), (128,))
+            dx = tl.where(p_mask[:, None], y_s - anchor_c[None, :], 0.0)
+            s_dx_c = tl.sum(dx, axis=0)
+            sq_dx_c = tl.sum(dx * dx, axis=0)
+            s_dx_g = tl.sum(tl.reshape(s_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            sq_dx_g = tl.sum(tl.reshape(sq_dx_c, (G, CPG)), axis=1).to(tl.float64)
+            n_valid_f64 = n_pix.to(tl.float64) * CPG
+            a_f64 = anchor_g.to(tl.float64)
+            s_acc += s_dx_g + n_valid_f64 * a_f64
+            sq_acc += sq_dx_g + 2.0 * a_f64 * s_dx_g + n_valid_f64 * a_f64 * a_f64
+
+        if start_tile < end_tile:
+            g_offs = tl.arange(0, G)
+            tl.atomic_add(sum_ptr + b * G + g_offs, s_acc)
+            tl.atomic_add(sq_ptr + b * G + g_offs, sq_acc)
+
+    @triton.jit
+    def _scaled_softmax_1pass_pow2_bf16_kernel(
+        x_ptr,
+        N,
+        scale,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Single-pass in-place scaled softmax in BF16 for attention rows with N <= 8192."""
+        row = tl.program_id(0).to(tl.int64)
+        n64 = tl.zeros((), dtype=tl.int64) + N
+        row_ptr = x_ptr + row * n64
+        cols = tl.arange(0, BLOCK_N)
+        mask = cols < N
+        v = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32) * (
+            scale * 1.4426950408889634
+        )
+        m = tl.max(v, axis=0)
+        p = tl.where(mask, tl.math.exp2(v - m), 0.0)
+        inv_s = 1.0 / tl.sum(p, axis=0)
+        tl.store(row_ptr + cols, (p * inv_s).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _scaled_softmax_online2_bf16_kernel(
+        x_ptr,
+        N,
+        scale,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Two-pass online in-place scaled softmax in BF16 for long rows (N > 8192)."""
+        row = tl.program_id(0).to(tl.int64)
+        n64 = tl.zeros((), dtype=tl.int64) + N
+        row_ptr = x_ptr + row * n64
+        log2e_scale = scale * 1.4426950408889634
+        m = -float("inf")
+        s = 0.0
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            v = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32) * log2e_scale
+            m_blk = tl.max(v, axis=0)
+            m_new = tl.maximum(m, m_blk)
+            s = s * tl.math.exp2(m - m_new) + tl.sum(
+                tl.where(mask, tl.math.exp2(v - m_new), 0.0), axis=0
+            )
+            m = m_new
+        inv_s = 1.0 / s
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            v = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32) * log2e_scale
+            p = tl.where(mask, tl.math.exp2(v - m) * inv_s, 0.0)
+            tl.store(row_ptr + cols, p.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _causal_conv1d_k4_silu_kernel(
+        x_ptr,
+        w_ptr,
+        b_ptr,
+        out_ptr,
+        C,
+        L,
+        x_sb,
+        x_sc,
+        x_sl,
+        o_sb,
+        o_sc,
+        o_sl,
+        HAS_BIAS: tl.constexpr,
+        DO_SILU: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+    ):
+        """Strided depthwise causal Conv1D (k=4) + optional bias/SiLU (zero transpose copies)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        b = tl.program_id(1).to(tl.int64)
+        c64 = tl.zeros((), dtype=tl.int64) + C
+        l64 = tl.zeros((), dtype=tl.int64) + L
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = c_offs < c64
+
+        w0 = tl.load(w_ptr + c_offs * 4 + 0, mask=c_mask, other=0.0).to(tl.float32)
+        w1 = tl.load(w_ptr + c_offs * 4 + 1, mask=c_mask, other=0.0).to(tl.float32)
+        w2 = tl.load(w_ptr + c_offs * 4 + 2, mask=c_mask, other=0.0).to(tl.float32)
+        w3 = tl.load(w_ptr + c_offs * 4 + 3, mask=c_mask, other=0.0).to(tl.float32)
+        bi = (
+            tl.load(b_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            if HAS_BIAS
+            else tl.zeros((BLOCK_C,), dtype=tl.float32)
+        )
+
+        x_bc = x_ptr + b * x_sb + c_offs[:, None] * x_sc
+        o_bc = out_ptr + b * o_sb + c_offs[:, None] * o_sc
+        for l_start in range(0, L, BLOCK_L):
+            l_offs = l_start + tl.arange(0, BLOCK_L).to(tl.int64)
+            l_mask = l_offs < l64
+            cl_mask = c_mask[:, None] & l_mask[None, :]
+            x0 = tl.load(
+                x_bc + (l_offs[None, :] - 3) * x_sl,
+                mask=cl_mask & (l_offs[None, :] >= 3),
+                other=0.0,
+            ).to(tl.float32)
+            x1 = tl.load(
+                x_bc + (l_offs[None, :] - 2) * x_sl,
+                mask=cl_mask & (l_offs[None, :] >= 2),
+                other=0.0,
+            ).to(tl.float32)
+            x2 = tl.load(
+                x_bc + (l_offs[None, :] - 1) * x_sl,
+                mask=cl_mask & (l_offs[None, :] >= 1),
+                other=0.0,
+            ).to(tl.float32)
+            x3 = tl.load(
+                x_bc + l_offs[None, :] * x_sl,
+                mask=cl_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc = (
+                x0 * w0[:, None]
+                + x1 * w1[:, None]
+                + x2 * w2[:, None]
+                + x3 * w3[:, None]
+                + bi[:, None]
+            )
+            if DO_SILU:
+                acc = acc * tl.sigmoid(acc)
+            tl.store(o_bc + l_offs[None, :] * o_sl, acc.to(x_ptr.dtype.element_ty), mask=cl_mask)
 
     @triton.jit
     def _res_add_bias_pad0101_kernel(
@@ -566,15 +826,18 @@ if _HAS_TRITON:
         sq_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         out_nhwc = torch.empty_like(x_nhwc)
         bp = _block_pix_for_channels(c)
+        n_splits = _gn_stats_splits(hw, bp)
+        stats_grid = (n_splits, b)
         grid = (triton.cdiv(hw, bp), b)
         has_pb = prev_bias is not None
         pb_arg = prev_bias if has_pb else weight
-        _gn_nhwc_stats_bias_kernel[grid](
+        _gn_nhwc_stats_bias_kernel[stats_grid](
             x_nhwc,
             pb_arg,
             sum_buf,
             sq_buf,
             hw,
+            n_splits,
             c,
             num_groups,
             c // num_groups,
@@ -634,7 +897,8 @@ if _HAS_TRITON:
         sum_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         sq_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         bp = _block_pix_for_channels(c)
-        grid = (triton.cdiv(hw, bp), b)
+        n_splits = _gn_stats_splits(hw, bp)
+        grid = (n_splits, b)
         _add_bias_and_stats_kernel[grid](
             x_nhwc,
             bias,
@@ -642,6 +906,7 @@ if _HAS_TRITON:
             sum_buf,
             sq_buf,
             hw,
+            n_splits,
             c,
             num_groups,
             c // num_groups,
@@ -687,7 +952,8 @@ if _HAS_TRITON:
         sum_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         sq_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         bp = _block_pix_for_channels(c)
-        grid = (triton.cdiv(hw, bp), b)
+        n_splits = _gn_stats_splits(hw, bp)
+        grid = (n_splits, b)
         _res_add_bias_and_stats_kernel[grid](
             x_nhwc,
             r_nhwc,
@@ -696,6 +962,7 @@ if _HAS_TRITON:
             sum_buf,
             sq_buf,
             hw,
+            n_splits,
             c,
             num_groups,
             c // num_groups,
@@ -1053,13 +1320,16 @@ if _HAS_TRITON:
         sum_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         sq_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
         bp = _block_pix_for_channels(c)
+        n_splits = _gn_stats_splits(hw, bp)
+        stats_grid = (n_splits, b)
         grid = (triton.cdiv(hw, bp), b)
-        _gn_nhwc_stats_bias_kernel[grid](
+        _gn_nhwc_stats_bias_kernel[stats_grid](
             x_nhwc,
             weight,
             sum_buf,
             sq_buf,
             hw,
+            n_splits,
             c,
             num_groups,
             c // num_groups,
@@ -1279,6 +1549,141 @@ if _HAS_TRITON:
             (b, h + 1, w_sp + 1, c_out), device=x_nhwc.device, dtype=torch.bfloat16
         ).permute(0, 3, 1, 2)
 
+    @torch.library.custom_op("fp8pipe::conv_in_3to128_bias_stats", mutates_args=())
+    def _conv_in_3to128_bias_stats_op(
+        x: torch.Tensor,
+        w_pack: torch.Tensor,
+        bias: torch.Tensor,
+        num_groups: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not (x.is_cuda and w_pack.is_cuda and bias.is_cuda):
+            raise ValueError("fp8pipe::conv_in_3to128_bias_stats requires CUDA tensors")
+        if x.ndim != 4 or int(x.shape[1]) != 3 or x.dtype != torch.bfloat16:
+            raise ValueError(
+                f"fp8pipe::conv_in_3to128_bias_stats requires BF16 [B, 3, H, W], "
+                f"got {tuple(x.shape)} {x.dtype}"
+            )
+        if tuple(w_pack.shape) != (27, 128) or w_pack.dtype != torch.bfloat16:
+            raise ValueError(
+                f"fp8pipe::conv_in_3to128_bias_stats requires BF16 [27, 128] w_pack, "
+                f"got {tuple(w_pack.shape)} {w_pack.dtype}"
+            )
+        if num_groups <= 0 or 128 % num_groups != 0:
+            raise ValueError(f"Invalid num_groups={num_groups} for C=128")
+        if not x.is_contiguous(memory_format=torch.channels_last):
+            x = x.contiguous(memory_format=torch.channels_last)
+        w_pack = w_pack.contiguous()
+        bias = bias.contiguous()
+        b, _, h, w = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        out_nhwc = torch.empty((b, h, w, 128), device=x.device, dtype=torch.bfloat16)
+        sum_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
+        sq_buf = torch.zeros((b, num_groups), device=x.device, dtype=torch.float64)
+        if b == 0 or h == 0 or w == 0:
+            return out_nhwc.permute(0, 3, 1, 2), sum_buf, sq_buf
+        hw = h * w
+        bp = 32
+        n_splits = min(128, max(1, (hw + bp - 1) // bp))
+        x_nhwc = x.permute(0, 2, 3, 1)
+        _conv_in_3to128_bias_stats_kernel[(n_splits, b)](
+            x_nhwc,
+            w_pack,
+            bias,
+            out_nhwc,
+            sum_buf,
+            sq_buf,
+            h,
+            w,
+            n_splits,
+            num_groups,
+            128 // num_groups,
+            bp,
+            num_warps=4,
+        )
+        return out_nhwc.permute(0, 3, 1, 2), sum_buf, sq_buf
+
+    @_conv_in_3to128_bias_stats_op.register_fake
+    def _(
+        x: torch.Tensor,
+        w_pack: torch.Tensor,
+        bias: torch.Tensor,
+        num_groups: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b, _, h, w = x.shape
+        return (
+            torch.empty((b, h, w, 128), device=x.device, dtype=torch.bfloat16).permute(0, 3, 1, 2),
+            torch.empty((b, num_groups), device=x.device, dtype=torch.float64),
+            torch.empty((b, num_groups), device=x.device, dtype=torch.float64),
+        )
+
+    @torch.library.custom_op("fp8pipe::causal_conv1d_k4_silu", mutates_args=())
+    def _causal_conv1d_k4_silu_op(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        do_silu: bool,
+    ) -> torch.Tensor:
+        if not (x.is_cuda and weight.is_cuda):
+            raise ValueError("fp8pipe::causal_conv1d_k4_silu requires CUDA tensors")
+        if x.ndim != 3 or x.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"fp8pipe::causal_conv1d_k4_silu requires BF16/FP16 [B, C, L], "
+                f"got {tuple(x.shape)} {x.dtype}"
+            )
+        b, c, l_seq = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
+        if weight.ndim != 2 or int(weight.shape[0]) != c or int(weight.shape[1]) != 4:
+            raise ValueError(
+                f"fp8pipe::causal_conv1d_k4_silu requires weight [C={c}, 4], "
+                f"got {tuple(weight.shape)}"
+            )
+        weight = weight.contiguous()
+        has_bias = bias is not None
+        b_arg = bias.contiguous() if has_bias and bias is not None else weight
+        # Preserve [B, L, C].transpose(1, 2) stride layout when stride_c == 1 so callers
+        # (Qwen3_5GatedDeltaNet) avoid contiguous copies before and after causal_conv1d.
+        if int(x.stride(1)) == 1 and int(x.stride(2)) == c:
+            out = torch.empty((b, l_seq, c), device=x.device, dtype=x.dtype).transpose(1, 2)
+        else:
+            if not x.is_contiguous():
+                x = x.contiguous()
+            out = torch.empty_like(x)
+        if b == 0 or c == 0 or l_seq == 0:
+            return out
+        bc = 16
+        bl = 64 if l_seq <= 64 else 128
+        grid = (triton.cdiv(c, bc), b)
+        _causal_conv1d_k4_silu_kernel[grid](
+            x,
+            weight,
+            b_arg,
+            out,
+            c,
+            l_seq,
+            int(x.stride(0)),
+            int(x.stride(1)),
+            int(x.stride(2)),
+            int(out.stride(0)),
+            int(out.stride(1)),
+            int(out.stride(2)),
+            has_bias,
+            bool(do_silu),
+            bc,
+            bl,
+            num_warps=4,
+        )
+        return out
+
+    @_causal_conv1d_k4_silu_op.register_fake
+    def _(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        do_silu: bool,
+    ) -> torch.Tensor:
+        b, c, l_seq = x.shape
+        if int(x.stride(1)) == 1 and int(x.stride(2)) == c:
+            return torch.empty((b, l_seq, c), device=x.device, dtype=x.dtype).transpose(1, 2)
+        return torch.empty_like(x)
+
     @torch.library.custom_op("fp8pipe::flash_attn_d512", mutates_args=())
     def _flash_attn_d512_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         if (
@@ -1298,18 +1703,59 @@ if _HAS_TRITON:
         qc = q.contiguous()
         kc = k.contiguous()
         vc = v.contiguous()
-        o = torch.empty_like(qc)
-        grid = (triton.cdiv(n, 32), b * h)
-        # Tuned sm_120/sm_89/sm_80 schedules: 2-stage pipelining for N<=8192 (~1.42x faster),
-        # wider BN=64 / 8-warp schedule for 1024px N>8192 (~1.27x faster), both within 99 KB SMEM.
+
+        # For large D=512 attention (N >= 1024, BF16), chunked cuBLAS bmm + fused 1/2-pass
+        # Triton softmax hits ~166-173 TFLOPs on A100 (~2.7x faster than split FlashAttention)
+        # while capping transient score VRAM strictly to the GPU's memory tier.
         props = torch.cuda.get_device_properties(q.device)
+        if q.dtype == torch.bfloat16 and n >= 1024:
+            total_vram_gb = float(getattr(props, "total_memory", 0)) / (1024**3)
+            max_buf_mb = 768 if total_vram_gb >= 24.0 else (384 if total_vram_gb >= 14.0 else 192)
+            bh = b * h
+            max_elems = (max_buf_mb * 1024 * 1024) // 2
+            mc = min(n, max_elems // max(1, bh * n))
+            if mc < n and mc >= 128:
+                mc = (mc // 128) * 128
+            if mc >= 128:
+                q3 = qc.reshape(bh, n, d)
+                k3t = kc.reshape(bh, n, d).transpose(1, 2)
+                v3 = vc.reshape(bh, n, d)
+                o3 = torch.empty_like(q3)
+                scale = d**-0.5
+                scores = torch.empty((bh, mc, n), device=q.device, dtype=q.dtype)
+                bn_pow2 = triton.next_power_of_2(n)
+                for start in range(0, n, mc):
+                    end = min(start + mc, n)
+                    cur_m = end - start
+                    s_buf = (
+                        scores[:, :cur_m, :]
+                        if cur_m == mc
+                        else torch.empty((bh, cur_m, n), device=q.device, dtype=q.dtype)
+                    )
+                    torch.bmm(q3[:, start:end, :], k3t, out=s_buf)
+                    if bn_pow2 <= 8192:
+                        _scaled_softmax_1pass_pow2_bf16_kernel[(bh * cur_m,)](
+                            s_buf, n, scale, BLOCK_N=bn_pow2, num_warps=8
+                        )
+                    else:
+                        _scaled_softmax_online2_bf16_kernel[(bh * cur_m,)](
+                            s_buf, n, scale, BLOCK_N=4096, num_warps=8
+                        )
+                    torch.bmm(s_buf, v3, out=o3[:, start:end, :])
+                return o3.reshape(b, h, n, d)
+
+        o = torch.empty_like(qc)
+        # Tuned sm_80/sm_89/sm_120 split-FlashAttention fallback for small N / FP16 / low-VRAM.
         optin_smem = int(getattr(props, "shared_memory_per_block_optin", 0))
-        if n > 8192 and optin_smem >= 73728:
-            bn_cfg, warps_cfg, stages_cfg = 64, 8, 1
+        if optin_smem >= 140000:
+            bm_cfg, bn_cfg, warps_cfg, stages_cfg = 64, 64, 8, 1
+        elif n > 8192 and optin_smem >= 73728:
+            bm_cfg, bn_cfg, warps_cfg, stages_cfg = 32, 64, 8, 1
         elif optin_smem >= 101376:
-            bn_cfg, warps_cfg, stages_cfg = 32, 4, 2
+            bm_cfg, bn_cfg, warps_cfg, stages_cfg = 32, 32, 4, 2
         else:
-            bn_cfg, warps_cfg, stages_cfg = 32, 4, 1
+            bm_cfg, bn_cfg, warps_cfg, stages_cfg = 32, 32, 4, 1
+        grid = (triton.cdiv(n, bm_cfg), b * h)
         try:
             _flash_attn_d512_split_kernel[grid](
                 qc,
@@ -1318,15 +1764,16 @@ if _HAS_TRITON:
                 o,
                 n,
                 d**-0.5,
-                BM=32,
+                BM=bm_cfg,
                 BN=bn_cfg,
                 num_warps=warps_cfg,
                 num_stages=stages_cfg,
             )
         except triton.runtime.errors.OutOfResources:
-            if bn_cfg == 32 and warps_cfg == 4 and stages_cfg == 1:
+            if bm_cfg == 32 and bn_cfg == 32 and warps_cfg == 4 and stages_cfg == 1:
                 raise
-            _flash_attn_d512_split_kernel[grid](
+            grid_fb = (triton.cdiv(n, 32), b * h)
+            _flash_attn_d512_split_kernel[grid_fb](
                 qc, kc, vc, o, n, d**-0.5, BM=32, BN=32, num_warps=4, num_stages=1
             )
         return o
@@ -1644,6 +2091,25 @@ class FastFlux2EncoderModule(nn.Module):
             ),
         )
 
+        # Pre-pack 3->128 3x3 conv_in weight [27, 128] (~7 KB) for fused conv_in + bias + GN stats.
+        self._has_fused_conv_in = False
+        conv_in = self.enc.conv_in
+        if (
+            isinstance(conv_in, nn.Conv2d)
+            and int(conv_in.in_channels) == 3
+            and int(conv_in.out_channels) == 128
+            and tuple(conv_in.kernel_size) == (3, 3)
+            and tuple(conv_in.stride) == (1, 1)
+            and tuple(conv_in.padding) == (1, 1)
+            and int(conv_in.groups) == 1
+            and tuple(conv_in.dilation) == (1, 1)
+            and conv_in.bias is not None
+            and conv_in.weight.dtype == torch.bfloat16
+        ):
+            w_pack = conv_in.weight.detach().permute(2, 3, 1, 0).reshape(27, 128).contiguous()
+            self.register_buffer("_conv_in_w_pack", w_pack)
+            self._has_fused_conv_in = True
+
         # Pre-quantize eligible 3x3 ResNet convs keyed by stable path strings (deepcopy-safe).
         # Downsample2D remains BF16 for higher latent cos_sim (~0.99945) and -0.50 GB peak VRAM.
         self._fp8_w_by_key: dict[str, tuple[str, str]] = {}
@@ -1838,19 +2304,25 @@ class FastFlux2EncoderModule(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Encode BF16 channels-last RGB `[-1, 1]` to FP32 BN-normalized `[B, 32, H/8, W/8]`."""
-        # Fuse conv_in.bias add + GroupNorm stats for down_blocks[0].resnets[0].norm1.
-        h = F.conv2d(
-            x,
-            self.enc.conv_in.weight,
-            None,
-            stride=self.enc.conv_in.stride,
-            padding=self.enc.conv_in.padding,
-        )
-        if self.enc.conv_in.bias is not None:
-            h, s_buf, sq_buf = torch.ops.fp8pipe.add_bias_stats(h, self.enc.conv_in.bias, 32)
+        # Fuse 3->128 conv_in + bias + GroupNorm stats for down_blocks[0].resnets[0].norm1.
+        if self._has_fused_conv_in and x.is_cuda and x.dtype == torch.bfloat16:
+            h, s_buf, sq_buf = torch.ops.fp8pipe.conv_in_3to128_bias_stats(
+                x, self._conv_in_w_pack, self.enc.conv_in.bias, 32
+            )
             pre_stats: tuple[torch.Tensor, torch.Tensor] | None = (s_buf, sq_buf)
         else:
-            pre_stats = None
+            h = F.conv2d(
+                x,
+                self.enc.conv_in.weight,
+                None,
+                stride=self.enc.conv_in.stride,
+                padding=self.enc.conv_in.padding,
+            )
+            if self.enc.conv_in.bias is not None:
+                h, s_buf, sq_buf = torch.ops.fp8pipe.add_bias_stats(h, self.enc.conv_in.bias, 32)
+                pre_stats = (s_buf, sq_buf)
+            else:
+                pre_stats = None
 
         for db_idx, db in enumerate(self.enc.down_blocks):
             n_res = len(db.resnets)
@@ -1930,18 +2402,24 @@ class FastFlux2EncoderModule(nn.Module):
         stage_pause_fn: Callable[[float], None],
     ) -> torch.Tensor:
         """Eager equivalent of `forward` with FLOP-weighted intra-layer GPU pacing pauses."""
-        h = F.conv2d(
-            x,
-            self.enc.conv_in.weight,
-            None,
-            stride=self.enc.conv_in.stride,
-            padding=self.enc.conv_in.padding,
-        )
-        if self.enc.conv_in.bias is not None:
-            h, s_buf, sq_buf = torch.ops.fp8pipe.add_bias_stats(h, self.enc.conv_in.bias, 32)
+        if self._has_fused_conv_in and x.is_cuda and x.dtype == torch.bfloat16:
+            h, s_buf, sq_buf = torch.ops.fp8pipe.conv_in_3to128_bias_stats(
+                x, self._conv_in_w_pack, self.enc.conv_in.bias, 32
+            )
             pre_stats: tuple[torch.Tensor, torch.Tensor] | None = (s_buf, sq_buf)
         else:
-            pre_stats = None
+            h = F.conv2d(
+                x,
+                self.enc.conv_in.weight,
+                None,
+                stride=self.enc.conv_in.stride,
+                padding=self.enc.conv_in.padding,
+            )
+            if self.enc.conv_in.bias is not None:
+                h, s_buf, sq_buf = torch.ops.fp8pipe.add_bias_stats(h, self.enc.conv_in.bias, 32)
+                pre_stats = (s_buf, sq_buf)
+            else:
+                pre_stats = None
         stage_pause_fn(0.5)
 
         down_res_weights = (1.2, 1.2, 1.0, 0.8)

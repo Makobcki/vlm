@@ -346,7 +346,9 @@ def _gpu_worker_main(
             import torch
 
             if torch.cuda.is_available():
-                torch.cuda.set_device(device)
+                cuda_dev = torch.device(device)
+                if cuda_dev.index is not None:
+                    torch.cuda.set_device(cuda_dev)
 
         if cache_path_obj is not None and worker_encoder_factory is None:
             load_torch_compile_cache(cache_path_obj)

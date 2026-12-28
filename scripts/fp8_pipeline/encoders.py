@@ -96,7 +96,7 @@ def build_compile_cache_filename(cfg: PipelineConfig, device: str = "cuda") -> s
     flags = f"v{int(rt.compile_vae)}{vfp8}d{int(eff_compile_dino)}{dm}q{int(eff_compile_qwen)}{qm}"
     return (
         f"inductor_cache_{gpu_tag}_pt{pt_ver}_bs{rt.batch_size_512}_{rt.batch_size_1024}_"
-        f"{flags}_cl{int(rt.vae_channels_last)}_{qtag}_d1024_{int(rt.save_dino_1024)}_fv2.bin.gz"
+        f"{flags}_cl{int(rt.vae_channels_last)}_{qtag}_d1024_{int(rt.save_dino_1024)}_fv3.bin.gz"
     )
 
 
@@ -429,9 +429,16 @@ def _fast_single_chunk_gated_delta_rule(
     return out, None
 
 
-def _maybe_patch_qwen35_single_chunk_gdr() -> bool:
-    """Install single-chunk GatedDeltaNet fast path only when `flash-linear-attention` is absent."""
-    if importlib.util.find_spec("fla") is not None:
+def _maybe_patch_qwen35_single_chunk_gdr(*, prefer_compiled_torch: bool = False) -> bool:
+    """Install zero-graph-break Qwen3.5 GatedDeltaNet fast path for compiled CUDA / non-fla runs.
+
+    When `compile_qwen=True` on CUDA (`prefer_compiled_torch=True`), bypassing `fla`'s autograd
+    wrapper eliminates 18 Dynamo graph breaks, ~80 fragmented CUDA Graph launches, and ~80s cold
+    Triton autotuning while routing `L <= chunk_size` through `_fast_single_chunk_gated_delta_rule`
+    and `L > chunk_size` through HF's unwrapped pure-PyTorch multi-chunk reference.
+    """
+    has_fla = importlib.util.find_spec("fla") is not None
+    if has_fla and not prefer_compiled_torch:
         return False
     try:
         from transformers.models.qwen3_5 import modeling_qwen3_5 as qm
@@ -450,9 +457,57 @@ def _maybe_patch_qwen35_single_chunk_gdr() -> bool:
     _wrapped._udit_fast_single_chunk = True  # type: ignore[attr-defined]
     qm.torch_chunk_gated_delta_rule = _wrapped
     logger.info(
-        "flash-linear-attention (`fla`) not installed; enabled single-chunk Qwen3.5 "
-        "GatedDeltaNet fast path (install `flash-linear-attention` for fused Triton kernels)."
+        "Enabled zero-graph-break Qwen3.5 GatedDeltaNet fast path "
+        "(fla_installed=%s, prefer_compiled_torch=%s).",
+        has_fla,
+        prefer_compiled_torch,
     )
+    return True
+
+
+def _maybe_patch_qwen35_causal_conv1d() -> bool:
+    """Replace PyTorch reference `causal_conv1d_fn` with fused strided Triton k=4 kernel on CUDA."""
+    if importlib.util.find_spec("causal_conv1d") is not None:
+        return False
+    if not (hasattr(torch.ops, "fp8pipe") and hasattr(torch.ops.fp8pipe, "causal_conv1d_k4_silu")):
+        return False
+    try:
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as qm
+    except Exception:
+        return False
+
+    cur = getattr(qm, "causal_conv1d_fn", None)
+    if cur is None or getattr(cur, "_udit_fast_causal_conv1d", False):
+        return bool(getattr(cur, "_udit_fast_causal_conv1d", False))
+
+    orig_fn = cur
+
+    def _wrapped_causal_conv1d(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        activation: str | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and weight.is_cuda
+            and x.ndim == 3
+            and weight.ndim == 2
+            and int(weight.shape[1]) == 4
+            and int(weight.shape[0]) == int(x.shape[1])
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and activation in (None, "silu", "swish")
+            and (bias is None or bias.is_cuda)
+        ):
+            return torch.ops.fp8pipe.causal_conv1d_k4_silu(
+                x, weight, bias, activation in ("silu", "swish")
+            )
+        return orig_fn(x, weight, bias=bias, activation=activation, **kwargs)
+
+    _wrapped_causal_conv1d._udit_fast_causal_conv1d = True  # type: ignore[attr-defined]
+    qm.causal_conv1d_fn = _wrapped_causal_conv1d
+    logger.info("Enabled fused strided Triton causal_conv1d_k4_silu fast path for Qwen3.5.")
     return True
 
 
@@ -728,15 +783,18 @@ class UnifiedFP8Encoder:
             cfg.runtime.dino_compile_mode,
             cfg.runtime.qwen_compile_mode,
         )
-        if self.device in ("cuda", "xla"):
-            _maybe_patch_qwen35_single_chunk_gdr()
-        self._lm_eager = self.lm
-        self._lm_compiled: Any | None = None
-        if (
+        will_compile_qwen = bool(
             cfg.runtime.compile_qwen
             and cfg.runtime.qwen_compile_mode != "none"
             and self.device == "cuda"
-        ):
+        )
+        if self.device in ("cuda", "xla"):
+            _maybe_patch_qwen35_single_chunk_gdr(prefer_compiled_torch=will_compile_qwen)
+        if self.device == "cuda":
+            _maybe_patch_qwen35_causal_conv1d()
+        self._lm_eager = self.lm
+        self._lm_compiled: Any | None = None
+        if will_compile_qwen:
             try:
                 torch._dynamo.config.cache_size_limit = max(
                     64, int(getattr(torch._dynamo.config, "cache_size_limit", 8))

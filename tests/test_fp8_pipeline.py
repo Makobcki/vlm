@@ -2411,7 +2411,7 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_a100.runtime.prefetch_queue_size == 512
     assert cfg_a100.runtime.prefetch_per_source == 64
     assert cfg_a100.runtime.decode_workers == 12
-    assert cfg_a100.runtime.danbooru_stream_workers == 6
+    assert cfg_a100.runtime.danbooru_stream_workers == 8
     assert cfg_a100.runtime.max_buffered_rgb_items == 576
     assert cfg_a100.runtime.max_buffered_rgb_items >= 8 * cfg_a100.runtime.batch_size_512
     assert cfg_a100.runtime.shard_target_mb == 480
@@ -2426,8 +2426,9 @@ def test_a100_config_qwen_quantization_dino_compile_fallback_and_timing(
     assert cfg_l4.runtime.qwen_compile_mode == "default"
     assert cfg_l4.runtime.isolate_gpu_process is True
     assert cfg_a100.runtime.cudnn_benchmark is True
-    assert cfg_a100.runtime.upload_workers == 2
+    assert cfg_a100.runtime.upload_workers == 4
     assert cfg_a100.runtime.isolate_gpu_process is True
+    assert cfg_a100.runtime.gpu_pacing_enabled is False
     assert cfg_a100.runtime.resize_resample == "bicubic"
     assert cfg_a100.http_stream.chunk_size_bytes == 1_048_576
     assert cfg_a100.rclone.gdrive_chunk_mb == 256
@@ -5325,6 +5326,64 @@ def test_vae_fast_kernels_numerical_equivalence_and_fallbacks() -> None:
     )
     q_64 = torch.randn(1, 1, 16, 64, device=dev, dtype=torch.bfloat16)
     assert torch.ops.fp8pipe.flash_attn_d512(q_64, q_64, q_64).shape == (1, 1, 16, 64)
+
+    # 4b. Chunked cuBLAS + Triton softmax path (N >= 1024) equivalence
+    q_lg = torch.randn(2, 1, 1024, 512, device=dev, dtype=torch.bfloat16)
+    k_lg = torch.randn(2, 1, 1024, 512, device=dev, dtype=torch.bfloat16)
+    v_lg = torch.randn(2, 1, 1024, 512, device=dev, dtype=torch.bfloat16)
+    o_lg = torch.ops.fp8pipe.flash_attn_d512(q_lg, k_lg, v_lg)
+    o_lg_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_lg.float(), k_lg.float(), v_lg.float()
+    ).to(torch.bfloat16)
+    assert (
+        torch.nn.functional.cosine_similarity(
+            o_lg.float().reshape(1, -1), o_lg_ref.float().reshape(1, -1)
+        ).item()
+        >= 0.99995
+    )
+
+    # 4c. Fused conv_in_3to128_bias_stats equivalence
+    x_rgb = torch.randn(2, 3, 24, 28, device=dev, dtype=torch.bfloat16).to(
+        memory_format=torch.channels_last
+    )
+    w_cin = torch.randn(128, 3, 3, 3, device=dev, dtype=torch.bfloat16)
+    b_cin = torch.randn(128, device=dev, dtype=torch.bfloat16)
+    w_pack = w_cin.permute(2, 3, 1, 0).reshape(27, 128).contiguous()
+    h_f, s_f, sq_f = torch.ops.fp8pipe.conv_in_3to128_bias_stats(x_rgb, w_pack, b_cin, 32)
+    h_r = torch.nn.functional.conv2d(x_rgb, w_cin, b_cin, stride=1, padding=1)
+    assert (
+        torch.nn.functional.cosine_similarity(
+            h_f.float().reshape(1, -1), h_r.float().reshape(1, -1)
+        ).item()
+        >= 0.99995
+    )
+    assert tuple(s_f.shape) == (2, 32) and tuple(sq_f.shape) == (2, 32)
+
+    # 4d. Strided Triton causal_conv1d_k4_silu (both contiguous [B,C,L] and transposed [B,L,C]^T)
+    w_cc = torch.randn(256, 4, device=dev, dtype=torch.bfloat16)
+    b_cc = torch.randn(256, device=dev, dtype=torch.bfloat16)
+    for transposed in (False, True):
+        if transposed:
+            x_cc = torch.randn(2, 64, 256, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+        else:
+            x_cc = torch.randn(2, 256, 64, device=dev, dtype=torch.bfloat16)
+        y_cc = torch.ops.fp8pipe.causal_conv1d_k4_silu(x_cc, w_cc, b_cc, True)
+        if transposed:
+            assert y_cc.stride(1) == 1 and y_cc.stride(2) == 256
+        y_ref = torch.nn.functional.silu(
+            torch.nn.functional.conv1d(
+                torch.nn.functional.pad(x_cc, (3, 0)),
+                w_cc.unsqueeze(1),
+                b_cc,
+                groups=256,
+            )
+        )
+        assert (
+            torch.nn.functional.cosine_similarity(
+                y_cc.float().reshape(1, -1), y_ref.float().reshape(1, -1)
+            ).item()
+            >= 0.99995
+        )
 
     # 5. Synthetic FastFlux2EncoderModule BF16 equivalence (cos >= 0.99997) & FP8 deepcopy safety
     class _MiniRes(nn.Module):

@@ -22,7 +22,8 @@ ml = [
     "pyyaml>=6.0",
     "scikit-learn>=1.5",
     "torchao>=0.9",
-    "bitsandbytes"
+    "bitsandbytes",
+    "opencv-python-headless>=5.1.0.95",
 ]
 
 [dependency-groups]

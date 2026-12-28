@@ -120,6 +120,7 @@ public:
 
     const UDiTConfig& config() const { return cfg_; }
     CudaContext& context() { return ctx_; }
+    bool has_aux_heads() const { return has_aux_heads_; }
 
     /** @brief Compute exact parameter counts across all 6 RFC table rows & GMAC estimates. */
     BudgetReport audit_parameter_budget() const;
@@ -208,6 +209,14 @@ private:
 
     void init_parameters();
 
+    struct DeferredResidual {
+        const bf16* x_mid = nullptr;
+        const bf16* ffn_out = nullptr;
+        const bf16* global_mod = nullptr;
+        const bf16* table_mod = nullptr;
+        bf16* res_out = nullptr;
+    };
+
     void transformer_block_fwd(const TransformerBlockParams& p, const bf16* x_in,
                                const bf16* adaln_mod, const uint8_t* text_mask, bf16* x_out,
                                TransformerBlockAct& act, int B, int L, int H_32, int W_32,
@@ -216,7 +225,8 @@ private:
                                bool skip_final_residual = false,
                                const bf16* uskip_skip = nullptr,
                                const bf16* uskip_gate = nullptr,
-                               bf16* uskip_x_out = nullptr);
+                               bf16* uskip_x_out = nullptr,
+                               const DeferredResidual* prev_res = nullptr);
 
     void transformer_block_bwd(const TransformerBlockParams& p, const bf16* dx_out,
                                const bf16* adaln_mod, const uint8_t* text_mask,
@@ -371,6 +381,7 @@ private:
     PinnedHostBuffer<bf16> ema_cpu_staging_;
     cudaEvent_t ema_copy_event_ = nullptr;
     std::thread ema_cpu_thread_;
+    std::string ema_cpu_error_;
     int ema_steps_since_update_ = 0;
 
     // Text conditioning & 3D-mRoPE caches for multi-NFE inference

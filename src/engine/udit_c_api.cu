@@ -94,6 +94,34 @@ struct ScopedCudaEvent {
     ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
 };
 
+struct StreamSyncOnExit {
+    udit::CudaContext& ctx;
+    explicit StreamSyncOnExit(udit::CudaContext& c) : ctx(c) {}
+    ~StreamSyncOnExit() {
+        if (ctx.stream) cudaStreamSynchronize(ctx.stream);
+        if (ctx.copy_stream) cudaStreamSynchronize(ctx.copy_stream);
+    }
+    StreamSyncOnExit(const StreamSyncOnExit&) = delete;
+    StreamSyncOnExit& operator=(const StreamSyncOnExit&) = delete;
+};
+
+bool validate_spatial_dims(const udit::UDiTConfig& cfg, int B, int L, int H, int W,
+                           const char* fn_name) {
+    if (B <= 0) {
+        set_err(std::string(fn_name) + ": B must be > 0");
+        return false;
+    }
+    if (L <= 0 || L > cfg.max_text_len) {
+        set_err(std::string(fn_name) + ": L must be in [1, max_text_len]");
+        return false;
+    }
+    if (H <= 0 || W <= 0 || (H % 32) != 0 || (W % 32) != 0) {
+        set_err(std::string(fn_name) + ": H and W must be positive multiples of 32");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -106,7 +134,7 @@ UDiTHandle* udit_create(const char* config_json, int device_id, int allocate_tra
         udit::UDiTConfig cfg = (config_json && config_json[0] != '\0')
                                    ? udit::UDiTConfig::from_json_string(config_json)
                                    : udit::UDiTConfig::canonical_0_4b();
-        auto* h = new UDiTHandle();
+        auto h = std::make_unique<UDiTHandle>();
         h->ctx = std::make_unique<udit::CudaContext>(device_id);
         h->model = std::make_unique<udit::UDiTModel>(*h->ctx, cfg, allocate_train_state != 0,
                                                      allocate_aux_heads != 0);
@@ -114,14 +142,22 @@ UDiTHandle* udit_create(const char* config_json, int device_id, int allocate_tra
         if (allocate_train_state != 0) {
             h->trainer = std::make_unique<udit::UDiTTrainer>(*h->model);
         }
-        return h;
+        return h.release();
     } catch (const std::exception& e) {
         set_err(e.what());
+        return nullptr;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_create");
         return nullptr;
     }
 }
 
-void udit_destroy(UDiTHandle* handle) { delete handle; }
+void udit_destroy(UDiTHandle* handle) {
+    try {
+        delete handle;
+    } catch (...) {
+    }
+}
 
 int udit_get_budget(UDiTHandle* handle, UDiTCBudget* out_budget) {
     if (!handle || !out_budget) {
@@ -146,6 +182,9 @@ int udit_get_budget(UDiTHandle* handle, UDiTCBudget* out_budget) {
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_get_budget");
+        return -1;
     }
 }
 
@@ -154,10 +193,18 @@ int udit_verify_zero_init(UDiTHandle* handle) {
         set_err("Null handle");
         return 0;
     }
-    std::string msg;
-    bool ok = handle->model->verify_zero_init_invariants(&msg);
-    if (!ok) set_err(msg);
-    return ok ? 1 : 0;
+    try {
+        std::string msg;
+        bool ok = handle->model->verify_zero_init_invariants(&msg);
+        if (!ok) set_err(msg);
+        return ok ? 1 : 0;
+    } catch (const std::exception& e) {
+        set_err(e.what());
+        return 0;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_verify_zero_init");
+        return 0;
+    }
 }
 
 int udit_forward_bf16(UDiTHandle* handle, const uint16_t* x_t_bf16, const float* t_f32,
@@ -169,6 +216,9 @@ int udit_forward_bf16(UDiTHandle* handle, const uint16_t* x_t_bf16, const float*
     }
     try {
         const auto& cfg = handle->model->config();
+        if (!validate_spatial_dims(cfg, B, L, H, W, "udit_forward_bf16")) {
+            return -1;
+        }
         const size_t lat_n = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
         const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
         cudaStream_t stream = handle->ctx->stream;
@@ -196,6 +246,9 @@ int udit_forward_bf16(UDiTHandle* handle, const uint16_t* x_t_bf16, const float*
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_forward_bf16");
+        return -1;
     }
 }
 
@@ -208,6 +261,9 @@ int udit_forward_f32(UDiTHandle* handle, const float* x_t_f32, const float* t_f3
     }
     try {
         const auto& cfg = handle->model->config();
+        if (!validate_spatial_dims(cfg, B, L, H, W, "udit_forward_f32")) {
+            return -1;
+        }
         const size_t lat_n = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
         const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
 
@@ -226,6 +282,9 @@ int udit_forward_f32(UDiTHandle* handle, const float* x_t_f32, const float* t_f3
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_forward_f32");
+        return -1;
     }
 }
 
@@ -239,6 +298,17 @@ int udit_sample_euler_bf16(UDiTHandle* handle, const uint16_t* txt_bf16, const u
     }
     try {
         const auto& cfg = handle->model->config();
+        if (!validate_spatial_dims(cfg, B, L, H, W, "udit_sample_euler_bf16")) {
+            return -1;
+        }
+        if (nfe_steps < 0) {
+            set_err("udit_sample_euler_bf16: nfe_steps must be >= 0");
+            return -1;
+        }
+        if (nfe_steps > 0 && !(shift_alpha > 0.0f && std::isfinite(shift_alpha))) {
+            set_err("udit_sample_euler_bf16: shift_alpha must be finite and > 0");
+            return -1;
+        }
         const size_t lat_n = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
         const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
         cudaStream_t stream = handle->ctx->stream;
@@ -274,6 +344,9 @@ int udit_sample_euler_bf16(UDiTHandle* handle, const uint16_t* txt_bf16, const u
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_sample_euler_bf16");
+        return -1;
     }
 }
 
@@ -287,6 +360,17 @@ int udit_sample_euler_f32(UDiTHandle* handle, const float* txt_f32, const uint8_
     }
     try {
         const auto& cfg = handle->model->config();
+        if (!validate_spatial_dims(cfg, B, L, H, W, "udit_sample_euler_f32")) {
+            return -1;
+        }
+        if (nfe_steps < 0) {
+            set_err("udit_sample_euler_f32: nfe_steps must be >= 0");
+            return -1;
+        }
+        if (nfe_steps > 0 && !(shift_alpha > 0.0f && std::isfinite(shift_alpha))) {
+            set_err("udit_sample_euler_f32: shift_alpha must be finite and > 0");
+            return -1;
+        }
         const size_t lat_n = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
         const size_t txt_n = static_cast<size_t>(B) * L * cfg.d_txt;
 
@@ -308,6 +392,9 @@ int udit_sample_euler_f32(UDiTHandle* handle, const float* txt_f32, const uint8_
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_sample_euler_f32");
+        return -1;
     }
 }
 
@@ -317,16 +404,24 @@ UDiTShardHandle* udit_shard_open(const char* shard_path) {
         return nullptr;
     }
     try {
-        auto* s = new UDiTShardHandle();
+        auto s = std::make_unique<UDiTShardHandle>();
         s->reader = std::make_unique<udit::ShardDatasetReader>(shard_path);
-        return s;
+        return s.release();
     } catch (const std::exception& e) {
         set_err(e.what());
+        return nullptr;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_shard_open");
         return nullptr;
     }
 }
 
-void udit_shard_close(UDiTShardHandle* shard) { delete shard; }
+void udit_shard_close(UDiTShardHandle* shard) {
+    try {
+        delete shard;
+    } catch (...) {
+    }
+}
 
 int udit_shard_num_samples(UDiTShardHandle* shard) {
     if (!shard || !shard->reader) {
@@ -338,8 +433,12 @@ int udit_shard_num_samples(UDiTShardHandle* shard) {
 
 int udit_train_shard_step(UDiTHandle* handle, const char* shard_path, int start_idx, int batch_size,
                           int step_idx, UDiTCStepMetrics* out_metrics) {
-    if (!handle || !shard_path || !out_metrics) {
-        set_err("Null pointer passed to udit_train_shard_step");
+    if (!handle || !shard_path || shard_path[0] == '\0' || !out_metrics) {
+        set_err("Null or empty pointer passed to udit_train_shard_step");
+        return -1;
+    }
+    if (batch_size <= 0) {
+        set_err("batch_size must be positive in udit_train_shard_step");
         return -1;
     }
     try {
@@ -365,6 +464,9 @@ int udit_train_shard_step(UDiTHandle* handle, const char* shard_path, int start_
         return 0;
     } catch (const std::exception& e) {
         set_err(e.what());
+        return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_train_shard_step");
         return -1;
     }
 }
@@ -399,6 +501,7 @@ int udit_train_shard_steps(UDiTHandle* handle, UDiTShardHandle* shard, int start
 
         udit::TrainingBatch batches[2];
         ScopedCudaEvent slot_compute_done[2];
+        StreamSyncOnExit sync_guard{ctx};
         bool slot_used[2] = {false, false};
 
         auto t_run0 = std::chrono::high_resolution_clock::now();
@@ -461,12 +564,15 @@ int udit_train_shard_steps(UDiTHandle* handle, UDiTShardHandle* shard, int start
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_train_shard_steps");
+        return -1;
     }
 }
 
 int udit_save_checkpoint(UDiTHandle* handle, const char* path, int use_ema, int include_aux) {
-    if (!handle || !path) {
-        set_err("Null pointer passed to udit_save_checkpoint");
+    if (!handle || !path || path[0] == '\0') {
+        set_err("Null or empty pointer passed to udit_save_checkpoint");
         return -1;
     }
     try {
@@ -475,12 +581,15 @@ int udit_save_checkpoint(UDiTHandle* handle, const char* path, int use_ema, int 
     } catch (const std::exception& e) {
         set_err(e.what());
         return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_save_checkpoint");
+        return -1;
     }
 }
 
 int udit_load_checkpoint(UDiTHandle* handle, const char* path) {
-    if (!handle || !path) {
-        set_err("Null pointer passed to udit_load_checkpoint");
+    if (!handle || !path || path[0] == '\0') {
+        set_err("Null or empty pointer passed to udit_load_checkpoint");
         return -1;
     }
     try {
@@ -488,6 +597,9 @@ int udit_load_checkpoint(UDiTHandle* handle, const char* path) {
         return 0;
     } catch (const std::exception& e) {
         set_err(e.what());
+        return -1;
+    } catch (...) {
+        set_err("Unknown C++ exception in udit_load_checkpoint");
         return -1;
     }
 }

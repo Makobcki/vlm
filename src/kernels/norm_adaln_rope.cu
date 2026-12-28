@@ -22,6 +22,10 @@ inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
 }
 
+inline bool is_aligned8(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 7ULL) == 0ULL;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -53,6 +57,9 @@ __device__ __forceinline__ int warp_reduce_sum_int(int v) {
 template <int BLOCK_DIM>
 __device__ __forceinline__ float block_reduce_sum_smem(float v, float* s_warp) {
     constexpr int NUM_WARPS = BLOCK_DIM / 32;
+    static_assert(BLOCK_DIM >= 32 && (BLOCK_DIM % 32) == 0 && (NUM_WARPS & (NUM_WARPS - 1)) == 0 &&
+                      NUM_WARPS <= 32,
+                  "BLOCK_DIM must be a power-of-2 multiple of 32");
     int lane = threadIdx.x & 31;
     int wid = threadIdx.x >> 5;
     v = warp_reduce_sum(v);
@@ -112,7 +119,7 @@ __device__ __forceinline__ int block_reduce_sum_int_smem(int v, int* s_warp) {
 
 __device__ __forceinline__ void atomic_max_abs_f32_norm(float* addr, float val) {
     val = fabsf(val);
-    if (val <= 0.0f) return;
+    if (!(val > 0.0f) || !isfinite(val)) return;
     int* addr_i = reinterpret_cast<int*>(addr);
     int old = *addr_i;
     int assumed;
@@ -121,6 +128,31 @@ __device__ __forceinline__ void atomic_max_abs_f32_norm(float* addr, float val) 
         if (__int_as_float(assumed) >= val) return;
         old = atomicCAS(addr_i, assumed, __float_as_int(val));
     } while (assumed != old);
+}
+
+__device__ __forceinline__ float fast_tanhf(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ float fast_rcpf(float x) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ uint2 pack_mxfp8_8_fast(const float vals[8], float inv_scale) {
+    __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(
+        make_float2(vals[0] * inv_scale, vals[1] * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(
+        make_float2(vals[2] * inv_scale, vals[3] * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(
+        make_float2(vals[4] * inv_scale, vals[5] * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(
+        make_float2(vals[6] * inv_scale, vals[7] * inv_scale), __NV_SATFINITE, __NV_E4M3);
+    return make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                      static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
 }
 
 __device__ __forceinline__ void quantize_store_mxfp8_8(const float vals[8], bool valid,
@@ -140,14 +172,7 @@ __device__ __forceinline__ void quantize_store_mxfp8_8(const float vals[8], bool
     if (valid) {
         uint8_t e = encode_ue8m0_from_amax(amax);
         float inv_scale = decode_ue8m0_inv(e);
-        fp8_e4m3 q8[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
-        }
-        uint2 packed;
-        std::memcpy(&packed, q8, sizeof(packed));
-        *reinterpret_cast<uint2*>(q_dst) = packed;
+        *reinterpret_cast<uint2*>(q_dst) = pack_mxfp8_8_fast(vals, inv_scale);
         if (sub_lane == 0) {
             sf_dst[mxfp8_sf_swizzle_offset(row, kb, num_tile_cols)] = e;
         }
@@ -232,20 +257,22 @@ __global__ void sinusoidal_timestep_kernel(const float* __restrict__ t, bf16* __
                                            int B, int dim, float* __restrict__ zero_two_slots) {
     int b = blockIdx.x;
     int half = dim >> 1;
-    int i = threadIdx.x;
-    if (b >= B || i >= half) return;
-    if (zero_two_slots != nullptr && b == 0 && i == 0) {
+    if (b >= B || half <= 0) return;
+    if (zero_two_slots != nullptr && b == 0 && threadIdx.x == 0) {
         zero_two_slots[0] = 0.0f;
         zero_two_slots[1] = 0.0f;
     }
 
     float t_scaled = t[b] * 1000.0f;
-    float freq = expf(-logf(10000.0f) * static_cast<float>(i) / static_cast<float>(half));
-    float angle = t_scaled * freq;
-    float s, c;
-    __sincosf(angle, &s, &c);
-    out[static_cast<size_t>(b) * dim + i] = __float2bfloat16(c);
-    out[static_cast<size_t>(b) * dim + half + i] = __float2bfloat16(s);
+    float neg_log_10000_over_half = -logf(10000.0f) / static_cast<float>(half);
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float freq = expf(neg_log_10000_over_half * static_cast<float>(i));
+        float angle = t_scaled * freq;
+        float s, c;
+        __sincosf(angle, &s, &c);
+        out[static_cast<size_t>(b) * dim + i] = __float2bfloat16(c);
+        out[static_cast<size_t>(b) * dim + half + i] = __float2bfloat16(s);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -778,6 +805,136 @@ __global__ void gated_residual_rmsnorm_adaln_fwd_vec_kernel(
         }
         if constexpr (!OUT_MXFP8) {
             reinterpret_cast<Bf16x8*>(norm_out + static_cast<size_t>(row) * D)[c] = vy;
+        }
+    }
+    if constexpr (OUT_MXFP8) {
+        int k_blocks = D >> 5;
+        int num_tile_cols = (k_blocks + 3) >> 2;
+        quantize_store_mxfp8_8(ry, c < D8, q_out + static_cast<size_t>(row) * D + (c << 3), sf_out,
+                               row, c >> 2, c & 3, num_tile_cols);
+    }
+    if constexpr (TRACK_AMAX) {
+        __shared__ float s_amax[BLOCK_DIM / 32];
+        float blk_max = block_reduce_max_smem<BLOCK_DIM>(local_max, s_amax);
+        if (threadIdx.x == 0 && blk_max > 0.0f) {
+            atomic_max_abs_f32_norm(amax_out, blk_max);
+        }
+    }
+}
+
+template <int BLOCK_DIM, bool TRACK_AMAX = false, bool OUT_MXFP8 = false>
+__global__ void gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel(
+    const bf16* __restrict__ res_x, const bf16* __restrict__ res_h,
+    const bf16* __restrict__ res_global_mod, const bf16* __restrict__ res_table_mod,
+    int res_mod_stride, int a_slot, const bf16* __restrict__ skip, const bf16* __restrict__ gate,
+    const bf16* __restrict__ norm_w, const bf16* __restrict__ norm_global_mod,
+    const bf16* __restrict__ norm_table_mod, int norm_mod_stride, int g_slot, int b_slot,
+    bf16* __restrict__ x_out, bf16* __restrict__ y_out, float* __restrict__ rstd, int B, int L,
+    int N_tot, int D, bool visual_only, float eps, float* __restrict__ amax_out = nullptr,
+    fp8_e4m3* __restrict__ q_out = nullptr, uint8_t* __restrict__ sf_out = nullptr) {
+    int n = blockIdx.x;
+    int b = blockIdx.y;
+    if (n >= N_tot || b >= B) return;
+    int row = b * N_tot + n;
+    int D8 = D >> 3;
+    int c = threadIdx.x;
+
+    float rx[8];
+    float ss = 0.0f;
+    if (c < D8) {
+        size_t row_off = static_cast<size_t>(row) * D;
+        Bf16x8 vx_in = reinterpret_cast<const Bf16x8*>(res_x + row_off)[c];
+        Bf16x8 vh = reinterpret_cast<const Bf16x8*>(res_h + row_off)[c];
+        Bf16x8 vga = reinterpret_cast<const Bf16x8*>(
+            res_global_mod + (static_cast<size_t>(b) * res_mod_stride + a_slot) * D)[c];
+        Bf16x8 vta =
+            reinterpret_cast<const Bf16x8*>(res_table_mod + static_cast<size_t>(a_slot) * D)[c];
+        Bf16x8 vprev;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fx = __bfloat1622float2(vx_in.v[k]);
+            float2 fh = __bfloat1622float2(vh.v[k]);
+            float2 fga = __bfloat1622float2(vga.v[k]);
+            float2 fta = __bfloat1622float2(vta.v[k]);
+            vprev.v[k] = __floats2bfloat162_rn(fx.x + (fga.x + fta.x) * fh.x,
+                                               fx.y + (fga.y + fta.y) * fh.y);
+        }
+
+        Bf16x8 vx;
+        if (visual_only && n < L) {
+            vx = vprev;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(vx.v[k]);
+                rx[2 * k] = f.x;
+                rx[2 * k + 1] = f.y;
+                ss += f.x * f.x + f.y * f.y;
+            }
+        } else {
+            Bf16x8 vs = reinterpret_cast<const Bf16x8*>(skip + row_off)[c];
+            Bf16x8 vg = reinterpret_cast<const Bf16x8*>(gate)[c];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 fp = __bfloat1622float2(vprev.v[k]);
+                float2 fs = __bfloat1622float2(vs.v[k]);
+                float2 fg = __bfloat1622float2(vg.v[k]);
+                vx.v[k] = __floats2bfloat162_rn(fp.x + fg.x * fs.x, fp.y + fg.y * fs.y);
+                float2 fx = __bfloat1622float2(vx.v[k]);
+                rx[2 * k] = fx.x;
+                rx[2 * k + 1] = fx.y;
+                ss += fx.x * fx.x + fx.y * fx.y;
+            }
+        }
+        if (x_out != nullptr) {
+            reinterpret_cast<Bf16x8*>(x_out + row_off)[c] = vx;
+        }
+    }
+
+    __shared__ float s_warp[BLOCK_DIM / 32];
+    float total_ss = block_reduce_sum_smem<BLOCK_DIM>(ss, s_warp);
+    float inv_rms = rsqrtf(total_ss / static_cast<float>(D) + eps);
+    if (threadIdx.x == 0 && rstd != nullptr) rstd[row] = inv_rms;
+
+    float local_max = 0.0f;
+    float ry[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (c < D8) {
+        const Bf16x8* wr = reinterpret_cast<const Bf16x8*>(norm_w);
+        const Bf16x8* gg = reinterpret_cast<const Bf16x8*>(
+            norm_global_mod + (static_cast<size_t>(b) * norm_mod_stride + g_slot) * D);
+        const Bf16x8* gb = reinterpret_cast<const Bf16x8*>(
+            norm_global_mod + (static_cast<size_t>(b) * norm_mod_stride + b_slot) * D);
+        const Bf16x8* tg =
+            reinterpret_cast<const Bf16x8*>(norm_table_mod + static_cast<size_t>(g_slot) * D);
+        const Bf16x8* tb =
+            reinterpret_cast<const Bf16x8*>(norm_table_mod + static_cast<size_t>(b_slot) * D);
+
+        Bf16x8 vw = wr[c];
+        Bf16x8 vgg = gg[c];
+        Bf16x8 vgb = gb[c];
+        Bf16x8 vtg = tg[c];
+        Bf16x8 vtb = tb[c];
+        Bf16x8 vy;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fw = __bfloat1622float2(vw.v[k]);
+            float2 fgg = __bfloat1622float2(vgg.v[k]);
+            float2 fgb = __bfloat1622float2(vgb.v[k]);
+            float2 ftg = __bfloat1622float2(vtg.v[k]);
+            float2 ftb = __bfloat1622float2(vtb.v[k]);
+            float y0 = (rx[2 * k] * inv_rms * fw.x) * (1.0f + fgg.x + ftg.x) + (fgb.x + ftb.x);
+            float y1 =
+                (rx[2 * k + 1] * inv_rms * fw.y) * (1.0f + fgg.y + ftg.y) + (fgb.y + ftb.y);
+            ry[2 * k] = y0;
+            ry[2 * k + 1] = y1;
+            if constexpr (!OUT_MXFP8) {
+                vy.v[k] = __floats2bfloat162_rn(y0, y1);
+            }
+            if constexpr (TRACK_AMAX) {
+                local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
+            }
+        }
+        if constexpr (!OUT_MXFP8) {
+            reinterpret_cast<Bf16x8*>(y_out + static_cast<size_t>(row) * D)[c] = vy;
         }
     }
     if constexpr (OUT_MXFP8) {
@@ -1818,8 +1975,8 @@ __global__ void swiglu_fwd_vec_kernel(const bf16* __restrict__ gate_up, bf16* __
         for (int k = 0; k < 4; ++k) {
             float2 fu = __bfloat1622float2(vu.v[k]);
             float2 fv = __bfloat1622float2(vv.v[k]);
-            float sig0 = 1.0f / (1.0f + __expf(-fu.x));
-            float sig1 = 1.0f / (1.0f + __expf(-fu.y));
+            float sig0 = fast_rcpf(1.0f + __expf(-fu.x));
+            float sig1 = fast_rcpf(1.0f + __expf(-fu.y));
             float o0 = (fu.x * sig0) * fv.x;
             float o1 = (fu.y * sig1) * fv.y;
             vo.v[k] = __floats2bfloat162_rn(o0, o1);
@@ -1873,8 +2030,8 @@ __global__ void swiglu_mxfp8_fwd_kernel(const bf16* __restrict__ gate_up,
             for (int k = 0; k < 4; ++k) {
                 float2 fu = __bfloat1622float2(vu.v[k]);
                 float2 fv = __bfloat1622float2(vv.v[k]);
-                float sig0 = 1.0f / (1.0f + __expf(-fu.x));
-                float sig1 = 1.0f / (1.0f + __expf(-fu.y));
+                float sig0 = fast_rcpf(1.0f + __expf(-fu.x));
+                float sig1 = fast_rcpf(1.0f + __expf(-fu.y));
                 float o0 = (fu.x * sig0) * fv.x;
                 float o1 = (fu.y * sig1) * fv.y;
                 vals[2 * k] = o0;
@@ -1887,14 +2044,8 @@ __global__ void swiglu_mxfp8_fwd_kernel(const bf16* __restrict__ gate_up,
         if (valid) {
             uint8_t e = encode_ue8m0_from_amax(amax);
             float inv_scale = decode_ue8m0_inv(e);
-            fp8_e4m3 q8[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
-            }
-            uint2 packed;
-            std::memcpy(&packed, q8, sizeof(packed));
-            *reinterpret_cast<uint2*>(q_out + static_cast<size_t>(r) * d_ffn + k_off) = packed;
+            *reinterpret_cast<uint2*>(q_out + static_cast<size_t>(r) * d_ffn + k_off) =
+                pack_mxfp8_8_fast(vals, inv_scale);
             if (sub_lane == 0) {
                 sf_out[mxfp8_sf_swizzle_offset(r, kb, num_tile_cols)] = e;
             }
@@ -1955,8 +2106,8 @@ __global__ void swiglu_bwd_vec_kernel(const bf16* __restrict__ dout,
         float2 fv = __bfloat1622float2(vv.v[k]);
         float2 fdy = __bfloat1622float2(vdy.v[k]);
 
-        float sig0 = 1.0f / (1.0f + __expf(-fu.x));
-        float sig1 = 1.0f / (1.0f + __expf(-fu.y));
+        float sig0 = fast_rcpf(1.0f + __expf(-fu.x));
+        float sig1 = fast_rcpf(1.0f + __expf(-fu.y));
         float silu0 = fu.x * sig0;
         float silu1 = fu.y * sig1;
         float dsilu0 = sig0 * (1.0f + fu.x * (1.0f - sig0));
@@ -2059,13 +2210,13 @@ __global__ void silu_bwd_scalar_kernel(const bf16* __restrict__ dy, const bf16* 
 __device__ __forceinline__ float gelu_fwd_elem(float v) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
     float inner = kSqrt2OverPi * (v + 0.044715f * v * v * v);
-    return 0.5f * v * (1.0f + tanhf(inner));
+    return 0.5f * v * (1.0f + fast_tanhf(inner));
 }
 
 __device__ __forceinline__ float gelu_bwd_elem(float dyv, float v) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
     float inner = kSqrt2OverPi * (v + 0.044715f * v * v * v);
-    float t = tanhf(inner);
+    float t = fast_tanhf(inner);
     float dt = (1.0f - t * t) * kSqrt2OverPi * (1.0f + 3.0f * 0.044715f * v * v);
     float dgelu = 0.5f * (1.0f + t) + 0.5f * v * dt;
     return dyv * dgelu;
@@ -2143,14 +2294,7 @@ __global__ void gelu_mxfp8_fwd_kernel(const bf16* __restrict__ x, fp8_e4m3* __re
         if (valid) {
             uint8_t e = encode_ue8m0_from_amax(amax);
             float inv_scale = decode_ue8m0_inv(e);
-            fp8_e4m3 q8[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
-            }
-            uint2 packed;
-            std::memcpy(&packed, q8, sizeof(packed));
-            *reinterpret_cast<uint2*>(q_out + elem_off) = packed;
+            *reinterpret_cast<uint2*>(q_out + elem_off) = pack_mxfp8_8_fast(vals, inv_scale);
             if (sub_lane == 0) {
                 sf_out[mxfp8_sf_swizzle_offset(r, kb, num_tile_cols)] = e;
             }
@@ -2392,7 +2536,12 @@ __global__ void masked_attn_pool_bwd_kernel(const bf16* __restrict__ dpooled,
 void sinusoidal_timestep_256_fwd(CudaContext& ctx, const float* t, bf16* out, int B, int dim,
                                  float* zero_two_slots) {
     if (B <= 0 || dim <= 0) return;
-    sinusoidal_timestep_kernel<<<B, dim / 2, 0, ctx.stream>>>(t, out, B, dim, zero_two_slots);
+    if ((dim & 1) != 0) {
+        throw std::invalid_argument("sinusoidal_timestep_256_fwd requires even dim >= 2");
+    }
+    int threads = std::min(dim / 2, 256);
+    sinusoidal_timestep_kernel<<<B, threads, 0, ctx.stream>>>(t, out, B, dim, zero_two_slots);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void add_bf16(CudaContext& ctx, const bf16* a, const bf16* b, bf16* out, size_t n) {
@@ -2405,6 +2554,7 @@ void add_bf16(CudaContext& ctx, const bf16* a, const bf16* b, bf16* out, size_t 
         int blocks = static_cast<int>(ceil_div(n, 256ULL));
         add_bf16_scalar_kernel<<<blocks, 256, 0, ctx.stream>>>(a, b, out, n);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void add_inplace_bf16(CudaContext& ctx, bf16* dst, const bf16* src, size_t n) {
@@ -2417,6 +2567,7 @@ void add_inplace_bf16(CudaContext& ctx, bf16* dst, const bf16* src, size_t n) {
         int blocks = static_cast<int>(ceil_div(n, 256ULL));
         add_inplace_bf16_scalar_kernel<<<blocks, 256, 0, ctx.stream>>>(dst, src, n);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_fwd(CudaContext& ctx, const bf16* x, const bf16* weight, bf16* y, float* rstd,
@@ -2439,6 +2590,7 @@ void rmsnorm_fwd(CudaContext& ctx, const bf16* x, const bf16* weight, bf16* y, f
     } else {
         rmsnorm_fwd_general_kernel<<<rows, 256, 0, ctx.stream>>>(x, weight, y, rstd, rows, D, eps);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* weight,
@@ -2470,6 +2622,7 @@ void rmsnorm_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* we
 
     add_f32_to_bf16_kernel<<<static_cast<int>(ceil_div(static_cast<size_t>(D), 256ULL)), 256, 0,
                              ctx.stream>>>(dweight, dw_f32, D);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf16* w, const bf16* global_mod,
@@ -2517,6 +2670,7 @@ void rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf16* w, const bf1
             x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y, rstd, B, T, D, eps,
             out_amax_opt);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* x, const bf16* w,
@@ -2524,10 +2678,11 @@ void rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* x, const bf16* w,
                              int g_slot, int b_slot, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T,
                              int D, float eps) {
     if (B <= 0 || T <= 0 || D <= 0) return;
-    if (D > 2048 || (D % 32) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) || !is_aligned16(w) ||
-        !is_aligned16(global_mod) || !is_aligned16(table_mod)) {
+    if (D > 2048 || (D % 128) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) ||
+        !is_aligned16(w) || !is_aligned16(global_mod) || !is_aligned16(table_mod) ||
+        !is_aligned8(q_out)) {
         throw std::invalid_argument(
-            "rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*T)%128==0, 16B alignment");
+            "rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%128==0, (B*T)%128==0, aligned buffers");
     }
     dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
     if (D <= 256) {
@@ -2547,6 +2702,7 @@ void rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* x, const bf16* w,
             x, w, global_mod, table_mod, mod_stride, g_slot, b_slot, nullptr, nullptr, B, T, D, eps,
             nullptr, q_out, sf_out);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void uskip_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip, const bf16* gate,
@@ -2607,6 +2763,7 @@ void uskip_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* prev, const bf16* ski
         rmsnorm_adaln_fwd(ctx, x_out, w, global_mod, table_mod, mod_stride, g_slot, b_slot, y_out,
                           rstd, B, N_tot, D, eps, out_amax_opt);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void uskip_rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip,
@@ -2616,12 +2773,12 @@ void uskip_rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* prev, const bf1
                                    int N_img, int D, bool visual_only, float eps) {
     int N_tot = L + N_img;
     if (B <= 0 || N_tot <= 0 || D <= 0) return;
-    if (D > 2048 || (D % 32) != 0 || ((B * N_tot) % 128) != 0 || !is_aligned16(prev) ||
+    if (D > 2048 || (D % 128) != 0 || ((B * N_tot) % 128) != 0 || !is_aligned16(prev) ||
         !is_aligned16(skip) || !is_aligned16(gate) || !is_aligned16(w) ||
         !is_aligned16(global_mod) || !is_aligned16(table_mod) ||
-        (x_out != nullptr && !is_aligned16(x_out))) {
+        (x_out != nullptr && !is_aligned16(x_out)) || !is_aligned8(q_out)) {
         throw std::invalid_argument(
-            "uskip_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*N_tot)%128==0, 16B alignment");
+            "uskip_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%128==0, (B*N_tot)%128==0, aligned buffers");
     }
     dim3 grid(static_cast<unsigned>(N_tot), static_cast<unsigned>(B));
     if (D <= 256) {
@@ -2641,6 +2798,7 @@ void uskip_rmsnorm_adaln_mxfp8_fwd(CudaContext& ctx, const bf16* prev, const bf1
             prev, skip, gate, w, global_mod, table_mod, mod_stride, g_slot, b_slot, x_out, nullptr,
             nullptr, B, L, N_tot, D, visual_only, eps, nullptr, q_out, sf_out);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gated_residual_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf16* h,
@@ -2716,6 +2874,7 @@ void gated_residual_rmsnorm_adaln_fwd(CudaContext& ctx, const bf16* x, const bf1
             norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, norm_out, rstd, B, T, D, eps,
             out_amax_opt);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gated_residual_rmsnorm_adaln_mxfp8_fwd(
@@ -2724,12 +2883,12 @@ void gated_residual_rmsnorm_adaln_mxfp8_fwd(
     const bf16* norm_global_mod, const bf16* norm_table_mod, int norm_mod_stride, int g_slot,
     int b_slot, bf16* res_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T, int D, float eps) {
     if (B <= 0 || T <= 0 || D <= 0) return;
-    if (D > 2048 || (D % 32) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) || !is_aligned16(h) ||
-        !is_aligned16(res_global_mod) || !is_aligned16(res_table_mod) || !is_aligned16(norm_w) ||
-        !is_aligned16(norm_global_mod) || !is_aligned16(norm_table_mod) ||
-        (res_out != nullptr && !is_aligned16(res_out))) {
+    if (D > 2048 || (D % 128) != 0 || ((B * T) % 128) != 0 || !is_aligned16(x) ||
+        !is_aligned16(h) || !is_aligned16(res_global_mod) || !is_aligned16(res_table_mod) ||
+        !is_aligned16(norm_w) || !is_aligned16(norm_global_mod) || !is_aligned16(norm_table_mod) ||
+        (res_out != nullptr && !is_aligned16(res_out)) || !is_aligned8(q_out)) {
         throw std::invalid_argument(
-            "gated_residual_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%32==0, (B*T)%128==0, 16B alignment");
+            "gated_residual_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%128==0, (B*T)%128==0, aligned buffers");
     }
     dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(B));
     if (D <= 256) {
@@ -2753,6 +2912,138 @@ void gated_residual_rmsnorm_adaln_mxfp8_fwd(
             norm_table_mod, norm_mod_stride, g_slot, b_slot, res_out, nullptr, nullptr, B, T, D,
             eps, nullptr, q_out, sf_out);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
+}
+
+void gated_residual_uskip_rmsnorm_adaln_fwd(
+    CudaContext& ctx, const bf16* res_x, const bf16* res_h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* skip, const bf16* gate,
+    const bf16* norm_w, const bf16* norm_global_mod, const bf16* norm_table_mod,
+    int norm_mod_stride, int g_slot, int b_slot, bf16* x_out, bf16* y_out, float* rstd, int B,
+    int L, int N_img, int D, bool visual_only, float eps, float* out_amax_opt) {
+    int N_tot = L + N_img;
+    if (B <= 0 || N_tot <= 0 || D <= 0) return;
+    bool aligned = is_aligned16(res_x) && is_aligned16(res_h) && is_aligned16(res_global_mod) &&
+                   is_aligned16(res_table_mod) && is_aligned16(skip) && is_aligned16(gate) &&
+                   is_aligned16(norm_w) && is_aligned16(norm_global_mod) &&
+                   is_aligned16(norm_table_mod) && (x_out == nullptr || is_aligned16(x_out)) &&
+                   is_aligned16(y_out);
+    if ((D & 7) == 0 && D <= 2048 && aligned) {
+        dim3 grid(static_cast<unsigned>(N_tot), static_cast<unsigned>(B));
+        if (out_amax_opt != nullptr) {
+            if (D <= 256) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<32, true, false>
+                    <<<grid, 32, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else if (D <= 512) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<64, true, false>
+                    <<<grid, 64, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else if (D <= 1024) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<128, true, false>
+                    <<<grid, 128, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            } else {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<256, true, false>
+                    <<<grid, 256, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps, out_amax_opt);
+            }
+        } else {
+            if (D <= 256) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<32, false, false>
+                    <<<grid, 32, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else if (D <= 512) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<64, false, false>
+                    <<<grid, 64, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else if (D <= 1024) {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<128, false, false>
+                    <<<grid, 128, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            } else {
+                gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<256, false, false>
+                    <<<grid, 256, 0, ctx.stream>>>(
+                        res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot, skip,
+                        gate, norm_w, norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                        b_slot, x_out, y_out, rstd, B, L, N_tot, D, visual_only, eps);
+            }
+        }
+    } else {
+        if (x_out == nullptr) {
+            throw std::invalid_argument(
+                "gated_residual_uskip_rmsnorm_adaln_fwd fallback requires non-null x_out");
+        }
+        gated_residual_fwd(ctx, res_x, res_h, res_global_mod, res_table_mod, res_mod_stride, a_slot,
+                           x_out, B, N_tot, D);
+        uskip_rmsnorm_adaln_fwd(ctx, x_out, skip, gate, norm_w, norm_global_mod, norm_table_mod,
+                                norm_mod_stride, g_slot, b_slot, x_out, y_out, rstd, B, L, N_img, D,
+                                visual_only, eps, out_amax_opt);
+    }
+    UDIT_CUDA_CHECK(cudaGetLastError());
+}
+
+void gated_residual_uskip_rmsnorm_adaln_mxfp8_fwd(
+    CudaContext& ctx, const bf16* res_x, const bf16* res_h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* skip, const bf16* gate,
+    const bf16* norm_w, const bf16* norm_global_mod, const bf16* norm_table_mod,
+    int norm_mod_stride, int g_slot, int b_slot, bf16* x_out, fp8_e4m3* q_out, uint8_t* sf_out,
+    int B, int L, int N_img, int D, bool visual_only, float eps) {
+    int N_tot = L + N_img;
+    if (B <= 0 || N_tot <= 0 || D <= 0) return;
+    if (D > 2048 || (D % 128) != 0 || ((B * N_tot) % 128) != 0 || !is_aligned16(res_x) ||
+        !is_aligned16(res_h) || !is_aligned16(res_global_mod) || !is_aligned16(res_table_mod) ||
+        !is_aligned16(skip) || !is_aligned16(gate) || !is_aligned16(norm_w) ||
+        !is_aligned16(norm_global_mod) || !is_aligned16(norm_table_mod) ||
+        (x_out != nullptr && !is_aligned16(x_out)) || !is_aligned8(q_out)) {
+        throw std::invalid_argument(
+            "gated_residual_uskip_rmsnorm_adaln_mxfp8_fwd requires D<=2048, D%128==0, (B*N_tot)%128==0, aligned buffers");
+    }
+    dim3 grid(static_cast<unsigned>(N_tot), static_cast<unsigned>(B));
+    if (D <= 256) {
+        gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<32, false, true>
+            <<<grid, 32, 0, ctx.stream>>>(res_x, res_h, res_global_mod, res_table_mod,
+                                          res_mod_stride, a_slot, skip, gate, norm_w,
+                                          norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                                          b_slot, x_out, nullptr, nullptr, B, L, N_tot, D,
+                                          visual_only, eps, nullptr, q_out, sf_out);
+    } else if (D <= 512) {
+        gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<64, false, true>
+            <<<grid, 64, 0, ctx.stream>>>(res_x, res_h, res_global_mod, res_table_mod,
+                                          res_mod_stride, a_slot, skip, gate, norm_w,
+                                          norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                                          b_slot, x_out, nullptr, nullptr, B, L, N_tot, D,
+                                          visual_only, eps, nullptr, q_out, sf_out);
+    } else if (D <= 1024) {
+        gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<128, false, true>
+            <<<grid, 128, 0, ctx.stream>>>(res_x, res_h, res_global_mod, res_table_mod,
+                                           res_mod_stride, a_slot, skip, gate, norm_w,
+                                           norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                                           b_slot, x_out, nullptr, nullptr, B, L, N_tot, D,
+                                           visual_only, eps, nullptr, q_out, sf_out);
+    } else {
+        gated_residual_uskip_rmsnorm_adaln_fwd_vec_kernel<256, false, true>
+            <<<grid, 256, 0, ctx.stream>>>(res_x, res_h, res_global_mod, res_table_mod,
+                                           res_mod_stride, a_slot, skip, gate, norm_w,
+                                           norm_global_mod, norm_table_mod, norm_mod_stride, g_slot,
+                                           b_slot, x_out, nullptr, nullptr, B, L, N_tot, D,
+                                           visual_only, eps, nullptr, q_out, sf_out);
+    }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_adaln_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* w,
@@ -2799,6 +3090,7 @@ void rmsnorm_adaln_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf
     int blk_d = static_cast<int>(ceil_div(static_cast<size_t>(D), 256ULL));
     rmsnorm_adaln_bwd_epilogue_kernel<<<blk_d, 256, 0, ctx.stream>>>(
         dw, dglobal_mod, dtable_mod, dw_f32, dgg_f32, dgb_f32, B, mod_stride, g_slot, b_slot, D);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gated_residual_fwd(CudaContext& ctx, const bf16* x, const bf16* h, const bf16* global_mod,
@@ -2826,6 +3118,7 @@ void gated_residual_fwd(CudaContext& ctx, const bf16* x, const bf16* h, const bf
         gated_residual_fwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(
             x, h, global_mod, table_mod, mod_stride, a_slot, out, B, T, D);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gated_residual_bwd(CudaContext& ctx, const bf16* dout, const bf16* h, const bf16* global_mod,
@@ -2858,6 +3151,7 @@ void gated_residual_bwd(CudaContext& ctx, const bf16* dout, const bf16* h, const
     int blk_d = static_cast<int>(ceil_div(static_cast<size_t>(D), 256ULL));
     gated_residual_bwd_epilogue_kernel<<<blk_d, 256, 0, ctx.stream>>>(
         dglobal_mod, dtable_mod, dga_f32, B, mod_stride, a_slot, D);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void uskip_add_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip, const bf16* gate,
@@ -2887,6 +3181,7 @@ void uskip_add_fwd(CudaContext& ctx, const bf16* prev, const bf16* skip, const b
         uskip_add_fwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(prev, skip, gate, out, B, L,
                                                                     N_tot, D, visual_only);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void uskip_add_bwd(CudaContext& ctx, const bf16* dout, const bf16* skip, const bf16* gate,
@@ -2918,6 +3213,7 @@ void uskip_add_bwd(CudaContext& ctx, const bf16* dout, const bf16* skip, const b
 
     add_f32_to_bf16_kernel<<<static_cast<int>(ceil_div(static_cast<size_t>(D), 256ULL)), 256, 0,
                              ctx.stream>>>(dgate, dg_f32, D);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void prepare_3d_mrope_cache(CudaContext& ctx, const uint8_t* text_mask, int B, int L, int H_32,
@@ -2928,11 +3224,13 @@ void prepare_3d_mrope_cache(CudaContext& ctx, const uint8_t* text_mask, int B, i
 
     int* lv_ptr = (l_valid_out != nullptr) ? l_valid_out : ctx.ensure_l_valid(static_cast<size_t>(B));
     compute_l_valid_kernel<<<B, 256, 0, ctx.stream>>>(text_mask, lv_ptr, B, L);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 
     dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(N_tot), 4ULL)),
               static_cast<unsigned>(B));
     fill_3d_mrope_cos_sin_kernel<<<grid, 128, 0, ctx.stream>>>(
         lv_ptr, cos_sin_out, B, L, N_tot, H_32, W_32, rope_mode, base_grid, theta, is_1d_text_only);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void qk_rmsnorm_3d_mrope_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_norm_w,
@@ -2956,6 +3254,7 @@ void qk_rmsnorm_3d_mrope_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_no
     qk_rmsnorm_3d_mrope_fwd_kernel<<<blocks, 128, 0, ctx.stream>>>(
         qkv, q_norm_w, k_norm_w, cos_sin_cache, Q_out, K_out, V_out, q_rstd, k_rstd, total_heads,
         H);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void qk_rmsnorm_3d_mrope_fp8_fwd(CudaContext& ctx, const bf16* qkv, const bf16* q_norm_w,
@@ -2980,6 +3279,7 @@ void qk_rmsnorm_3d_mrope_fp8_fwd(CudaContext& ctx, const bf16* qkv, const bf16* 
     qk_rmsnorm_3d_mrope_fp8_fwd_kernel<<<grid, 256, 0, ctx.stream>>>(
         qkv, q_norm_w, k_norm_w, cos_sin_cache, text_mask, Q_fp8, K_fp8, V_fp8_T, q_scales,
         k_scales, v_scales, B, N_tot, L, H, num_tiles);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, const bf16* dV,
@@ -3010,10 +3310,12 @@ void qk_rmsnorm_3d_mrope_bwd(CudaContext& ctx, const bf16* dQ, const bf16* dK, c
     qk_rmsnorm_3d_mrope_bwd_kernel<<<grid, 128, 0, ctx.stream>>>(
         dQ, dK, dV, qkv, q_norm_w, k_norm_w, q_rstd, k_rstd, cos_sin_cache, dqkv, tmp, tmp + D, BN,
         H);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 
     int blk_d = static_cast<int>(ceil_div(static_cast<size_t>(D), 256ULL));
     qk_rmsnorm_bwd_epilogue_kernel<<<blk_d, 256, 0, ctx.stream>>>(dq_norm_w, dk_norm_w, tmp,
                                                                   tmp + D, D);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int d_ffn,
@@ -3044,14 +3346,15 @@ void swiglu_fwd(CudaContext& ctx, const bf16* gate_up, bf16* out, int rows, int 
         swiglu_fwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(gate_up, out, rows, d_ffn,
                                                                  out_amax_opt);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu_mxfp8_fwd(CudaContext& ctx, const bf16* gate_up, fp8_e4m3* q_out, uint8_t* sf_out,
                       int rows, int d_ffn) {
     if (rows <= 0 || d_ffn <= 0) return;
-    if ((rows % 128) != 0 || (d_ffn % 32) != 0 || !is_aligned16(gate_up)) {
+    if ((rows % 128) != 0 || (d_ffn % 128) != 0 || !is_aligned16(gate_up) || !is_aligned8(q_out)) {
         throw std::invalid_argument(
-            "swiglu_mxfp8_fwd requires rows%128==0, d_ffn%32==0, 16B alignment");
+            "swiglu_mxfp8_fwd requires rows%128==0, d_ffn%128==0, aligned buffers");
     }
     int k_blocks = d_ffn >> 5;
     int threads_per_row = k_blocks << 2;
@@ -3063,6 +3366,7 @@ void swiglu_mxfp8_fwd(CudaContext& ctx, const bf16* gate_up, fp8_e4m3* q_out, ui
         static_cast<unsigned>(std::min<size_t>(ceil_div(static_cast<size_t>(rows), by), 65535ULL));
     swiglu_mxfp8_fwd_kernel<<<dim3(gx, gy), dim3(bx, by), 0, ctx.stream>>>(gate_up, q_out, sf_out,
                                                                            rows, d_ffn);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu_bwd(CudaContext& ctx, const bf16* dout, const bf16* gate_up, bf16* dgate_up, int rows,
@@ -3087,6 +3391,7 @@ void swiglu_bwd(CudaContext& ctx, const bf16* dout, const bf16* gate_up, bf16* d
         swiglu_bwd_scalar_kernel<<<grid, block, 0, ctx.stream>>>(dout, gate_up, dgate_up, rows,
                                                                  d_ffn);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void silu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n) {
@@ -3099,6 +3404,7 @@ void silu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n) {
         silu_fwd_scalar_kernel<<<static_cast<int>(ceil_div(n, 256ULL)), 256, 0, ctx.stream>>>(
             x, y, n);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void silu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t n) {
@@ -3111,6 +3417,7 @@ void silu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t 
         silu_bwd_scalar_kernel<<<static_cast<int>(ceil_div(n, 256ULL)), 256, 0, ctx.stream>>>(
             dy, x, dx, n);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n, float* out_amax_opt) {
@@ -3127,14 +3434,15 @@ void gelu_fwd(CudaContext& ctx, const bf16* x, bf16* y, size_t n, float* out_ama
         gelu_fwd_scalar_kernel<<<static_cast<int>(ceil_div(n, 256ULL)), 256, 0, ctx.stream>>>(
             x, y, n, out_amax_opt);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gelu_mxfp8_fwd(CudaContext& ctx, const bf16* x, fp8_e4m3* q_out, uint8_t* sf_out, int rows,
                     int K) {
     if (rows <= 0 || K <= 0) return;
-    if ((rows % 128) != 0 || (K % 32) != 0 || !is_aligned16(x)) {
+    if ((rows % 128) != 0 || (K % 128) != 0 || !is_aligned16(x) || !is_aligned8(q_out)) {
         throw std::invalid_argument(
-            "gelu_mxfp8_fwd requires rows%128==0, K%32==0, 16B alignment");
+            "gelu_mxfp8_fwd requires rows%128==0, K%128==0, aligned buffers");
     }
     int k_blocks = K >> 5;
     int threads_per_row = k_blocks << 2;
@@ -3145,6 +3453,7 @@ void gelu_mxfp8_fwd(CudaContext& ctx, const bf16* x, fp8_e4m3* q_out, uint8_t* s
     unsigned gy =
         static_cast<unsigned>(std::min<size_t>(ceil_div(static_cast<size_t>(rows), by), 65535ULL));
     gelu_mxfp8_fwd_kernel<<<dim3(gx, gy), dim3(bx, by), 0, ctx.stream>>>(x, q_out, sf_out, rows, K);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void gelu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t n) {
@@ -3157,6 +3466,7 @@ void gelu_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, bf16* dx, size_t 
         gelu_bwd_scalar_kernel<<<static_cast<int>(ceil_div(n, 256ULL)), 256, 0, ctx.stream>>>(
             dy, x, dx, n);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void masked_attn_pool_fwd(CudaContext& ctx, const bf16* x_norm, const bf16* logits,
@@ -3174,6 +3484,7 @@ void masked_attn_pool_fwd(CudaContext& ctx, const bf16* x_norm, const bf16* logi
         masked_attn_pool_fwd_kernel<256><<<grid, 256, 0, ctx.stream>>>(
             x_norm, logits, mask, pooled, weights_out, B, L, H, d_head);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void masked_attn_pool_bwd(CudaContext& ctx, const bf16* dpooled, const bf16* x_norm,
@@ -3183,6 +3494,7 @@ void masked_attn_pool_bwd(CudaContext& ctx, const bf16* dpooled, const bf16* x_n
     dim3 grid(static_cast<unsigned>(H), static_cast<unsigned>(B));
     masked_attn_pool_bwd_kernel<<<grid, 128, 0, ctx.stream>>>(
         dpooled, x_norm, weights, mask, dx_norm, dlogits, B, L, H, d_head);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace udit

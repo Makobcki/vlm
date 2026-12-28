@@ -72,6 +72,17 @@ struct ScopedCudaEvent {
     ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
 };
 
+struct StreamSyncOnExit {
+    udit::CudaContext& ctx;
+    explicit StreamSyncOnExit(udit::CudaContext& c) : ctx(c) {}
+    ~StreamSyncOnExit() {
+        if (ctx.stream) cudaStreamSynchronize(ctx.stream);
+        if (ctx.copy_stream) cudaStreamSynchronize(ctx.copy_stream);
+    }
+    StreamSyncOnExit(const StreamSyncOnExit&) = delete;
+    StreamSyncOnExit& operator=(const StreamSyncOnExit&) = delete;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -95,57 +106,57 @@ int main(int argc, char** argv) {
     int log_every = 1;
     int save_every = 0;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_help();
-            return 0;
-        } else if (arg == "--config" && i + 1 < argc) {
-            config_path = argv[++i];
-        } else if (arg == "--shard" && i + 1 < argc) {
-            shard_path = argv[++i];
-        } else if (arg == "--save" && i + 1 < argc) {
-            save_path = argv[++i];
-        } else if (arg == "--load" && i + 1 < argc) {
-            load_path = argv[++i];
-        } else if (arg == "--precision" && i + 1 < argc) {
-            prec_override = argv[++i];
-        } else if (arg == "--steps" && i + 1 < argc) {
-            steps = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--batch" && i + 1 < argc) {
-            batch_size = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--grad-accum" && i + 1 < argc) {
-            grad_accum_override = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--ema-every" && i + 1 < argc) {
-            ema_every_override = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--overfit-samples" && i + 1 < argc) {
-            overfit_samples = std::stoi(argv[++i]);
-        } else if (arg == "--log-every" && i + 1 < argc) {
-            log_every = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--save-every" && i + 1 < argc) {
-            save_every = std::max(0, std::stoi(argv[++i]));
-        } else if (arg == "--grad-ckpt") {
-            force_grad_ckpt = true;
-        } else if (arg == "--grad-ckpt-conv") {
-            force_grad_ckpt_conv = true;
-        } else if (arg == "--shuffle") {
-            enable_shuffle = true;
-        } else if (arg == "--synthetic") {
-            synthetic = true;
-        } else if (arg == "--check-budget") {
-            check_budget = true;
-        } else if (arg == "--ema-cpu") {
-            ema_cpu = true;
-        } else if (arg == "--save-raw") {
-            save_raw = true;
-        } else {
-            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
-            print_help();
-            return 2;
-        }
-    }
-
     try {
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                print_help();
+                return 0;
+            } else if (arg == "--config" && i + 1 < argc) {
+                config_path = argv[++i];
+            } else if (arg == "--shard" && i + 1 < argc) {
+                shard_path = argv[++i];
+            } else if (arg == "--save" && i + 1 < argc) {
+                save_path = argv[++i];
+            } else if (arg == "--load" && i + 1 < argc) {
+                load_path = argv[++i];
+            } else if (arg == "--precision" && i + 1 < argc) {
+                prec_override = argv[++i];
+            } else if (arg == "--steps" && i + 1 < argc) {
+                steps = std::max(1, std::stoi(argv[++i]));
+            } else if (arg == "--batch" && i + 1 < argc) {
+                batch_size = std::max(1, std::stoi(argv[++i]));
+            } else if (arg == "--grad-accum" && i + 1 < argc) {
+                grad_accum_override = std::max(1, std::stoi(argv[++i]));
+            } else if (arg == "--ema-every" && i + 1 < argc) {
+                ema_every_override = std::max(1, std::stoi(argv[++i]));
+            } else if (arg == "--overfit-samples" && i + 1 < argc) {
+                overfit_samples = std::stoi(argv[++i]);
+            } else if (arg == "--log-every" && i + 1 < argc) {
+                log_every = std::max(1, std::stoi(argv[++i]));
+            } else if (arg == "--save-every" && i + 1 < argc) {
+                save_every = std::max(0, std::stoi(argv[++i]));
+            } else if (arg == "--grad-ckpt") {
+                force_grad_ckpt = true;
+            } else if (arg == "--grad-ckpt-conv") {
+                force_grad_ckpt_conv = true;
+            } else if (arg == "--shuffle") {
+                enable_shuffle = true;
+            } else if (arg == "--synthetic") {
+                synthetic = true;
+            } else if (arg == "--check-budget") {
+                check_budget = true;
+            } else if (arg == "--ema-cpu") {
+                ema_cpu = true;
+            } else if (arg == "--save-raw") {
+                save_raw = true;
+            } else {
+                std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+                print_help();
+                return 2;
+            }
+        }
+
         udit::UDiTConfig cfg = config_path.empty() ? udit::UDiTConfig::canonical_0_4b()
                                                    : udit::UDiTConfig::from_json_file(config_path);
         if (prec_override == "bf16") cfg.precision = udit::PrecisionMode::BF16_BASE;
@@ -204,6 +215,7 @@ int main(int argc, char** argv) {
             udit::ShardDatasetReader reader(shard_path);
             udit::TrainingBatch batches[2];
             ScopedCudaEvent slot_compute_done[2];
+            StreamSyncOnExit sync_guard{ctx};
             bool slot_used[2] = {false, false};
 
             const int total_micros = steps * accum;

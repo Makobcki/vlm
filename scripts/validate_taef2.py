@@ -65,10 +65,23 @@ def evaluate_taef2_pair(
     Returns:
         Taef2AuditMetrics with pass/fail status and explicit failure reasons.
     """
-    ref = np.clip(np.asarray(ref_flux2_rgb, dtype=np.float32), 0.0, 1.0)
-    cand = np.clip(np.asarray(cand_taef2_rgb, dtype=np.float32), 0.0, 1.0)
-    if ref.shape != cand.shape or ref.shape[-1] != 3:
-        raise ValueError(f"Expected matching [..., 3] RGB arrays, got {ref.shape} vs {cand.shape}")
+    ref_raw = np.asarray(ref_flux2_rgb, dtype=np.float32)
+    cand_raw = np.asarray(cand_taef2_rgb, dtype=np.float32)
+    if (
+        ref_raw.shape != cand_raw.shape
+        or ref_raw.ndim < 3
+        or ref_raw.shape[-1] != 3
+        or ref_raw.size == 0
+    ):
+        raise ValueError(
+            f"Expected non-empty matching [..., H, W, 3] RGB arrays, "
+            f"got {ref_raw.shape} vs {cand_raw.shape}"
+        )
+    if not (np.all(np.isfinite(ref_raw)) and np.all(np.isfinite(cand_raw))):
+        raise ValueError("Input RGB arrays must contain only finite values (found NaN or Inf)")
+
+    ref = np.clip(ref_raw, 0.0, 1.0)
+    cand = np.clip(cand_raw, 0.0, 1.0)
 
     sat_ref = float(np.mean(rgb_to_hsv_saturation(ref)))
     sat_cand = float(np.mean(rgb_to_hsv_saturation(cand)))

@@ -12,12 +12,16 @@
  *      + full 390.2M 1024x1024 live GPU inference & checkpointed FP8 training smoke test.
  */
 
+#include "udit_c_api.h"
 #include "udit_kernels.cuh"
 #include "udit_ops_train.h"
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -899,6 +903,376 @@ void test_cuda_graph_sampler(CudaContext& ctx) {
         "[PASS] Test 8: CUDA Graph sampler determinism, prompt update, CFG & cache invalidation\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 9: MXFP8 128x4 scale swizzle, asymmetric-scale inline PTX & UE8M0 guards
+// ----------------------------------------------------------------------------
+void test_mxfp8_swizzle_and_ptx_asymmetric_scales(CudaContext& ctx) {
+    // 9a. UE8M0 exponent encoding edge cases (0, NaN, +Inf, exact powers of 2)
+    require(encode_ue8m0_from_amax(0.0f) == 127, "encode_ue8m0(0.0f) must return neutral 127");
+    require(encode_ue8m0_from_amax(std::numeric_limits<float>::quiet_NaN()) == 127,
+            "encode_ue8m0(NaN) must return neutral 127");
+    require(encode_ue8m0_from_amax(std::numeric_limits<float>::infinity()) == 254,
+            "encode_ue8m0(+Inf) must clamp to 254 (not 255 NaN)");
+    require(encode_ue8m0_from_amax(448.0f) == 127, "encode_ue8m0(448.0f) must be 127 (scale=1)");
+    require(encode_ue8m0_from_amax(896.0f) == 128, "encode_ue8m0(896.0f) must be 128 (scale=2)");
+
+    // 9b. Inline-PTX kind::mxf8f6f4 microkernel with asymmetric row & K-block scales
+    const int M_ptx = 16, N_ptx = 8, K_ptx = 64;
+    std::mt19937_64 rng(909);
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+    std::vector<bf16> hA(M_ptx * K_ptx), hB(N_ptx * K_ptx);
+    for (int m = 0; m < M_ptx; ++m) {
+        float row_scale = (m < 8) ? 16.0f : 0.0625f;
+        for (int k = 0; k < K_ptx; ++k) {
+            float blk_scale = (k < 32) ? 1.0f : 4.0f;
+            hA[m * K_ptx + k] = f32_to_bf16(udist(rng) * row_scale * blk_scale);
+        }
+    }
+    for (int n = 0; n < N_ptx; ++n) {
+        float col_scale = (n < 4) ? 8.0f : 0.25f;
+        for (int k = 0; k < K_ptx; ++k) {
+            float blk_scale = (k < 32) ? 2.0f : 0.5f;
+            hB[n * K_ptx + k] = f32_to_bf16(udist(rng) * col_scale * blk_scale);
+        }
+    }
+
+    DeviceBuffer<bf16> dA, dB;
+    DeviceBuffer<float> dD_ptx(M_ptx * N_ptx);
+    dA.copy_from_host(hA.data(), hA.size(), ctx.stream);
+    dB.copy_from_host(hB.data(), hB.size(), ctx.stream);
+    mxfp8_sm120f_ptx_gemm_f32(ctx, dA.data(), dB.data(), dD_ptx.data(), M_ptx, N_ptx, K_ptx);
+
+    std::vector<float> hD_ptx(M_ptx * N_ptx), hD_ref(M_ptx * N_ptx, 0.0f);
+    dD_ptx.copy_to_host(hD_ptx.data(), hD_ptx.size(), ctx.stream);
+    ctx.sync();
+    for (int m = 0; m < M_ptx; ++m) {
+        for (int n = 0; n < N_ptx; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K_ptx; ++k) {
+                acc += bf16_to_f32(hA[m * K_ptx + k]) * bf16_to_f32(hB[n * K_ptx + k]);
+            }
+            hD_ref[m * N_ptx + n] = acc;
+        }
+    }
+    // Check upper half (rows 0..7, scale 16) and lower half (rows 8..15, scale 0.0625) separately
+    std::vector<float> top_ptx(hD_ptx.begin(), hD_ptx.begin() + 8 * N_ptx);
+    std::vector<float> top_ref(hD_ref.begin(), hD_ref.begin() + 8 * N_ptx);
+    std::vector<float> bot_ptx(hD_ptx.begin() + 8 * N_ptx, hD_ptx.end());
+    std::vector<float> bot_ref(hD_ref.begin() + 8 * N_ptx, hD_ref.end());
+    float err_top = rel_l2_error(top_ptx, top_ref);
+    float err_bot = rel_l2_error(bot_ptx, bot_ref);
+    std::printf("  [MXFP8 PTX asymmetric scales] top_half=%.4f bot_half=%.4f\n", err_top, err_bot);
+    require(err_top < 0.08f && err_bot < 0.08f,
+            "MXFP8 inline-PTX asymmetric row/k-block scale mismatch");
+
+    // 9c. Multi-tile 128x4 swizzle parity (M=256, N=256, K=256) + fused rmsnorm_adaln_mxfp8_fwd
+    const int B = 2, T = 128, D = 256, N = 256;
+    const int M = B * T;
+    std::vector<bf16> hx(M * D), hw(D), hg(B * 6 * D), ht(6 * D), hW(N * D);
+    for (int r = 0; r < M; ++r) {
+        float rscale = ((r / 128) == 0) ? 1.5f : 0.25f;
+        for (int c = 0; c < D; ++c) {
+            float bscale = ((c / 32) % 2 == 0) ? 1.0f : 3.0f;
+            hx[r * D + c] = f32_to_bf16(udist(rng) * rscale * bscale);
+        }
+    }
+    for (int c = 0; c < D; ++c) hw[c] = f32_to_bf16(0.8f + 0.4f * udist(rng));
+    for (size_t i = 0; i < hg.size(); ++i) hg[i] = f32_to_bf16(0.15f * udist(rng));
+    for (size_t i = 0; i < ht.size(); ++i) ht[i] = f32_to_bf16(0.10f * udist(rng));
+    for (int n = 0; n < N; ++n) {
+        float wscale = ((n / 128) == 0) ? 0.4f : 1.6f;
+        for (int c = 0; c < D; ++c) hW[n * D + c] = f32_to_bf16(udist(rng) * wscale);
+    }
+
+    DeviceBuffer<bf16> dx, dw, dg, dt, dW, dy_norm(M * D), dY_bf16(M * N), dY_mxfp8(M * N);
+    DeviceBuffer<float> drstd(M);
+    DeviceBuffer<fp8_e4m3> dq_mxfp8(M * D);
+    DeviceBuffer<uint8_t> dsf_mxfp8(mxfp8_sf_swizzle_bytes(M, D));
+    dx.copy_from_host(hx.data(), hx.size(), ctx.stream);
+    dw.copy_from_host(hw.data(), hw.size(), ctx.stream);
+    dg.copy_from_host(hg.data(), hg.size(), ctx.stream);
+    dt.copy_from_host(ht.data(), ht.size(), ctx.stream);
+    dW.copy_from_host(hW.data(), hW.size(), ctx.stream);
+
+    rmsnorm_adaln_fwd(ctx, dx.data(), dw.data(), dg.data(), dt.data(), 6, 0, 1, dy_norm.data(),
+                      drstd.data(), B, T, D);
+    gemm_linear_fwd(ctx, dy_norm.data(), dW.data(), nullptr, dY_bf16.data(), M, N, D,
+                    PrecisionMode::BF16_BASE, 0);
+
+    rmsnorm_adaln_mxfp8_fwd(ctx, dx.data(), dw.data(), dg.data(), dt.data(), 6, 0, 1,
+                            dq_mxfp8.data(), dsf_mxfp8.data(), B, T, D);
+    gemm_linear_fwd_mxfp8_prequant(ctx, dq_mxfp8.data(), dsf_mxfp8.data(), dW.data(), nullptr,
+                                   dY_mxfp8.data(), M, N, D, 0);
+
+    std::vector<bf16> hY_bf16(M * N), hY_mxfp8(M * N);
+    dY_bf16.copy_to_host(hY_bf16.data(), hY_bf16.size(), ctx.stream);
+    dY_mxfp8.copy_to_host(hY_mxfp8.data(), hY_mxfp8.size(), ctx.stream);
+    ctx.sync();
+
+    std::vector<float> fY_bf16(M * N), fY_mxfp8(M * N);
+    for (int i = 0; i < M * N; ++i) {
+        fY_bf16[i] = bf16_to_f32(hY_bf16[i]);
+        fY_mxfp8[i] = bf16_to_f32(hY_mxfp8[i]);
+    }
+    float err_swizzle = rel_l2_error(fY_mxfp8, fY_bf16);
+    std::printf("  [MXFP8 256x256x256 128x4 swizzle + fused AdaLN] rel_l2=%.4f\n", err_swizzle);
+    require(err_swizzle < 0.08f, "Multi-tile MXFP8 128x4 swizzle parity error too large");
+
+    std::printf("[PASS] Test 9: MXFP8 swizzle, asymmetric PTX scales & UE8M0 guards\n");
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: Edge cases (L_valid=0, odd-B non-square, NaN clip, C ABI & error paths)
+// ----------------------------------------------------------------------------
+void test_edge_cases_and_error_handling(CudaContext& ctx) {
+    // 10a. L_valid == 0 across BF16 FlashAttn (fwd+bwd), FP8 FlashAttn, Masked AttnPool
+    {
+        const int B = 2, L = 64, N_img = 64, N_tot = L + N_img, H = 4, d_head = 64;
+        const int D = H * d_head;
+        auto hqkv = make_rand_bf16(static_cast<size_t>(B) * N_tot * 3 * D, 1001, 0.3f);
+        auto hqw = make_rand_bf16(d_head, 1002, 0.5f);
+        auto hkw = make_rand_bf16(d_head, 1003, 0.5f);
+        auto hdO = make_rand_bf16(static_cast<size_t>(B) * N_tot * D, 1004, 0.25f);
+        std::vector<uint8_t> hmask_zero(B * L, 0);
+
+        DeviceBuffer<bf16> dqkv, dqw, dkw, dQ(B * N_tot * D), dK(B * N_tot * D), dV(B * N_tot * D);
+        DeviceBuffer<bf16> dO(B * N_tot * D), dO_fp8(B * N_tot * D), ddO, ddQ(B * N_tot * D),
+            ddK(B * N_tot * D), ddV(B * N_tot * D);
+        DeviceBuffer<float> dqr(B * N_tot * H), dkr(B * N_tot * H), dlse(B * H * N_tot);
+        DeviceBuffer<uint8_t> dmask;
+        dqkv.copy_from_host(hqkv.data(), hqkv.size(), ctx.stream);
+        dqw.copy_from_host(hqw.data(), hqw.size(), ctx.stream);
+        dkw.copy_from_host(hkw.data(), hkw.size(), ctx.stream);
+        ddO.copy_from_host(hdO.data(), hdO.size(), ctx.stream);
+        dmask.copy_from_host(hmask_zero.data(), hmask_zero.size(), ctx.stream);
+
+        qk_rmsnorm_3d_mrope_fwd(ctx, dqkv.data(), dqw.data(), dkw.data(), dmask.data(), dQ.data(),
+                                dK.data(), dV.data(), dqr.data(), dkr.data(), B, L, 8, 8, H,
+                                RopeScalingMode::NTK, 32, 10000.0f);
+        float scale = 1.0f / std::sqrt(static_cast<float>(d_head));
+        flash_attn_sm120f_fwd(ctx, dQ.data(), dK.data(), dV.data(), dmask.data(), dO.data(),
+                              dlse.data(), B, N_tot, L, H, d_head, scale);
+        flash_attn_sm120f_bwd(ctx, dQ.data(), dK.data(), dV.data(), dO.data(), ddO.data(),
+                              dlse.data(), dmask.data(), ddQ.data(), ddK.data(), ddV.data(), B,
+                              N_tot, L, H, d_head, scale);
+
+        // Also test FP8 FlashAttn fwd (both BF16 output and MXFP8 output) with L_valid == 0
+        int num_tiles = (N_tot + 63) / 64;
+        DeviceBuffer<fp8_e4m3> dQ_f8(B * H * N_tot * d_head), dK_f8(B * H * N_tot * d_head),
+            dV_f8T(B * H * N_tot * d_head);
+        DeviceBuffer<float> dq_sc(B * H * num_tiles), dk_sc(B * H * num_tiles),
+            dv_sc(B * H * num_tiles);
+        qk_rmsnorm_3d_mrope_fp8_fwd(ctx, dqkv.data(), dqw.data(), dkw.data(), dmask.data(),
+                                    dQ_f8.data(), dK_f8.data(), dV_f8T.data(), dq_sc.data(),
+                                    dk_sc.data(), dv_sc.data(), B, L, 8, 8, H,
+                                    RopeScalingMode::NTK, 32, 10000.0f);
+        flash_attn_sm120f_fp8_fwd(ctx, dQ_f8.data(), dK_f8.data(), dV_f8T.data(), dq_sc.data(),
+                                  dk_sc.data(), dv_sc.data(), dmask.data(), dO_fp8.data(), nullptr,
+                                  nullptr, nullptr, B, N_tot, L, H, d_head, scale);
+        DeviceBuffer<fp8_e4m3> dO_mxf8(B * N_tot * D);
+        DeviceBuffer<uint8_t> dO_sf(mxfp8_sf_swizzle_bytes(B * N_tot, D));
+        flash_attn_sm120f_fp8_fwd(ctx, dQ_f8.data(), dK_f8.data(), dV_f8T.data(), dq_sc.data(),
+                                  dk_sc.data(), dv_sc.data(), dmask.data(), nullptr, nullptr,
+                                  dO_mxf8.data(), dO_sf.data(), B, N_tot, L, H, d_head, scale);
+
+        std::vector<bf16> hO(B * N_tot * D), hO_f8(B * N_tot * D), hdQ(B * N_tot * D),
+            hdK(B * N_tot * D), hdV(B * N_tot * D);
+        dO.copy_to_host(hO.data(), hO.size(), ctx.stream);
+        dO_fp8.copy_to_host(hO_f8.data(), hO_f8.size(), ctx.stream);
+        ddQ.copy_to_host(hdQ.data(), hdQ.size(), ctx.stream);
+        ddK.copy_to_host(hdK.data(), hdK.size(), ctx.stream);
+        ddV.copy_to_host(hdV.data(), hdV.size(), ctx.stream);
+        ctx.sync();
+
+        for (int b = 0; b < B; ++b) {
+            for (int n = 0; n < N_tot; ++n) {
+                for (int d = 0; d < D; ++d) {
+                    size_t idx = (static_cast<size_t>(b) * N_tot + n) * D + d;
+                    float vo = bf16_to_f32(hO[idx]);
+                    float vf8 = bf16_to_f32(hO_f8[idx]);
+                    float vdq = bf16_to_f32(hdQ[idx]);
+                    float vdk = bf16_to_f32(hdK[idx]);
+                    float vdv = bf16_to_f32(hdV[idx]);
+                    require(std::isfinite(vo) && std::isfinite(vf8) && std::isfinite(vdq) &&
+                                std::isfinite(vdk) && std::isfinite(vdv),
+                            "L_valid==0 FlashAttn produced non-finite output/grad");
+                    if (n < L) {
+                        require(vo == 0.0f && vf8 == 0.0f && vdq == 0.0f && vdk == 0.0f &&
+                                    vdv == 0.0f,
+                                "L_valid==0 FlashAttn leaked non-zero value onto masked text");
+                    }
+                }
+            }
+        }
+
+        // Masked AttnPool fwd + bwd with L_valid == 0
+        auto hx_pool = make_rand_bf16(B * L * D, 1005, 0.4f);
+        auto hlogits = make_rand_bf16(B * L * H, 1006, 0.4f);
+        auto hdpool = make_rand_bf16(B * D, 1007, 0.4f);
+        DeviceBuffer<bf16> dx_p, dlog_p, ddp, dpooled(B * D), ddx_p(B * L * D),
+            ddlog_p(B * L * H);
+        DeviceBuffer<float> dw_p(B * L * H);
+        dx_p.copy_from_host(hx_pool.data(), hx_pool.size(), ctx.stream);
+        dlog_p.copy_from_host(hlogits.data(), hlogits.size(), ctx.stream);
+        ddp.copy_from_host(hdpool.data(), hdpool.size(), ctx.stream);
+        masked_attn_pool_fwd(ctx, dx_p.data(), dlog_p.data(), dmask.data(), dpooled.data(),
+                             dw_p.data(), B, L, H, d_head);
+        masked_attn_pool_bwd(ctx, ddp.data(), dx_p.data(), dw_p.data(), dmask.data(), ddx_p.data(),
+                             ddlog_p.data(), B, L, H, d_head);
+        std::vector<bf16> hpooled(B * D), hdx_p(B * L * D), hdlog_p(B * L * H);
+        dpooled.copy_to_host(hpooled.data(), hpooled.size(), ctx.stream);
+        ddx_p.copy_to_host(hdx_p.data(), hdx_p.size(), ctx.stream);
+        ddlog_p.copy_to_host(hdlog_p.data(), hdlog_p.size(), ctx.stream);
+        ctx.sync();
+        for (bf16 v : hpooled) require(bf16_to_f32(v) == 0.0f, "AttnPool L_valid==0 pooled != 0");
+        for (bf16 v : hdx_p) require(bf16_to_f32(v) == 0.0f, "AttnPool L_valid==0 dx != 0");
+        for (bf16 v : hdlog_p) require(bf16_to_f32(v) == 0.0f, "AttnPool L_valid==0 dlogits != 0");
+    }
+
+    // 10b. Odd batch B=3 + non-square H=96, W=160 + L_valid==0 end-to-end in FP8 & MXFP8
+    for (PrecisionMode pm : {PrecisionMode::FP8_DYNAMIC, PrecisionMode::MXFP8_SM120F}) {
+        UDiTConfig cfg = UDiTConfig::micro_test(false);
+        cfg.precision = pm;
+        cfg.d_model = 256;
+        cfg.n_heads = 4;
+        cfg.d_ffn = 512;
+        cfg.c_conv = 128;
+        cfg.d_txt = 256;
+        cfg.max_text_len = 64;
+        UDiTModel model(ctx, cfg, true, false);
+        UDiTTrainer trainer(model);
+
+        TrainingBatch batch;
+        batch.B = 3;
+        batch.L = 32;
+        batch.H = 96;
+        batch.W = 160;
+        auto hlat = make_rand_bf16(3ULL * cfg.latent_channels * 12 * 20, 1010, 0.3f);
+        auto htxt = make_rand_bf16(3ULL * 32 * cfg.d_txt, 1011, 0.2f);
+        std::vector<uint8_t> hmask(3 * 32, 0);  // L_valid == 0 across entire odd batch
+        batch.x0_latent.copy_from_host(hlat.data(), hlat.size(), ctx.stream);
+        batch.txt_hidden.copy_from_host(htxt.data(), htxt.size(), ctx.stream);
+        batch.text_mask.copy_from_host(hmask.data(), hmask.size(), ctx.stream);
+        ctx.sync();
+
+        auto m = trainer.step_stage1_2(batch, 1);
+        require(std::isfinite(m.total_loss) && std::isfinite(m.grad_norm),
+                "Odd-B non-square L_valid==0 step produced non-finite loss/grad_norm");
+
+        // Passing DINO features when allocate_aux_heads=false must throw cleanly (no NULL deref)
+        batch.dino_features.resize(3ULL * 6 * 10 * cfg.d_dino, ctx.stream);
+        bool caught_aux = false;
+        try {
+            (void)trainer.step_stage1_2(batch, 2);
+        } catch (const std::runtime_error&) {
+            caught_aux = true;
+        }
+        require(caught_aux, "step_stage1_2 must throw when dino_features passed without aux heads");
+    }
+
+    // 10c. sinusoidal_timestep_256_fwd with dim=2048 and odd-dim rejection
+    {
+        std::vector<float> ht = {0.1f, 0.5f, 0.9f};
+        DeviceBuffer<float> dt;
+        DeviceBuffer<bf16> dout(3 * 2048);
+        dt.copy_from_host(ht.data(), ht.size(), ctx.stream);
+        sinusoidal_timestep_256_fwd(ctx, dt.data(), dout.data(), 3, 2048);
+        std::vector<bf16> hout(3 * 2048);
+        dout.copy_to_host(hout.data(), hout.size(), ctx.stream);
+        ctx.sync();
+        bool any_nonzero_tail = false;
+        for (int i = 0; i < 3 * 2048; ++i) {
+            float v = bf16_to_f32(hout[i]);
+            require(std::isfinite(v) && std::fabs(v) <= 1.01f,
+                    "sinusoidal_timestep_256_fwd(dim=2048) out of range");
+            if ((i % 2048) >= 512 && std::fabs(v) > 1e-4f) any_nonzero_tail = true;
+        }
+        require(any_nonzero_tail, "sinusoidal_timestep_256_fwd(dim=2048) failed to fill dims >= 512");
+
+        bool caught_odd = false;
+        try {
+            sinusoidal_timestep_256_fwd(ctx, dt.data(), dout.data(), 3, 17);
+        } catch (const std::exception&) {
+            caught_odd = true;
+        }
+        require(caught_odd, "sinusoidal_timestep_256_fwd must reject odd dim");
+    }
+
+    // 10d. compute_grad_clip_scale_cuda returns 0.0f on NaN and +Inf norm_sq
+    {
+        for (float bad :
+             {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            DeviceBuffer<float> d_nsq(1), d_scale(1);
+            d_nsq.copy_from_host(&bad, 1, ctx.stream);
+            compute_grad_clip_scale_cuda(ctx, d_nsq.data(), 1.0f, 1.0f, d_scale.data());
+            float h_scale = -1.0f;
+            d_scale.copy_to_host(&h_scale, 1, ctx.stream);
+            ctx.sync();
+            require(h_scale == 0.0f, "compute_grad_clip_scale_cuda must return 0.0f on NaN/Inf");
+        }
+    }
+
+    // 10e. Truncated checkpoint load throws cleanly
+    {
+        std::filesystem::create_directories("scratch");
+        const std::string bad_ckpt = "scratch/test_udit_cuda_trunc.udit";
+        {
+            std::ofstream f(bad_ckpt, std::ios::binary);
+            uint64_t magic = 0x0042343054494455ULL;
+            uint32_t ver = 1, cfg_len = 2, num_tensors = 1;
+            f.write(reinterpret_cast<const char*>(&magic), 8);
+            f.write(reinterpret_cast<const char*>(&ver), 4);
+            f.write(reinterpret_cast<const char*>(&cfg_len), 4);
+            f.write(reinterpret_cast<const char*>(&num_tensors), 4);
+            f.write("{}", 2);  // Truncated before tensor 0 metadata
+        }
+        UDiTConfig cfg = UDiTConfig::micro_test(false);
+        UDiTModel model(ctx, cfg, false, false);
+        bool caught_trunc = false;
+        try {
+            model.load_checkpoint(bad_ckpt);
+        } catch (const std::runtime_error&) {
+            caught_trunc = true;
+        }
+        std::remove(bad_ckpt.c_str());
+        require(caught_trunc, "load_checkpoint must throw on truncated checkpoint file");
+    }
+
+    // 10f. C ABI error handling (NULL handles, invalid JSON/config, invalid dims, missing shard)
+    {
+        require(udit_verify_zero_init(nullptr) == 0, "udit_verify_zero_init(nullptr) must be 0");
+        UDiTHandle* bad_h = udit_create("{invalid_json", 0, 0, 0);
+        require(bad_h == nullptr && std::strlen(udit_last_error()) > 0,
+                "udit_create must fail cleanly on malformed JSON");
+        UDiTHandle* bad_dim = udit_create("{\"d_model\": -1}", 0, 0, 0);
+        require(bad_dim == nullptr && std::strlen(udit_last_error()) > 0,
+                "udit_create must fail cleanly on invalid config dimensions");
+        UDiTShardHandle* bad_shard = udit_shard_open("scratch/does_not_exist_a4.uditshard");
+        require(bad_shard == nullptr && std::strlen(udit_last_error()) > 0,
+                "udit_shard_open must return nullptr on missing file");
+
+        UDiTHandle* h = udit_create("{\"d_model\":128,\"n_heads\":2,\"d_ffn\":256,\"c_conv\":64,"
+                                    "\"d_txt\":128,\"n_dit_blocks\":2,\"n_enc_conv\":1,"
+                                    "\"n_dec_conv\":1,\"n_text_refiner\":1}",
+                                    0, 0, 0);
+        require(h != nullptr, "udit_create micro config failed");
+        float dummy_f = 0.0f;
+        uint8_t dummy_u = 1;
+        require(udit_forward_f32(h, &dummy_f, &dummy_f, &dummy_f, &dummy_u, 1, 8, 30, 32,
+                                 &dummy_f) != 0,
+                "udit_forward_f32 must reject H not divisible by 32");
+        require(udit_sample_euler_f32(h, &dummy_f, &dummy_u, nullptr, nullptr, 1, 8, 64, 64, -1,
+                                      3.0f, 1.0f, &dummy_f) != 0,
+                "udit_sample_euler_f32 must reject negative nfe_steps");
+        require(udit_sample_euler_f32(h, &dummy_f, &dummy_u, nullptr, nullptr, 1, 8, 64, 64, 1,
+                                      0.0f, 1.0f, &dummy_f) != 0,
+                "udit_sample_euler_f32 must reject shift_alpha <= 0");
+        udit_destroy(h);
+    }
+
+    std::printf("[PASS] Test 10: Edge cases (L_valid=0, odd-B AR, NaN clip) & C ABI error paths\n");
+}
+
 }  // namespace
 
 int main() {
@@ -915,8 +1289,10 @@ int main() {
         test_aspect_ratios_and_looped_v11(ctx);
         test_training_and_full_1024_smoke(ctx);
         test_cuda_graph_sampler(ctx);
+        test_mxfp8_swizzle_and_ptx_asymmetric_scales(ctx);
+        test_edge_cases_and_error_handling(ctx);
 
-        std::printf("=== ALL 8 CUDA VERIFICATION TESTS PASSED ===\n");
+        std::printf("=== ALL 10 CUDA VERIFICATION TESTS PASSED ===\n");
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FATAL: " << e.what() << "\n";

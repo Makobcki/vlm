@@ -152,6 +152,16 @@ struct UDiTConfig {
 
     /** @brief Validate divisibility and structural invariants before allocation. */
     void validate() const {
+        if (latent_channels <= 0 || d_txt <= 0 || max_text_len <= 0 || c_conv <= 0 ||
+            conv_expansion <= 0 || d_model <= 0 || n_heads <= 0 || d_ffn <= 0) {
+            throw std::invalid_argument("Core model dimensions must be strictly positive");
+        }
+        if (n_enc_conv < 0 || n_dec_conv < 0 || n_text_refiner < 0) {
+            throw std::invalid_argument("Layer counts (n_enc_conv, n_dec_conv, n_text_refiner) must be >= 0");
+        }
+        if (time_sin_dim <= 0 || (time_sin_dim % 2) != 0 || time_sin_dim > 2048) {
+            throw std::invalid_argument("time_sin_dim must be an even integer in [2, 2048]");
+        }
         if (d_model != n_heads * d_head) {
             throw std::invalid_argument("d_model must equal n_heads * d_head");
         }
@@ -161,8 +171,27 @@ struct UDiTConfig {
         if (n_dit_blocks < 2 || (n_dit_blocks % 2) != 0) {
             throw std::invalid_argument("n_dit_blocks must be an even integer >= 2 for U-Skip pairing");
         }
-        if (target_height % 32 != 0 || target_width % 32 != 0) {
-            throw std::invalid_argument("target_height and target_width must be multiples of 32px");
+        if (repa_tap_block < 0 || repa_tap_block >= n_dit_blocks) {
+            throw std::invalid_argument("repa_tap_block must be in [0, n_dit_blocks)");
+        }
+        if (n_dec_conv > 0 &&
+            (distill_dec_tap0 < 0 || distill_dec_tap0 >= n_dec_conv || distill_dec_tap1 < 0 ||
+             distill_dec_tap1 >= n_dec_conv)) {
+            throw std::invalid_argument("distill_dec_tap0/1 must be in [0, n_dec_conv)");
+        }
+        if (d_dino <= 0 || d_teacher <= 0) {
+            throw std::invalid_argument("d_dino and d_teacher must be strictly positive");
+        }
+        if (rope_base_grid <= 0 || rope_theta <= 0.0f) {
+            throw std::invalid_argument("rope_base_grid and rope_theta must be strictly positive");
+        }
+        if (ema_update_every < 1 || grad_accum_steps < 1) {
+            throw std::invalid_argument("ema_update_every and grad_accum_steps must be >= 1");
+        }
+        if (target_height <= 0 || target_width <= 0 || target_height % 32 != 0 ||
+            target_width % 32 != 0) {
+            throw std::invalid_argument(
+                "target_height and target_width must be positive multiples of 32px");
         }
         if (looped_dit_v11) {
             int half = n_dit_blocks / 2;
@@ -235,7 +264,136 @@ struct UDiTConfig {
         return from_json_string(ss.str());
     }
 
+    static void validate_json_object_syntax(const std::string& s) {
+        size_t i = 0;
+        const size_t n = s.size();
+        auto skip_ws = [&]() {
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+        };
+        auto parse_string = [&]() {
+            if (i >= n || s[i] != '"') {
+                throw std::runtime_error("Malformed JSON config: expected string");
+            }
+            ++i;
+            while (i < n) {
+                char c = s[i++];
+                if (c == '\\') {
+                    if (i >= n) throw std::runtime_error("Malformed JSON config: dangling escape");
+                    ++i;
+                } else if (c == '"') {
+                    return;
+                } else if (static_cast<unsigned char>(c) < 0x20) {
+                    throw std::runtime_error("Malformed JSON config: control char in string");
+                }
+            }
+            throw std::runtime_error("Malformed JSON config: unterminated string");
+        };
+        auto parse_number = [&]() {
+            if (i < n && s[i] == '-') ++i;
+            if (i >= n || s[i] < '0' || s[i] > '9') {
+                throw std::runtime_error("Malformed JSON config: invalid number");
+            }
+            if (s[i] == '0') {
+                ++i;
+            } else {
+                while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+            if (i < n && s[i] == '.') {
+                ++i;
+                if (i >= n || s[i] < '0' || s[i] > '9') {
+                    throw std::runtime_error("Malformed JSON config: invalid fraction");
+                }
+                while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+            if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+                ++i;
+                if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
+                if (i >= n || s[i] < '0' || s[i] > '9') {
+                    throw std::runtime_error("Malformed JSON config: invalid exponent");
+                }
+                while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+        };
+        auto parse_value = [&](auto&& self, int depth) -> void {
+            if (depth > 32) throw std::runtime_error("Malformed JSON config: nesting too deep");
+            skip_ws();
+            if (i >= n) throw std::runtime_error("Malformed JSON config: unexpected EOF");
+            char c = s[i];
+            if (c == '"') {
+                parse_string();
+            } else if (c == '{') {
+                ++i;
+                skip_ws();
+                if (i < n && s[i] == '}') {
+                    ++i;
+                    return;
+                }
+                while (true) {
+                    skip_ws();
+                    parse_string();
+                    skip_ws();
+                    if (i >= n || s[i] != ':') {
+                        throw std::runtime_error("Malformed JSON config: expected ':'");
+                    }
+                    ++i;
+                    self(self, depth + 1);
+                    skip_ws();
+                    if (i < n && s[i] == ',') {
+                        ++i;
+                        continue;
+                    }
+                    if (i < n && s[i] == '}') {
+                        ++i;
+                        return;
+                    }
+                    throw std::runtime_error("Malformed JSON config: expected ',' or '}'");
+                }
+            } else if (c == '[') {
+                ++i;
+                skip_ws();
+                if (i < n && s[i] == ']') {
+                    ++i;
+                    return;
+                }
+                while (true) {
+                    self(self, depth + 1);
+                    skip_ws();
+                    if (i < n && s[i] == ',') {
+                        ++i;
+                        continue;
+                    }
+                    if (i < n && s[i] == ']') {
+                        ++i;
+                        return;
+                    }
+                    throw std::runtime_error("Malformed JSON config: expected ',' or ']'");
+                }
+            } else if (c == 't' && s.compare(i, 4, "true") == 0) {
+                i += 4;
+            } else if (c == 'f' && s.compare(i, 5, "false") == 0) {
+                i += 5;
+            } else if (c == 'n' && s.compare(i, 4, "null") == 0) {
+                i += 4;
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                parse_number();
+            } else {
+                throw std::runtime_error("Malformed JSON config: unexpected token");
+            }
+        };
+
+        skip_ws();
+        if (i >= n || s[i] != '{') {
+            throw std::runtime_error("Malformed JSON config: root must be a JSON object");
+        }
+        parse_value(parse_value, 0);
+        skip_ws();
+        if (i != n) {
+            throw std::runtime_error("Malformed JSON config: trailing characters after object");
+        }
+    }
+
     static UDiTConfig from_json_string(const std::string& text) {
+        validate_json_object_syntax(text);
         UDiTConfig cfg;
         auto find_val = [&](const std::string& key) -> std::string {
             std::string pattern = "\"" + key + "\"";

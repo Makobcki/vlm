@@ -44,17 +44,26 @@ def _read_exact(src: BinaryIO, nbytes: int) -> bytes:
 def read_udit_checkpoint(path: str | Path) -> tuple[dict[str, object], dict[str, np.ndarray]]:
     """Read a native binary .udit checkpoint into (config_dict, {name: float32 ndarray})."""
     ckpt_path = Path(path)
+    file_size = ckpt_path.stat().st_size
     with ckpt_path.open("rb") as f:
         magic, ver, cfg_len, num_tensors = struct.unpack("<QIII", _read_exact(f, 20))
         if magic != UDIT_CKPT_MAGIC or ver != UDIT_CKPT_VERSION:
             raise ValueError(f"Invalid .udit header in {ckpt_path}: magic={hex(magic)} ver={ver}")
+        if cfg_len > file_size - 20 or cfg_len > 16 * 1024 * 1024:
+            raise ValueError(f"Invalid .udit config length {cfg_len} in {ckpt_path}")
         cfg = json.loads(_read_exact(f, cfg_len).decode("utf-8"))
         tensors: dict[str, np.ndarray] = {}
         for _ in range(num_tensors):
             (name_len,) = struct.unpack("<I", _read_exact(f, 4))
+            if name_len == 0 or name_len > 4096:
+                raise ValueError(f"Invalid tensor name length {name_len} in {ckpt_path}")
             name = _read_exact(f, name_len).decode("utf-8")
             (ndim,) = struct.unpack("<I", _read_exact(f, 4))
+            if ndim > 8:
+                raise ValueError(f"Invalid tensor ndim {ndim} for {name!r} in {ckpt_path}")
             shape = struct.unpack(f"<{ndim}q", _read_exact(f, 8 * ndim))
+            if any(d <= 0 for d in shape):
+                raise ValueError(f"Invalid tensor shape {shape} for {name!r} in {ckpt_path}")
             numel = math.prod(shape)
             raw = np.frombuffer(_read_exact(f, numel * 2), dtype=np.uint16)
             tensors[name] = bf16_u16_to_f32(raw).reshape(shape)
@@ -90,7 +99,7 @@ def udit_to_safetensors(
     """Stream-convert .udit checkpoint to native BF16 .safetensors (zero FP32 expansion)."""
     src_path = Path(udit_path)
     dst_path = Path(out_safetensors)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    file_size = src_path.stat().st_size
 
     selected: list[tuple[str, list[int], int, int]] = []
     total_params = 0
@@ -99,16 +108,29 @@ def udit_to_safetensors(
         magic, ver, cfg_len, num_tensors = struct.unpack("<QIII", _read_exact(src_f, 20))
         if magic != UDIT_CKPT_MAGIC or ver != UDIT_CKPT_VERSION:
             raise ValueError(f"Invalid .udit header in {src_path}: magic={hex(magic)} ver={ver}")
+        if cfg_len > file_size - 20 or cfg_len > 16 * 1024 * 1024:
+            raise ValueError(f"Invalid .udit config length {cfg_len} in {src_path}")
         cfg = json.loads(_read_exact(src_f, cfg_len).decode("utf-8"))
 
         for _ in range(num_tensors):
             (name_len,) = struct.unpack("<I", _read_exact(src_f, 4))
+            if name_len == 0 or name_len > 4096:
+                raise ValueError(f"Invalid tensor name length {name_len} in {src_path}")
             name = _read_exact(src_f, name_len).decode("utf-8")
             (ndim,) = struct.unpack("<I", _read_exact(src_f, 4))
+            if ndim > 8:
+                raise ValueError(f"Invalid tensor ndim {ndim} for {name!r} in {src_path}")
             shape = [int(d) for d in struct.unpack(f"<{ndim}q", _read_exact(src_f, 8 * ndim))]
+            if any(d <= 0 for d in shape):
+                raise ValueError(f"Invalid tensor shape {shape} for {name!r} in {src_path}")
             numel = math.prod(shape)
             nbytes = numel * 2
             data_pos = src_f.tell()
+            if data_pos + nbytes > file_size:
+                raise EOFError(
+                    f"Truncated .udit payload for {name!r}: needs {nbytes} B at {data_pos}, "
+                    f"file size is {file_size} B"
+                )
             src_f.seek(nbytes, io.SEEK_CUR)
 
             if not strip_aux or not name.startswith("aux."):
@@ -130,6 +152,7 @@ def udit_to_safetensors(
         if pad:
             header_bytes += b" " * pad
 
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
         with dst_path.open("wb") as dst_f:
             dst_f.write(struct.pack("<Q", len(header_bytes)))
             dst_f.write(header_bytes)
@@ -149,11 +172,12 @@ def safetensors_to_udit(
     """Stream-convert .safetensors (BF16/F32/F16/F64) back into native BF16 .udit checkpoint."""
     src_path = Path(safetensors_path)
     dst_path = Path(out_udit)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
 
     file_size = src_path.stat().st_size
     if file_size < 8:
         raise ValueError(f"Invalid .safetensors file (too small): {src_path}")
+
+    dtype_itemsize = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8}
 
     with src_path.open("rb") as src_f:
         (header_len,) = struct.unpack("<Q", _read_exact(src_f, 8))
@@ -162,27 +186,51 @@ def safetensors_to_udit(
                 f"Invalid .safetensors header length {header_len} for {src_path} ({file_size} B)"
             )
         header = json.loads(_read_exact(src_f, header_len).decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError(f"Invalid .safetensors JSON header in {src_path}")
         data_base = 8 + header_len
         entries = [(k, v) for k, v in header.items() if k != "__metadata__"]
+
+        validated: list[tuple[str, str, tuple[int, ...], int, int, int]] = []
+        for name, meta in entries:
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid metadata entry for tensor {name!r} in {src_path}")
+            dtype = str(meta["dtype"])
+            if dtype not in dtype_itemsize:
+                raise ValueError(f"Unsupported safetensors dtype {dtype!r} for tensor {name!r}")
+            shape = tuple(int(d) for d in meta["shape"])
+            if len(shape) > 8 or any(d <= 0 for d in shape):
+                raise ValueError(f"Invalid shape {shape} for tensor {name!r} in {src_path}")
+            offsets = meta["data_offsets"]
+            if len(offsets) != 2:
+                raise ValueError(f"Invalid data_offsets for tensor {name!r} in {src_path}")
+            start, end = int(offsets[0]), int(offsets[1])
+            if start < 0 or end < start or data_base + end > file_size:
+                raise ValueError(
+                    f"Out-of-bounds data_offsets [{start}, {end}] for tensor {name!r} in {src_path}"
+                )
+            nbytes = end - start
+            numel = math.prod(shape)
+            expected_bytes = numel * dtype_itemsize[dtype]
+            if nbytes != expected_bytes:
+                raise ValueError(
+                    f"Tensor {name!r} {dtype} byte size mismatch: {nbytes} != {expected_bytes}"
+                )
+            validated.append((name, dtype, shape, start, nbytes, numel))
 
         cfg_bytes = json.dumps(config, indent=2).encode("utf-8")
         total_params = 0
 
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
         with dst_path.open("wb") as dst_f:
             dst_f.write(
                 struct.pack(
-                    "<QIII", UDIT_CKPT_MAGIC, UDIT_CKPT_VERSION, len(cfg_bytes), len(entries)
+                    "<QIII", UDIT_CKPT_MAGIC, UDIT_CKPT_VERSION, len(cfg_bytes), len(validated)
                 )
             )
             dst_f.write(cfg_bytes)
 
-            for name, meta in entries:
-                dtype = str(meta["dtype"])
-                shape = tuple(int(d) for d in meta["shape"])
-                start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-                nbytes = end - start
-                numel = math.prod(shape)
-
+            for name, dtype, shape, start, nbytes, numel in validated:
                 name_b = name.encode("utf-8")
                 dst_f.write(struct.pack("<I", len(name_b)))
                 dst_f.write(name_b)
@@ -191,43 +239,25 @@ def safetensors_to_udit(
 
                 src_f.seek(data_base + start)
                 if dtype == "BF16":
-                    if nbytes != numel * 2:
-                        raise ValueError(
-                            f"Tensor {name!r} BF16 byte size mismatch: {nbytes} != {numel * 2}"
-                        )
                     _copy_exact(src_f, dst_f, nbytes)
                 elif dtype == "F32":
-                    if nbytes != numel * 4:
-                        raise ValueError(
-                            f"Tensor {name!r} F32 byte size mismatch: {nbytes} != {numel * 4}"
-                        )
                     arr = np.frombuffer(_read_exact(src_f, nbytes), dtype=np.float32)
                     dst_f.write(f32_to_bf16_u16(arr).tobytes())
                 elif dtype == "F16":
-                    if nbytes != numel * 2:
-                        raise ValueError(
-                            f"Tensor {name!r} F16 byte size mismatch: {nbytes} != {numel * 2}"
-                        )
                     arr = np.frombuffer(_read_exact(src_f, nbytes), dtype=np.float16).astype(
                         np.float32
                     )
                     dst_f.write(f32_to_bf16_u16(arr).tobytes())
                 elif dtype == "F64":
-                    if nbytes != numel * 8:
-                        raise ValueError(
-                            f"Tensor {name!r} F64 byte size mismatch: {nbytes} != {numel * 8}"
-                        )
                     arr = np.frombuffer(_read_exact(src_f, nbytes), dtype=np.float64).astype(
                         np.float32
                     )
                     dst_f.write(f32_to_bf16_u16(arr).tobytes())
-                else:
-                    raise ValueError(f"Unsupported safetensors dtype {dtype!r} for tensor {name!r}")
 
                 total_params += numel
 
     return {
-        "num_tensors": len(entries),
+        "num_tensors": len(validated),
         "total_params": int(total_params),
     }
 

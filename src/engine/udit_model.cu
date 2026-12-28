@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -306,7 +307,13 @@ UDiTModel::UDiTModel(CudaContext& ctx, const UDiTConfig& cfg, bool allocate_trai
 }
 
 UDiTModel::~UDiTModel() {
-    wait_cpu_ema();
+    if (ema_cpu_thread_.joinable()) {
+        ema_cpu_thread_.join();
+    }
+    ema_cpu_error_.clear();
+    if (ctx_.copy_stream) {
+        (void)cudaStreamSynchronize(ctx_.copy_stream);
+    }
     if (ema_copy_event_) {
         cudaEventDestroy(ema_copy_event_);
         ema_copy_event_ = nullptr;
@@ -317,6 +324,11 @@ UDiTModel::~UDiTModel() {
 void UDiTModel::wait_cpu_ema() {
     if (ema_cpu_thread_.joinable()) {
         ema_cpu_thread_.join();
+    }
+    if (!ema_cpu_error_.empty()) {
+        std::string err = std::move(ema_cpu_error_);
+        ema_cpu_error_.clear();
+        throw std::runtime_error(err);
     }
 }
 
@@ -642,7 +654,7 @@ void UDiTModel::transformer_block_fwd(const TransformerBlockParams& p, const bf1
                                       bool is_1d_text_only, bool save_act,
                                       const float* cos_sin_cache, bool skip_final_residual,
                                       const bf16* uskip_skip, const bf16* uskip_gate,
-                                      bf16* uskip_x_out) {
+                                      bf16* uskip_x_out, const DeferredResidual* prev_res) {
     const int D = cfg_.d_model;
     const int H = cfg_.n_heads;
     const int N_img = is_1d_text_only ? 0 : (H_32 * W_32);
@@ -705,15 +717,27 @@ void UDiTModel::transformer_block_fwd(const TransformerBlockParams& p, const bf1
     float* k_rstd_p = save_act ? act.k_rstd.data() : nullptr;
     float* lse_p = save_act ? act.lse.data() : nullptr;
     float* rstd2_p = save_act ? act.rstd2.data() : nullptr;
-    const bf16* x_res = (uskip_skip != nullptr) ? uskip_x_out : x_in;
+    const bf16* x_res =
+        (uskip_skip != nullptr) ? uskip_x_out : ((prev_res != nullptr) ? prev_res->res_out : x_in);
 
-    // 1+2. (Optional U-Skip) + Pre-RMSNorm + AdaLN-Single -> QKV projection
+    // 1+2. (Optional prev-block residual + U-Skip) + Pre-RMSNorm + AdaLN-Single -> QKV projection
     if (fuse_mxfp8) {
         size_t q_bytes = static_cast<size_t>(rows) * D;
         size_t sf_bytes = static_cast<size_t>(rows) * (D >> 5);
         ctx_.ensure_fp8_scratch(16, q_bytes, 16, sf_bytes);
         auto* q_buf = reinterpret_cast<fp8_e4m3*>(ctx_.fp8_buf_b);
-        if (uskip_skip != nullptr) {
+        if (prev_res != nullptr && uskip_skip != nullptr) {
+            gated_residual_uskip_rmsnorm_adaln_mxfp8_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, uskip_skip, uskip_gate, p.norm1_w->data.data(), adaln_mod,
+                p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out, q_buf, ctx_.sf_buf_b, B, L, N_img,
+                D, cfg_.uskip_visual_only);
+        } else if (prev_res != nullptr) {
+            gated_residual_rmsnorm_adaln_mxfp8_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, p.norm1_w->data.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1,
+                prev_res->res_out, q_buf, ctx_.sf_buf_b, B, N_tot, D);
+        } else if (uskip_skip != nullptr) {
             uskip_rmsnorm_adaln_mxfp8_fwd(ctx_, x_in, uskip_skip, uskip_gate,
                                           p.norm1_w->data.data(), adaln_mod,
                                           p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out, q_buf,
@@ -728,7 +752,18 @@ void UDiTModel::transformer_block_fwd(const TransformerBlockParams& p, const bf1
     } else if (fuse_fp8) {
         float *cur_amax = nullptr, *nxt_amax = nullptr;
         next_fp8_slots(cur_amax, nxt_amax);
-        if (uskip_skip != nullptr) {
+        if (prev_res != nullptr && uskip_skip != nullptr) {
+            gated_residual_uskip_rmsnorm_adaln_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, uskip_skip, uskip_gate, p.norm1_w->data.data(), adaln_mod,
+                p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out, act.norm1_out.data(), rstd1_p, B, L,
+                N_img, D, cfg_.uskip_visual_only, 1e-6f, cur_amax);
+        } else if (prev_res != nullptr) {
+            gated_residual_rmsnorm_adaln_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, p.norm1_w->data.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1,
+                prev_res->res_out, act.norm1_out.data(), rstd1_p, B, N_tot, D, 1e-6f, cur_amax);
+        } else if (uskip_skip != nullptr) {
             uskip_rmsnorm_adaln_fwd(ctx_, x_in, uskip_skip, uskip_gate, p.norm1_w->data.data(),
                                     adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out,
                                     act.norm1_out.data(), rstd1_p, B, L, N_img, D,
@@ -742,7 +777,18 @@ void UDiTModel::transformer_block_fwd(const TransformerBlockParams& p, const bf1
                                       p.w_qkv->data.data(), nullptr, act.qkv.data(), rows, 3 * D, D,
                                       wcache);
     } else {
-        if (uskip_skip != nullptr) {
+        if (prev_res != nullptr && uskip_skip != nullptr) {
+            gated_residual_uskip_rmsnorm_adaln_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, uskip_skip, uskip_gate, p.norm1_w->data.data(), adaln_mod,
+                p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out, act.norm1_out.data(), rstd1_p, B, L,
+                N_img, D, cfg_.uskip_visual_only);
+        } else if (prev_res != nullptr) {
+            gated_residual_rmsnorm_adaln_fwd(
+                ctx_, prev_res->x_mid, prev_res->ffn_out, prev_res->global_mod, prev_res->table_mod,
+                6, 5, p.norm1_w->data.data(), adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1,
+                prev_res->res_out, act.norm1_out.data(), rstd1_p, B, N_tot, D);
+        } else if (uskip_skip != nullptr) {
             uskip_rmsnorm_adaln_fwd(ctx_, x_in, uskip_skip, uskip_gate, p.norm1_w->data.data(),
                                     adaln_mod, p.adaln_tbl->data.data(), 6, 0, 1, uskip_x_out,
                                     act.norm1_out.data(), rstd1_p, B, L, N_img, D,
@@ -1073,8 +1119,11 @@ void UDiTModel::convnext_block_bwd(const ConvNeXtBlockParams& p, const bf16* dx_
 
 void UDiTModel::prepare_text_cache(const bf16* txt_hidden, const uint8_t* text_mask, int B, int L,
                                    int H, int W, ForwardOutputs& out) {
-    if (H % 32 != 0 || W % 32 != 0) {
-        throw std::invalid_argument("H and W must be multiples of 32px");
+    if (B <= 0) {
+        throw std::invalid_argument("B must be > 0");
+    }
+    if (H <= 0 || W <= 0 || H % 32 != 0 || W % 32 != 0) {
+        throw std::invalid_argument("H and W must be positive multiples of 32px");
     }
     if (L <= 0 || L > cfg_.max_text_len) {
         throw std::invalid_argument("L must be in [1, max_text_len]");
@@ -1155,8 +1204,11 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
                         const uint8_t* text_mask, int B, int L, int H, int W, ForwardOutputs& out,
                         bool save_for_backward, bool run_repa, bool run_distill, bool run_disc,
                         bool stop_after_dit, bool reuse_text_cache) {
-    if (H % 32 != 0 || W % 32 != 0) {
-        throw std::invalid_argument("H and W must be multiples of 32px");
+    if (B <= 0) {
+        throw std::invalid_argument("B must be > 0");
+    }
+    if (H <= 0 || W <= 0 || H % 32 != 0 || W % 32 != 0) {
+        throw std::invalid_argument("H and W must be positive multiples of 32px");
     }
     if (L <= 0 || L > cfg_.max_text_len) {
         throw std::invalid_argument("L must be in [1, max_text_len]");
@@ -1294,6 +1346,7 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
             broadcast_add_row_bf16_kernel<<<blks, 256, 0, ctx_.stream>>>(
                 act_e_.data(), iter_emb_->data.data() + static_cast<size_t>(it) * D,
                 act_e_loop_[it].data(), B, D);
+            UDIT_CUDA_CHECK(cudaGetLastError());
             silu_fwd(ctx_, act_e_loop_[it].data(), act_e_loop_silu_[it].data(),
                      static_cast<size_t>(B) * D);
             gemm_linear_fwd(ctx_, act_e_loop_silu_[it].data(), adaln_dit_w_->data.data(), nullptr,
@@ -1318,15 +1371,26 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
                 ws_txt_b_.resize(txt_elems, ctx_.stream);
             }
             const bf16* txt_in_p = act_txt_proj_.data();
+            DeferredResidual txt_pending{};
+            bool has_txt_pending = false;
             for (int i = 0; i < cfg_.n_text_refiner; ++i) {
                 bf16* txt_out_p = (i == cfg_.n_text_refiner - 1)
                                       ? act_txt_refined_.data()
                                       : ((i % 2 == 0) ? ws_txt_a_.data() : ws_txt_b_.data());
                 TransformerBlockAct& slot =
                     save_for_backward ? act_refiner_[i] : act_dit_scratch_;
+                bool defer_res = (!save_for_backward) && (i + 1 < cfg_.n_text_refiner);
                 transformer_block_fwd(text_refiner_[i], txt_in_p, act_adaln_dit_.data(), text_mask,
                                       txt_out_p, slot, B, L, 0, 0, true, save_for_backward,
-                                      rope_cos_sin_txt_.data(), false);
+                                      rope_cos_sin_txt_.data(), defer_res, nullptr, nullptr,
+                                      nullptr, has_txt_pending ? &txt_pending : nullptr);
+                if (defer_res) {
+                    txt_pending = {slot.x_mid.data(), slot.ffn_out.data(), act_adaln_dit_.data(),
+                                   text_refiner_[i].adaln_tbl->data.data(), txt_out_p};
+                    has_txt_pending = true;
+                } else {
+                    has_txt_pending = false;
+                }
                 txt_in_p = txt_out_p;
             }
         }
@@ -1455,6 +1519,8 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
     ws_dit_in_.resize(z_elems, ctx_.stream);
 
     const bf16* z_cur = act_z0_.data();
+    DeferredResidual dit_pending{};
+    bool has_dit_pending = false;
     for (size_t s = 0; s < dit_schedule_.size(); ++s) {
         const auto& rec = dit_schedule_[s];
         const bf16* mod_ptr =
@@ -1494,19 +1560,34 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
             z_nxt = (s % 2 == 0) ? ws_dit_a_.data() : ws_dit_b_.data();
         }
 
-        bool store_full = save_for_backward && !cfg_.grad_checkpoint_dit;
-        TransformerBlockAct& act_slot = store_full ? act_dit_full_[s] : act_dit_scratch_;
-        transformer_block_fwd(dit_blocks_[rec.block_idx], z_block_in, mod_ptr, text_mask, z_nxt,
-                              act_slot, B, L, H_32, W_32, false, store_full,
-                              rope_cos_sin_dit_.data(), false, fused_uskip_skip, fused_uskip_gate,
-                              fused_uskip_out);
-        z_cur = z_nxt;
-
         // REPA tap after block 9 (final pass if looped)
         bool is_repa_step = (rec.block_idx == cfg_.repa_tap_block) &&
                             (!cfg_.looped_dit_v11 || rec.loop_iter == 1 ||
                              cfg_.repa_tap_block < cfg_.loop_start_block ||
                              cfg_.repa_tap_block > cfg_.loop_end_block);
+        // Defer final residual into next block's (U-Skip +) RMSNorm + AdaLN when safe
+        bool next_reads_my_uskip =
+            (s + 1 < dit_schedule_.size() && need_uskip_save &&
+             dit_schedule_[s + 1].uskip_src_idx == rec.block_idx);
+        bool defer_final_res = (!save_for_backward) && (s + 1 < dit_schedule_.size()) &&
+                               !(cached_run_repa_ && is_repa_step) && !next_reads_my_uskip;
+
+        bool store_full = save_for_backward && !cfg_.grad_checkpoint_dit;
+        TransformerBlockAct& act_slot = store_full ? act_dit_full_[s] : act_dit_scratch_;
+        transformer_block_fwd(dit_blocks_[rec.block_idx], z_block_in, mod_ptr, text_mask, z_nxt,
+                              act_slot, B, L, H_32, W_32, false, store_full,
+                              rope_cos_sin_dit_.data(), defer_final_res, fused_uskip_skip,
+                              fused_uskip_gate, fused_uskip_out,
+                              has_dit_pending ? &dit_pending : nullptr);
+        if (defer_final_res) {
+            dit_pending = {act_slot.x_mid.data(), act_slot.ffn_out.data(), mod_ptr,
+                           dit_blocks_[rec.block_idx].adaln_tbl->data.data(), z_nxt};
+            has_dit_pending = true;
+        } else {
+            has_dit_pending = false;
+        }
+        z_cur = z_nxt;
+
         if (cached_run_repa_ && is_repa_step) {
             act_repa_in_.resize(static_cast<size_t>(spatial32) * D, ctx_.stream);
             act_repa_up_.resize(static_cast<size_t>(spatial32) * 4 * cfg_.d_dino, ctx_.stream);
@@ -1536,6 +1617,7 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
                   static_cast<unsigned>(ceil_div(static_cast<size_t>(D), 256ULL)));
         mean_pool_visual_tokens_fwd_kernel<<<grid, 256, 0, ctx_.stream>>>(
             act_z_final_.data(), act_disc_pooled_.data(), B, L, N_img, D);
+        UDIT_CUDA_CHECK(cudaGetLastError());
         gemm_linear_fwd(ctx_, act_disc_pooled_.data(), aux_.dmd2_disc_w->data.data(),
                         aux_.dmd2_disc_b->data.data(), out.disc_logit.data(), B, 1, D,
                         PrecisionMode::BF16_BASE, wcache);
@@ -1640,6 +1722,12 @@ void UDiTModel::forward(const bf16* x_t, const float* t_dev, const bf16* txt_hid
 void UDiTModel::backward(const bf16* dv_pred, const bf16* drepa, const bf16* dfeat0,
                          const bf16* dfeat1, const bf16* ddisc, bf16* dx_t_out,
                          bool skip_after_dit) {
+    if (cached_B_ <= 0 || cached_L_ <= 0 || cached_H_ <= 0 || cached_W_ <= 0) {
+        throw std::runtime_error("UDiTModel::backward() called before forward()");
+    }
+    if (!skip_after_dit && dv_pred == nullptr) {
+        throw std::invalid_argument("UDiTModel::backward() requires non-null dv_pred");
+    }
     const int B = cached_B_, L = cached_L_, H = cached_H_, W = cached_W_;
     const int D = cfg_.d_model;
     const int C = cfg_.c_conv;
@@ -1765,6 +1853,7 @@ void UDiTModel::backward(const bf16* dv_pred, const bf16* drepa, const bf16* dfe
         mean_pool_visual_tokens_bwd_add_kernel<<<static_cast<int>(ceil_div(vis_elems, 256ULL)), 256,
                                                  0, ctx_.stream>>>(
             ws_bwd_a_.data(), dz_cur, B, L, N_img, D);
+        UDIT_CUDA_CHECK(cudaGetLastError());
     }
 
     const int half = cfg_.n_dit_blocks / 2;
@@ -1930,6 +2019,7 @@ void UDiTModel::backward(const bf16* dv_pred, const bf16* drepa, const bf16* dfe
             add_inplace_bf16(ctx_, ws_bwd_c_.data(), ws_bwd_b_.data(), bd_elems);
             reduce_rows_add_bf16_kernel<<<blk_d, 256, 0, ctx_.stream>>>(
                 ws_bwd_b_.data(), iter_emb_->grad.data() + static_cast<size_t>(it) * D, B, D);
+            UDIT_CUDA_CHECK(cudaGetLastError());
         }
     }
 
@@ -2002,63 +2092,101 @@ void UDiTModel::launch_async_cpu_ema(float effective_decay) {
     }
 
     // Order copy_stream after optimizer updates on compute stream, then D2H BF16 weights
-    UDIT_CUDA_CHECK(cudaEventRecord(ema_copy_event_, ctx_.stream));
-    UDIT_CUDA_CHECK(cudaStreamWaitEvent(ctx_.copy_stream, ema_copy_event_, 0));
+    bool queued_dma = false;
+    try {
+        UDIT_CUDA_CHECK(cudaEventRecord(ema_copy_event_, ctx_.stream));
+        UDIT_CUDA_CHECK(cudaStreamWaitEvent(ctx_.copy_stream, ema_copy_event_, 0));
 
-    size_t offset = 0;
-    for (auto& up : params_) {
-        ParamTensor& p = *up;
-        if (p.group == ModuleGroup::AUX_TRAIN_HEADS || p.ema_cpu.empty()) continue;
-        UDIT_CUDA_CHECK(cudaMemcpyAsync(ema_cpu_staging_.data() + offset, p.data.data(),
-                                        p.numel * sizeof(bf16), cudaMemcpyDeviceToHost,
-                                        ctx_.copy_stream));
-        offset += p.numel;
-    }
-    UDIT_CUDA_CHECK(cudaEventRecord(ema_copy_event_, ctx_.copy_stream));
-
-    const uint16_t* staging_u16 = reinterpret_cast<const uint16_t*>(ema_cpu_staging_.data());
-    cudaEvent_t ev = ema_copy_event_;
-    int dev_id = ctx_.device_id;
-    float decay = effective_decay;
-    float one_minus = 1.0f - decay;
-
-    ema_cpu_thread_ = std::thread([slices = std::move(slices), total_elems, staging_u16, ev, dev_id,
-                                   decay, one_minus]() {
-        cudaSetDevice(dev_id);
-        cudaEventSynchronize(ev);
-
-        auto worker_fn = [&](size_t chunk_start, size_t chunk_end) {
-            for (const auto& sl : slices) {
-                size_t sl_end = sl.offset + sl.numel;
-                if (sl_end <= chunk_start) continue;
-                if (sl.offset >= chunk_end) break;
-                size_t lo = std::max(chunk_start, sl.offset);
-                size_t hi = std::min(chunk_end, sl_end);
-                float* dst = sl.dst + (lo - sl.offset);
-                const uint16_t* src = staging_u16 + lo;
-                size_t cnt = hi - lo;
-                for (size_t i = 0; i < cnt; ++i) {
-                    dst[i] = decay * dst[i] + one_minus * host_bf16_bits_to_f32(src[i]);
-                }
-            }
-        };
-
-        const size_t n_threads = (total_elems >= 262144ULL) ? 4ULL : 1ULL;
-        if (n_threads == 1ULL) {
-            worker_fn(0, total_elems);
-        } else {
-            std::thread workers[3];
-            for (size_t t = 0; t < n_threads - 1; ++t) {
-                size_t cs = (total_elems * t) / n_threads;
-                size_t ce = (total_elems * (t + 1)) / n_threads;
-                workers[t] = std::thread(worker_fn, cs, ce);
-            }
-            worker_fn((total_elems * (n_threads - 1)) / n_threads, total_elems);
-            for (size_t t = 0; t < n_threads - 1; ++t) {
-                workers[t].join();
-            }
+        size_t offset = 0;
+        for (auto& up : params_) {
+            ParamTensor& p = *up;
+            if (p.group == ModuleGroup::AUX_TRAIN_HEADS || p.ema_cpu.empty()) continue;
+            UDIT_CUDA_CHECK(cudaMemcpyAsync(ema_cpu_staging_.data() + offset, p.data.data(),
+                                            p.numel * sizeof(bf16), cudaMemcpyDeviceToHost,
+                                            ctx_.copy_stream));
+            queued_dma = true;
+            offset += p.numel;
         }
-    });
+        UDIT_CUDA_CHECK(cudaEventRecord(ema_copy_event_, ctx_.copy_stream));
+
+        const uint16_t* staging_u16 = reinterpret_cast<const uint16_t*>(ema_cpu_staging_.data());
+        cudaEvent_t ev = ema_copy_event_;
+        int dev_id = ctx_.device_id;
+        float decay = effective_decay;
+        float one_minus = 1.0f - decay;
+        std::string* err_out = &ema_cpu_error_;
+        ema_cpu_error_.clear();
+
+        ema_cpu_thread_ = std::thread([slices = std::move(slices), total_elems, staging_u16, ev,
+                                       dev_id, decay, one_minus, err_out]() {
+            try {
+                cudaError_t dev_err = cudaSetDevice(dev_id);
+                if (dev_err != cudaSuccess) {
+                    *err_out = std::string("CPU EMA worker cudaSetDevice failed: ") +
+                               cudaGetErrorString(dev_err);
+                    return;
+                }
+                cudaError_t ev_err = cudaEventSynchronize(ev);
+                if (ev_err != cudaSuccess) {
+                    *err_out = std::string("CPU EMA worker cudaEventSynchronize failed: ") +
+                               cudaGetErrorString(ev_err);
+                    return;
+                }
+
+                auto worker_fn = [&](size_t chunk_start, size_t chunk_end) {
+                    for (const auto& sl : slices) {
+                        size_t sl_end = sl.offset + sl.numel;
+                        if (sl_end <= chunk_start) continue;
+                        if (sl.offset >= chunk_end) break;
+                        size_t lo = std::max(chunk_start, sl.offset);
+                        size_t hi = std::min(chunk_end, sl_end);
+                        float* dst = sl.dst + (lo - sl.offset);
+                        const uint16_t* src = staging_u16 + lo;
+                        size_t cnt = hi - lo;
+                        for (size_t i = 0; i < cnt; ++i) {
+                            dst[i] = decay * dst[i] + one_minus * host_bf16_bits_to_f32(src[i]);
+                        }
+                    }
+                };
+
+                const size_t n_threads = (total_elems >= 262144ULL) ? 4ULL : 1ULL;
+                if (n_threads == 1ULL) {
+                    worker_fn(0, total_elems);
+                } else {
+                    std::thread workers[3];
+                    size_t started = 0;
+                    for (size_t t = 0; t < n_threads - 1; ++t) {
+                        size_t cs = (total_elems * t) / n_threads;
+                        size_t ce = (total_elems * (t + 1)) / n_threads;
+                        try {
+                            workers[t] = std::thread(worker_fn, cs, ce);
+                            ++started;
+                        } catch (...) {
+                            // Fall back to executing this and remaining chunks inline.
+                            worker_fn(cs, total_elems);
+                            for (size_t j = 0; j < started; ++j) {
+                                if (workers[j].joinable()) workers[j].join();
+                            }
+                            return;
+                        }
+                    }
+                    worker_fn((total_elems * (n_threads - 1)) / n_threads, total_elems);
+                    for (size_t t = 0; t < started; ++t) {
+                        if (workers[t].joinable()) workers[t].join();
+                    }
+                }
+            } catch (const std::exception& e) {
+                *err_out = std::string("CPU EMA worker exception: ") + e.what();
+            } catch (...) {
+                *err_out = "CPU EMA worker unknown exception";
+            }
+        });
+    } catch (...) {
+        if (queued_dma && ctx_.copy_stream) {
+            (void)cudaStreamSynchronize(ctx_.copy_stream);
+        }
+        throw;
+    }
 }
 
 float UDiTModel::optimizer_step(int step_idx, float inv_accum_scale, bool sync_metrics) {
@@ -2182,6 +2310,14 @@ void UDiTModel::save_checkpoint(const std::string& path, bool use_ema, bool incl
             ctx_.sync();
         }
         f.write(reinterpret_cast<const char*>(host_bf16.data()), p->numel * sizeof(bf16));
+        if (!f) {
+            throw std::runtime_error("I/O error writing tensor " + p->name + " to checkpoint: " +
+                                     path);
+        }
+    }
+    f.flush();
+    if (!f) {
+        throw std::runtime_error("I/O error flushing checkpoint: " + path);
     }
 }
 
@@ -2191,17 +2327,29 @@ void UDiTModel::load_checkpoint(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Cannot open checkpoint for reading: " + path);
 
+    auto read_exact = [&](void* dst, size_t nbytes, const char* what) {
+        if (nbytes == 0) return;
+        f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(nbytes));
+        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
+            throw std::runtime_error(std::string("Truncated or unreadable .udit checkpoint (") +
+                                     what + "): " + path);
+        }
+    };
+
     uint64_t magic = 0;
     uint32_t ver = 0, cfg_len = 0, num_tensors = 0;
-    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-    f.read(reinterpret_cast<char*>(&ver), sizeof(ver));
-    f.read(reinterpret_cast<char*>(&cfg_len), sizeof(cfg_len));
-    f.read(reinterpret_cast<char*>(&num_tensors), sizeof(num_tensors));
+    read_exact(&magic, sizeof(magic), "magic");
+    read_exact(&ver, sizeof(ver), "version");
+    read_exact(&cfg_len, sizeof(cfg_len), "cfg_len");
+    read_exact(&num_tensors, sizeof(num_tensors), "num_tensors");
     if (magic != UDIT_CKPT_MAGIC || ver != UDIT_CKPT_VERSION) {
         throw std::runtime_error("Invalid .udit checkpoint magic or version: " + path);
     }
+    if (cfg_len > 16U * 1024U * 1024U) {
+        throw std::runtime_error("Checkpoint config header exceeds 16 MiB limit: " + path);
+    }
     std::string cfg_json(cfg_len, '\0');
-    f.read(cfg_json.data(), cfg_len);
+    read_exact(cfg_json.data(), cfg_len, "config_json");
 
     std::unordered_map<std::string, ParamTensor*> by_name;
     for (auto& up : params_) by_name[up->name] = up.get();
@@ -2210,17 +2358,32 @@ void UDiTModel::load_checkpoint(const std::string& path) {
     std::vector<float> host_f32;
     for (uint32_t t = 0; t < num_tensors; ++t) {
         uint32_t name_len = 0, ndim = 0;
-        f.read(reinterpret_cast<char*>(&name_len), sizeof(name_len));
+        read_exact(&name_len, sizeof(name_len), "name_len");
+        if (name_len == 0 || name_len > 4096U) {
+            throw std::runtime_error("Invalid tensor name length in checkpoint: " + path);
+        }
         std::string name(name_len, '\0');
-        f.read(name.data(), name_len);
-        f.read(reinterpret_cast<char*>(&ndim), sizeof(ndim));
+        read_exact(name.data(), name_len, "name");
+        read_exact(&ndim, sizeof(ndim), "ndim");
+        if (ndim > 8U) {
+            throw std::runtime_error("Invalid tensor rank (>8) for " + name + " in " + path);
+        }
         std::vector<int64_t> shape(ndim);
-        f.read(reinterpret_cast<char*>(shape.data()), ndim * sizeof(int64_t));
+        read_exact(shape.data(), static_cast<size_t>(ndim) * sizeof(int64_t), "shape");
 
         size_t numel = 1;
-        for (auto d : shape) numel *= static_cast<size_t>(d);
+        for (auto d : shape) {
+            if (d <= 0) {
+                throw std::runtime_error("Non-positive dimension in checkpoint tensor " + name);
+            }
+            size_t ud = static_cast<size_t>(d);
+            if (numel > (std::numeric_limits<size_t>::max() / sizeof(bf16)) / ud) {
+                throw std::runtime_error("Element count overflow in checkpoint tensor " + name);
+            }
+            numel *= ud;
+        }
         host_bf16.resize(numel);
-        f.read(reinterpret_cast<char*>(host_bf16.data()), numel * sizeof(bf16));
+        read_exact(host_bf16.data(), numel * sizeof(bf16), "tensor_data");
 
         auto it = by_name.find(name);
         if (it == by_name.end()) continue;

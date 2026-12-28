@@ -100,6 +100,7 @@ private:
     PinnedHostBuffer<bf16> pin_tf0_[2];
     PinnedHostBuffer<bf16> pin_tf1_[2];
     cudaEvent_t copy_done_[2] = {nullptr, nullptr};
+    cudaEvent_t compute_sync_event_ = nullptr;
 };
 
 /**

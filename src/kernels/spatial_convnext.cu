@@ -448,118 +448,89 @@ __global__ void dwconv7x7_nhwc_tiled_kernel(const bf16* __restrict__ in,
 }
 
 /**
- * @brief Vectorized 2-channel (BF16x2) + 2-row sliding-window Depthwise 7x7 Conv2d forward.
- *        TILE_H=8, TILE_W=8, TILE_C=64 (32 bf162), Block (32, 4) = 128 threads.
- *        Shares 6/7 SMEM input rows between py0 and py1 and uses 32-bit LDS/STG (~3.5x fewer LSU ops).
+ * @brief High-occupancy BF16x2 8x16x32 Depthwise 7x7 Conv2d (fwd & bwd_data) for NHWC.
+ *        TILE_H=8, TILE_W=16, TILE_C=32 (16 bf162 pairs), Block (32, 8) = 256 threads,
+ *        FP32 transposed weight tile s_w[49][16] float2 + reduced halo over-read (2.41x vs 3.06x).
  */
-__global__ void dwconv7x7_nhwc_vec2_fwd_kernel(const bf16* __restrict__ in,
-                                               const bf16* __restrict__ w, bf16* __restrict__ out,
-                                               int B, int H, int W, int C) {
-    __shared__ alignas(16) __nv_bfloat162 s_in[14][14][32];
-    __shared__ alignas(16) __nv_bfloat162 s_w[49][32];
+template <bool IS_BWD_DATA>
+__global__ void __launch_bounds__(256, 3)
+    dwconv7x7_nhwc_t8x16_c32_kernel(const bf16* __restrict__ in, const bf16* __restrict__ w,
+                                    bf16* __restrict__ out, int B, int H, int W, int C) {
+    __shared__ alignas(16) __nv_bfloat162 s_in[14][22][16];
+    __shared__ alignas(8) float2 s_w[49][16];
 
-    int tc = threadIdx.x;  // 0..31 -> 2 channels (c0 + 2*tc, c0 + 2*tc + 1)
-    int ty = threadIdx.y;  // 0..3  -> 2 output rows (py0 = tile_y0 + 2*ty, py1 = py0 + 1)
-    int tid = ty * 32 + tc;
+    int tc = threadIdx.x & 15;     // 0..15 -> 2 channels (c0 + 2*tc, c0 + 2*tc + 1)
+    int xhalf = threadIdx.x >> 4;  // 0..1  -> ox_base = 0 or 8
+    int ty = threadIdx.y;          // 0..7  -> 1 output row
+    int tid = ty * 32 + threadIdx.x;
 
-    int c0 = blockIdx.x * 64;
-    int tile_x0 = blockIdx.y * 8;
+    int c0 = blockIdx.x * 32;
+    int tile_x0 = blockIdx.y * 16;
     int tiles_h = (H + 7) >> 3;
     int total_bh_tiles = B * tiles_h;
 
-    for (int idx = tid; idx < 49 * 32; idx += 128) {
-        int k = idx >> 5;
-        int p = idx & 31;
+    for (int idx = tid; idx < 49 * 16; idx += 256) {
+        int k = idx >> 4;
+        int p = idx & 15;
         int c_even = c0 + (p << 1);
-        bf16 w0 = w[static_cast<size_t>(c_even) * 49 + k];
-        bf16 w1 = w[static_cast<size_t>(c_even + 1) * 49 + k];
-        s_w[k][p] = __halves2bfloat162(w0, w1);
+        int k_dst = IS_BWD_DATA ? (48 - k) : k;
+        s_w[k_dst][p] = make_float2(__bfloat162float(w[static_cast<size_t>(c_even) * 49 + k]),
+                                    __bfloat162float(w[static_cast<size_t>(c_even + 1) * 49 + k]));
     }
 
     for (int bz = blockIdx.z; bz < total_bh_tiles; bz += gridDim.z) {
         int b = bz / tiles_h;
         int tile_y0 = (bz - b * tiles_h) * 8;
 
-        for (int idx = tid; idx < 196 * 8; idx += 128) {
-            int pix = idx >> 3;
-            int v = idx & 7;
-            int sy = pix / 14;
-            int sx = pix - sy * 14;
+        for (int idx = tid; idx < 308 * 4; idx += 256) {
+            int pix = idx >> 2;
+            int v = idx & 3;
+            int sy = pix / 22;
+            int sx = pix - sy * 22;
             int iy = tile_y0 - 3 + sy;
             int ix = tile_x0 - 3 + sx;
             uint4 val = make_uint4(0U, 0U, 0U, 0U);
             if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
-                size_t off =
-                    ((static_cast<size_t>(b) * H + iy) * W + ix) * C + c0 + (v << 3);
+                size_t off = ((static_cast<size_t>(b) * H + iy) * W + ix) * C + c0 + (v << 3);
                 val = *reinterpret_cast<const uint4*>(in + off);
             }
             *reinterpret_cast<uint4*>(&s_in[sy][sx][v << 2]) = val;
         }
         __syncthreads();
 
-        int py0 = tile_y0 + (ty << 1);
-        int py1 = py0 + 1;
-        if (py0 < H) {
-            float acc0x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            float acc0y[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            float acc1x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            float acc1y[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
+        int py = tile_y0 + ty;
+        int ox_base = xhalf << 3;
+        if (py < H) {
+            float accx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float accy[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                int sy = (ty << 1) + r;
+            for (int ky = 0; ky < 7; ++ky) {
+                int sy = ty + ky;
                 float rx[14], ry[14];
 #pragma unroll
                 for (int sx = 0; sx < 14; ++sx) {
-                    float2 f = __bfloat1622float2(s_in[sy][sx][tc]);
+                    float2 f = __bfloat1622float2(s_in[sy][ox_base + sx][tc]);
                     rx[sx] = f.x;
                     ry[sx] = f.y;
                 }
-                if (r < 7) {
 #pragma unroll
-                    for (int kx = 0; kx < 7; ++kx) {
-                        float2 wf = __bfloat1622float2(s_w[r * 7 + kx][tc]);
+                for (int kx = 0; kx < 7; ++kx) {
+                    float2 wf = s_w[ky * 7 + kx][tc];
 #pragma unroll
-                        for (int ox = 0; ox < 8; ++ox) {
-                            acc0x[ox] = fmaf(rx[ox + kx], wf.x, acc0x[ox]);
-                            acc0y[ox] = fmaf(ry[ox + kx], wf.y, acc0y[ox]);
-                        }
-                    }
-                }
-                if (r > 0 && py1 < H) {
-                    int ky1 = r - 1;
-#pragma unroll
-                    for (int kx = 0; kx < 7; ++kx) {
-                        float2 wf = __bfloat1622float2(s_w[ky1 * 7 + kx][tc]);
-#pragma unroll
-                        for (int ox = 0; ox < 8; ++ox) {
-                            acc1x[ox] = fmaf(rx[ox + kx], wf.x, acc1x[ox]);
-                            acc1y[ox] = fmaf(ry[ox + kx], wf.y, acc1y[ox]);
-                        }
+                    for (int ox = 0; ox < 8; ++ox) {
+                        accx[ox] = fmaf(rx[ox + kx], wf.x, accx[ox]);
+                        accy[ox] = fmaf(ry[ox + kx], wf.y, accy[ox]);
                     }
                 }
             }
-
-            size_t row0_base = (static_cast<size_t>(b) * H + py0) * W * C + c0 + (tc << 1);
+            size_t row_base = (static_cast<size_t>(b) * H + py) * W * C + c0 + (tc << 1);
 #pragma unroll
             for (int ox = 0; ox < 8; ++ox) {
-                int px = tile_x0 + ox;
+                int px = tile_x0 + ox_base + ox;
                 if (px < W) {
                     *reinterpret_cast<__nv_bfloat162*>(
-                        out + row0_base + static_cast<size_t>(px) * C) =
-                        __floats2bfloat162_rn(acc0x[ox], acc0y[ox]);
-                }
-            }
-            if (py1 < H) {
-                size_t row1_base = (static_cast<size_t>(b) * H + py1) * W * C + c0 + (tc << 1);
-#pragma unroll
-                for (int ox = 0; ox < 8; ++ox) {
-                    int px = tile_x0 + ox;
-                    if (px < W) {
-                        *reinterpret_cast<__nv_bfloat162*>(
-                            out + row1_base + static_cast<size_t>(px) * C) =
-                            __floats2bfloat162_rn(acc1x[ox], acc1y[ox]);
-                    }
+                        out + row_base + static_cast<size_t>(px) * C) =
+                        __floats2bfloat162_rn(accx[ox], accy[ox]);
                 }
             }
         }
@@ -725,7 +696,8 @@ __global__ void im2col_3x3_nhwc_vec8_kernel(const bf16* __restrict__ x, bf16* __
         for (int ky = -1; ky <= 1; ++ky) {
             int iy = py + ky;
             bool y_ok = (iy >= 0 && iy < H);
-            size_t in_row_base = (static_cast<size_t>(b) * H + iy) * W * C + c_off;
+            size_t in_row_base =
+                y_ok ? ((static_cast<size_t>(b) * H + static_cast<size_t>(iy)) * W * C + c_off) : 0;
 #pragma unroll
             for (int kx = -1; kx <= 1; ++kx) {
                 int ix = px + kx;
@@ -759,7 +731,8 @@ __global__ void im2col_3x3_nhwc_scalar_kernel(const bf16* __restrict__ x, bf16* 
         for (int ky = -1; ky <= 1; ++ky) {
             int iy = py + ky;
             bool y_ok = (iy >= 0 && iy < H);
-            size_t in_row_base = (static_cast<size_t>(b) * H + iy) * W * C + c;
+            size_t in_row_base =
+                y_ok ? ((static_cast<size_t>(b) * H + static_cast<size_t>(iy)) * W * C + c) : 0;
 #pragma unroll
             for (int kx = -1; kx <= 1; ++kx) {
                 int ix = px + kx;
@@ -1192,30 +1165,39 @@ void flux2_latent_norm(CudaContext& ctx, const bf16* in, bf16* out, const float*
         flux2_latent_norm_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(
             in, out, mean_128, std_128, B, C, H_8, W_8, inverse);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void pixel_unshuffle2_nchw_to_nhwc_fwd(CudaContext& ctx, const bf16* in_nchw, bf16* out_nhwc, int B,
                                        int C, int H_8, int W_8) {
+    if (B <= 0 || C <= 0 || H_8 <= 0 || W_8 <= 0) return;
+    if ((H_8 & 1) != 0 || (W_8 & 1) != 0) {
+        throw std::invalid_argument("pixel_unshuffle2_nchw_to_nhwc_fwd requires even H_8 and W_8");
+    }
     int H_16 = H_8 >> 1;
     int W_16 = W_8 >> 1;
-    if (B <= 0 || C <= 0 || H_16 <= 0 || W_16 <= 0) return;
     dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(C), 16ULL)),
               static_cast<unsigned>(ceil_div(static_cast<size_t>(W_16), 16ULL)),
               static_cast<unsigned>(std::min<int>(B * H_16, 65535)));
     pixel_unshuffle2_nchw_to_nhwc_fwd_kernel<<<grid, 256, 0, ctx.stream>>>(in_nchw, out_nhwc, B, C,
                                                                            H_8, W_8);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void pixel_unshuffle2_nchw_to_nhwc_bwd(CudaContext& ctx, const bf16* dout_nhwc, bf16* din_nchw,
                                        int B, int C, int H_8, int W_8) {
+    if (B <= 0 || C <= 0 || H_8 <= 0 || W_8 <= 0) return;
+    if ((H_8 & 1) != 0 || (W_8 & 1) != 0) {
+        throw std::invalid_argument("pixel_unshuffle2_nchw_to_nhwc_bwd requires even H_8 and W_8");
+    }
     int H_16 = H_8 >> 1;
     int W_16 = W_8 >> 1;
-    if (B <= 0 || C <= 0 || H_16 <= 0 || W_16 <= 0) return;
     dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(C), 16ULL)),
               static_cast<unsigned>(ceil_div(static_cast<size_t>(W_16), 16ULL)),
               static_cast<unsigned>(std::min<int>(B * H_16, 65535)));
     pixel_unshuffle2_nchw_to_nhwc_bwd_kernel<<<grid, 256, 0, ctx.stream>>>(dout_nhwc, din_nchw, B,
                                                                            C, H_8, W_8);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void pixel_shuffle2_nhwc_to_nchw_fwd(CudaContext& ctx, const bf16* in_nhwc, bf16* out_nchw, int B,
@@ -1252,6 +1234,7 @@ void pixel_shuffle2_nhwc_fwd(CudaContext& ctx, const bf16* in_nhwc, bf16* out_nh
         pixel_shuffle2_nhwc_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(
             in_nhwc, out_nhwc, B, C_out, H_in, W_in, false);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void pixel_shuffle2_nhwc_bwd(CudaContext& ctx, const bf16* dout_nhwc, bf16* din_nhwc, int B,
@@ -1277,18 +1260,20 @@ void pixel_shuffle2_nhwc_bwd(CudaContext& ctx, const bf16* dout_nhwc, bf16* din_
         pixel_shuffle2_nhwc_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(
             dout_nhwc, din_nhwc, B, C_out, H_in, W_in, true);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void depthwise_conv7x7_nhwc_fwd(CudaContext& ctx, const bf16* x, const bf16* w, bf16* y, int B,
                                 int H, int W, int C) {
     if (B <= 0 || H <= 0 || W <= 0 || C <= 0) return;
     int tiles_h = (H + 7) >> 3;
-    if ((C % 64 == 0) && is_aligned16(x) && is_aligned16(y)) {
-        dim3 grid(static_cast<unsigned>(C / 64),
-                  static_cast<unsigned>(ceil_div(static_cast<size_t>(W), 8ULL)),
+    if ((C % 32 == 0) && is_aligned16(x) && is_aligned16(y)) {
+        dim3 grid(static_cast<unsigned>(C / 32),
+                  static_cast<unsigned>(ceil_div(static_cast<size_t>(W), 16ULL)),
                   static_cast<unsigned>(std::min<int>(B * tiles_h, 65535)));
-        dim3 blk(32, 4);
-        dwconv7x7_nhwc_vec2_fwd_kernel<<<grid, blk, 0, ctx.stream>>>(x, w, y, B, H, W, C);
+        dim3 blk(32, 8);
+        dwconv7x7_nhwc_t8x16_c32_kernel<false><<<grid, blk, 0, ctx.stream>>>(x, w, y, B, H, W, C);
+        UDIT_CUDA_CHECK(cudaGetLastError());
         return;
     }
     dim3 grid(static_cast<unsigned>(ceil_div(static_cast<size_t>(C), 32ULL)),
@@ -1301,6 +1286,7 @@ void depthwise_conv7x7_nhwc_fwd(CudaContext& ctx, const bf16* x, const bf16* w, 
         dwconv7x7_nhwc_tiled_kernel<false, false>
             <<<grid, blk, 0, ctx.stream>>>(x, w, y, B, H, W, C);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void depthwise_conv7x7_nhwc_bwd(CudaContext& ctx, const bf16* dy, const bf16* x, const bf16* w,
@@ -1312,14 +1298,24 @@ void depthwise_conv7x7_nhwc_bwd(CudaContext& ctx, const bf16* dy, const bf16* x,
               static_cast<unsigned>(std::min<int>(B * tiles_h, 65535)));
 
     if (dx != nullptr) {
-        dim3 blk(32, 8);
-        if (((C & 7) == 0) && is_aligned16(dy)) {
-            dwconv7x7_nhwc_tiled_kernel<true, true>
-                <<<grid, blk, 0, ctx.stream>>>(dy, w, dx, B, H, W, C);
+        if ((C % 32 == 0) && is_aligned16(dy) && is_aligned16(dx)) {
+            dim3 grid_dx(static_cast<unsigned>(C / 32),
+                         static_cast<unsigned>(ceil_div(static_cast<size_t>(W), 16ULL)),
+                         static_cast<unsigned>(std::min<int>(B * tiles_h, 65535)));
+            dim3 blk(32, 8);
+            dwconv7x7_nhwc_t8x16_c32_kernel<true>
+                <<<grid_dx, blk, 0, ctx.stream>>>(dy, w, dx, B, H, W, C);
         } else {
-            dwconv7x7_nhwc_tiled_kernel<true, false>
-                <<<grid, blk, 0, ctx.stream>>>(dy, w, dx, B, H, W, C);
+            dim3 blk(32, 8);
+            if (((C & 7) == 0) && is_aligned16(dy)) {
+                dwconv7x7_nhwc_tiled_kernel<true, true>
+                    <<<grid, blk, 0, ctx.stream>>>(dy, w, dx, B, H, W, C);
+            } else {
+                dwconv7x7_nhwc_tiled_kernel<true, false>
+                    <<<grid, blk, 0, ctx.stream>>>(dy, w, dx, B, H, W, C);
+            }
         }
+        UDIT_CUDA_CHECK(cudaGetLastError());
     }
     if (dw != nullptr) {
         size_t scratch_elems = static_cast<size_t>(C) * 49ULL;
@@ -1334,8 +1330,10 @@ void depthwise_conv7x7_nhwc_bwd(CudaContext& ctx, const bf16* dy, const bf16* x,
             dwconv7x7_nhwc_bwd_weight_tiled_kernel<false>
                 <<<grid, blk_w, 0, ctx.stream>>>(dy, x, scratch, B, H, W, C);
         }
+        UDIT_CUDA_CHECK(cudaGetLastError());
         int fin_blocks = static_cast<int>(ceil_div(scratch_elems, 256ULL));
         dwconv7x7_add_f32_to_bf16_kernel<<<fin_blocks, 256, 0, ctx.stream>>>(scratch, dw, C);
+        UDIT_CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -1356,6 +1354,7 @@ void im2col_3x3_nhwc(CudaContext& ctx, const bf16* x, bf16* cols, int B, int H, 
                   static_cast<unsigned>(ceil_div(static_cast<size_t>(W), by)), gz);
         im2col_3x3_nhwc_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(x, cols, B, H, W, C);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void col2im_3x3_nhwc(CudaContext& ctx, const bf16* dcols, bf16* dx, int B, int H, int W, int C) {
@@ -1376,13 +1375,17 @@ void col2im_3x3_nhwc(CudaContext& ctx, const bf16* dcols, bf16* dx, int B, int H
         col2im_3x3_nhwc_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(dcols, dx, B, H, W,
                                                                              C);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void patch2x2_fold_nhwc(CudaContext& ctx, const bf16* x, bf16* patches, int B, int H_16, int W_16,
                         int C) {
+    if (B <= 0 || H_16 <= 0 || W_16 <= 0 || C <= 0) return;
+    if ((H_16 & 1) != 0 || (W_16 & 1) != 0) {
+        throw std::invalid_argument("patch2x2_fold_nhwc requires even H_16 and W_16");
+    }
     int H_32 = H_16 >> 1;
     int W_32 = W_16 >> 1;
-    if (B <= 0 || H_32 <= 0 || W_32 <= 0 || C <= 0) return;
     unsigned gz = static_cast<unsigned>(std::min<int>(B * H_32, 65535));
     if (((C & 7) == 0) && is_aligned16(x) && is_aligned16(patches)) {
         int C_vec = C >> 3;
@@ -1400,13 +1403,17 @@ void patch2x2_fold_nhwc(CudaContext& ctx, const bf16* x, bf16* patches, int B, i
         patch2x2_nhwc_scalar_kernel<false>
             <<<grid, dim3(bx, by), 0, ctx.stream>>>(x, patches, B, H_16, W_16, C);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void patch2x2_unfold_nhwc(CudaContext& ctx, const bf16* dpatches, bf16* dx, int B, int H_16,
                           int W_16, int C) {
+    if (B <= 0 || H_16 <= 0 || W_16 <= 0 || C <= 0) return;
+    if ((H_16 & 1) != 0 || (W_16 & 1) != 0) {
+        throw std::invalid_argument("patch2x2_unfold_nhwc requires even H_16 and W_16");
+    }
     int H_32 = H_16 >> 1;
     int W_32 = W_16 >> 1;
-    if (B <= 0 || H_32 <= 0 || W_32 <= 0 || C <= 0) return;
     unsigned gz = static_cast<unsigned>(std::min<int>(B * H_32, 65535));
     if (((C & 7) == 0) && is_aligned16(dpatches) && is_aligned16(dx)) {
         int C_vec = C >> 3;
@@ -1424,6 +1431,7 @@ void patch2x2_unfold_nhwc(CudaContext& ctx, const bf16* dpatches, bf16* dx, int 
         patch2x2_nhwc_scalar_kernel<true>
             <<<grid, dim3(bx, by), 0, ctx.stream>>>(dpatches, dx, B, H_16, W_16, C);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void concat_channels_nhwc_fwd(CudaContext& ctx, const bf16* a, const bf16* b, bf16* out, int rows,
@@ -1449,6 +1457,7 @@ void concat_channels_nhwc_fwd(CudaContext& ctx, const bf16* a, const bf16* b, bf
         concat_channels_fwd_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(a, b, out, rows,
                                                                                  C_a, C_b);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void concat_channels_nhwc_bwd(CudaContext& ctx, const bf16* dout, bf16* da, bf16* db, int rows,
@@ -1474,6 +1483,7 @@ void concat_channels_nhwc_bwd(CudaContext& ctx, const bf16* dout, bf16* da, bf16
         concat_channels_bwd_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(dout, da, db, rows,
                                                                                  C_a, C_b);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void concat_seq_fwd(CudaContext& ctx, const bf16* txt, const bf16* img, bf16* z, int B, int L,
@@ -1500,6 +1510,7 @@ void concat_seq_fwd(CudaContext& ctx, const bf16* txt, const bf16* img, bf16* z,
         concat_seq_fwd_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(txt, img, z, B, L,
                                                                             N_img, D);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void concat_seq_bwd(CudaContext& ctx, const bf16* dz, bf16* dtxt, bf16* dimg, int B, int L,
@@ -1526,6 +1537,7 @@ void concat_seq_bwd(CudaContext& ctx, const bf16* dz, bf16* dtxt, bf16* dimg, in
         concat_seq_bwd_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(dz, dtxt, dimg, B, L,
                                                                             N_img, D);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void slice_visual_fwd(CudaContext& ctx, const bf16* z, bf16* img, int B, int L, int N_img, int D) {
@@ -1549,6 +1561,7 @@ void slice_visual_fwd(CudaContext& ctx, const bf16* z, bf16* img, int B, int L, 
         slice_visual_fwd_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(z, img, B, L, N_img,
                                                                               D);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void slice_visual_bwd_add(CudaContext& ctx, const bf16* dimg, bf16* dz, int B, int L, int N_img,
@@ -1574,6 +1587,7 @@ void slice_visual_bwd_add(CudaContext& ctx, const bf16* dimg, bf16* dz, int B, i
         slice_visual_bwd_add_scalar_kernel<<<grid, dim3(bx, by), 0, ctx.stream>>>(dimg, dz, B, L,
                                                                                   N_img, D);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace udit

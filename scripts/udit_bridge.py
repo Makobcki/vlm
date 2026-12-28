@@ -111,6 +111,7 @@ def _bind_optional(
 
 def _configure_library(lib: ctypes.CDLL) -> None:
     """Configure ctypes argtypes/restypes for required and optional C ABI symbols."""
+    lib.udit_last_error.argtypes = []
     lib.udit_last_error.restype = ctypes.c_char_p
     lib.udit_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.udit_create.restype = ctypes.c_void_p
@@ -355,6 +356,8 @@ class UDiTEngine:
         self._handle: int | None = None
         self._lib, self._lib_path = _load_library(lib_path)
         self._destroy_fn = self._lib.udit_destroy
+        self._latent_channels = 32
+        self._d_txt = 1024
 
         cfg_bytes: bytes | None
         if config is None:
@@ -377,6 +380,17 @@ class UDiTEngine:
         else:
             cfg_bytes = str(config).encode("utf-8")
 
+        if cfg_bytes is not None:
+            try:
+                parsed_cfg = json.loads(cfg_bytes.decode("utf-8"))
+                if isinstance(parsed_cfg, dict):
+                    if "latent_channels" in parsed_cfg:
+                        self._latent_channels = int(parsed_cfg["latent_channels"])
+                    if "d_txt" in parsed_cfg:
+                        self._d_txt = int(parsed_cfg["d_txt"])
+            except (ValueError, TypeError):
+                pass
+
         self._handle = self._lib.udit_create(
             cfg_bytes,
             int(device_id),
@@ -385,6 +399,11 @@ class UDiTEngine:
         )
         if not self._handle:
             raise RuntimeError(f"udit_create failed: {self._last_error()}")
+
+    def _require_handle(self) -> int:
+        if not self._handle:
+            raise RuntimeError("UDiTEngine is closed")
+        return self._handle
 
     def _last_error(self) -> str:
         msg = self._lib.udit_last_error()
@@ -413,8 +432,9 @@ class UDiTEngine:
 
     def get_budget(self) -> BudgetInfo:
         """Return exact parameter counts and theoretical GMACs."""
+        handle = self._require_handle()
         b = _UDiTCBudget()
-        if self._lib.udit_get_budget(self._handle, ctypes.byref(b)) != 0:
+        if self._lib.udit_get_budget(handle, ctypes.byref(b)) != 0:
             raise RuntimeError(self._last_error())
         return BudgetInfo(
             stem_and_out=b.stem_and_out,
@@ -433,7 +453,81 @@ class UDiTEngine:
 
     def verify_zero_init(self) -> bool:
         """Verify all RFC zero-init invariants (out_conv, AdaLN alpha, U-skip gates)."""
-        return bool(self._lib.udit_verify_zero_init(self._handle))
+        handle = self._require_handle()
+        return bool(self._lib.udit_verify_zero_init(handle))
+
+    def _validate_forward_inputs(
+        self,
+        x_t: np.ndarray,
+        t: np.ndarray,
+        txt: np.ndarray,
+        mask: np.ndarray,
+    ) -> tuple[int, int, int, int, int]:
+        """Validate forward input shapes and return (b, c, h8, w8, l_seq)."""
+        if x_t.ndim != 4:
+            raise ValueError(f"x_t must be 4D [B, C, H/8, W/8], got shape {x_t.shape}")
+        b, c, h8, w8 = (int(d) for d in x_t.shape)
+        if b <= 0 or c != self._latent_channels or h8 <= 0 or w8 <= 0:
+            raise ValueError(
+                f"Invalid x_t shape {x_t.shape}; "
+                f"expected [B>0, {self._latent_channels}, H8>0, W8>0]"
+            )
+        if h8 % 4 != 0 or w8 % 4 != 0:
+            raise ValueError(
+                f"x_t spatial dims ({h8}, {w8}) must be multiples of 4 (image dims multiple of 32)"
+            )
+        if t.size != b:
+            raise ValueError(f"t must have {b} elements, got shape {t.shape}")
+        if txt.ndim != 3:
+            raise ValueError(f"txt_hidden must be 3D [B, L, D_txt], got shape {txt.shape}")
+        tb, l_seq, d_txt = (int(d) for d in txt.shape)
+        if tb != b or l_seq <= 0 or d_txt != self._d_txt:
+            raise ValueError(
+                f"Invalid txt_hidden shape {txt.shape}; expected ({b}, L>0, {self._d_txt})"
+            )
+        if mask.ndim != 2 or mask.shape != (b, l_seq):
+            raise ValueError(f"text_mask must have shape ({b}, {l_seq}), got {mask.shape}")
+        return b, c, h8, w8, l_seq
+
+    def _validate_sample_inputs(
+        self,
+        txt: np.ndarray,
+        mask: np.ndarray,
+        height: int,
+        width: int,
+        nfe_steps: int,
+        shift_alpha: float,
+        cfg_scale: float,
+        txt_uncond: np.ndarray | None,
+        mask_uncond: np.ndarray | None,
+    ) -> tuple[int, int]:
+        """Validate Euler sampler inputs and return (b, l_seq)."""
+        if txt.ndim != 3:
+            raise ValueError(f"txt_hidden must be 3D [B, L, D_txt], got shape {txt.shape}")
+        b, l_seq, d_txt = (int(d) for d in txt.shape)
+        if b <= 0 or l_seq <= 0 or d_txt != self._d_txt:
+            raise ValueError(
+                f"Invalid txt_hidden shape {txt.shape}; expected (B>0, L>0, {self._d_txt})"
+            )
+        if mask.ndim != 2 or mask.shape != (b, l_seq):
+            raise ValueError(f"text_mask must have shape ({b}, {l_seq}), got {mask.shape}")
+        if height <= 0 or width <= 0 or height % 32 != 0 or width % 32 != 0:
+            raise ValueError(
+                f"height and width must be positive multiples of 32, got ({height}, {width})"
+            )
+        if nfe_steps < 0:
+            raise ValueError(f"nfe_steps must be >= 0, got {nfe_steps}")
+        if not np.isfinite(shift_alpha) or shift_alpha <= 0.0:
+            raise ValueError(f"shift_alpha must be finite and > 0, got {shift_alpha}")
+        if not np.isfinite(cfg_scale):
+            raise ValueError(f"cfg_scale must be finite, got {cfg_scale}")
+        if txt_uncond is not None and txt_uncond.shape != (b, l_seq, d_txt):
+            raise ValueError(
+                f"txt_uncond must have shape {(b, l_seq, d_txt)}, got {txt_uncond.shape}"
+            )
+        if mask_uncond is not None and mask_uncond.shape != (b, l_seq):
+            raise ValueError(f"mask_uncond must have shape {(b, l_seq)}, got {mask_uncond.shape}")
+        return b, l_seq
 
     def forward(
         self,
@@ -442,18 +536,18 @@ class UDiTEngine:
         txt_hidden: np.ndarray,
         text_mask: np.ndarray,
     ) -> np.ndarray:
-        """Run a single forward pass on GPU and return predicted velocity [B, 32, H/8, W/8]."""
+        """Run a single forward pass on GPU and return predicted velocity [B, C, H/8, W/8]."""
+        handle = self._require_handle()
         x_t_c = np.ascontiguousarray(x_t, dtype=np.float32)
         t_c = np.ascontiguousarray(t, dtype=np.float32)
         txt_c = np.ascontiguousarray(txt_hidden, dtype=np.float32)
         mask_c = np.ascontiguousarray(text_mask, dtype=np.uint8)
 
-        b, c, h8, w8 = x_t_c.shape
-        l_seq = txt_c.shape[1]
+        b, c, h8, w8, l_seq = self._validate_forward_inputs(x_t_c, t_c, txt_c, mask_c)
         out = np.empty((b, c, h8, w8), dtype=np.float32)
 
         rc = self._lib.udit_forward_f32(
-            self._handle,
+            handle,
             x_t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             txt_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -480,23 +574,34 @@ class UDiTEngine:
         txt_uncond: np.ndarray | None = None,
         mask_uncond: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Sample FLUX.2 latents [B, 32, H/8, W/8] via 4-NFE DMD2 or N-step CFG Euler flow."""
+        """Sample FLUX.2 latents [B, C, H/8, W/8] via 4-NFE DMD2 or N-step CFG Euler flow."""
+        handle = self._require_handle()
         txt_c = np.ascontiguousarray(txt_hidden, dtype=np.float32)
         mask_c = np.ascontiguousarray(text_mask, dtype=np.uint8)
-        b, l_seq = txt_c.shape[0], txt_c.shape[1]
-        out = np.empty((b, 32, height // 8, width // 8), dtype=np.float32)
+        tu_c = (
+            np.ascontiguousarray(txt_uncond, dtype=np.float32) if txt_uncond is not None else None
+        )
+        mu_c = (
+            np.ascontiguousarray(mask_uncond, dtype=np.uint8) if mask_uncond is not None else None
+        )
+        b, l_seq = self._validate_sample_inputs(
+            txt_c, mask_c, height, width, nfe_steps, shift_alpha, cfg_scale, tu_c, mu_c
+        )
+        out = np.empty((b, self._latent_channels, height // 8, width // 8), dtype=np.float32)
 
-        tu_ptr = ctypes.POINTER(ctypes.c_float)()
-        mu_ptr = ctypes.POINTER(ctypes.c_uint8)()
-        if txt_uncond is not None:
-            tu_c = np.ascontiguousarray(txt_uncond, dtype=np.float32)
-            tu_ptr = tu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if mask_uncond is not None:
-            mu_c = np.ascontiguousarray(mask_uncond, dtype=np.uint8)
-            mu_ptr = mu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        tu_ptr = (
+            tu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            if tu_c is not None
+            else ctypes.POINTER(ctypes.c_float)()
+        )
+        mu_ptr = (
+            mu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if mu_c is not None
+            else ctypes.POINTER(ctypes.c_uint8)()
+        )
 
         rc = self._lib.udit_sample_euler_f32(
-            self._handle,
+            handle,
             txt_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             mask_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             tu_ptr,
@@ -521,7 +626,8 @@ class UDiTEngine:
         txt_hidden_bf16: np.ndarray,
         text_mask: np.ndarray,
     ) -> np.ndarray:
-        """Run a single forward pass directly on raw uint16 BF16 buffers [B, 32, H/8, W/8]."""
+        """Run a single forward pass directly on raw uint16 BF16 buffers [B, C, H/8, W/8]."""
+        handle = self._require_handle()
         fn = getattr(self._lib, "udit_forward_bf16", None)
         if fn is None:
             raise NotImplementedError("udit_forward_bf16 is not exported by libudit_sm120f.so.")
@@ -537,12 +643,11 @@ class UDiTEngine:
         txt_c = np.ascontiguousarray(txt_hidden_bf16, dtype=np.uint16)
         mask_c = np.ascontiguousarray(text_mask, dtype=np.uint8)
 
-        b, c, h8, w8 = x_t_c.shape
-        l_seq = txt_c.shape[1]
+        b, c, h8, w8, l_seq = self._validate_forward_inputs(x_t_c, t_c, txt_c, mask_c)
         out = np.empty((b, c, h8, w8), dtype=np.uint16)
 
         rc = fn(
-            self._handle,
+            handle,
             x_t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
             t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             txt_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
@@ -569,7 +674,8 @@ class UDiTEngine:
         txt_uncond_bf16: np.ndarray | None = None,
         mask_uncond: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Sample raw uint16 BF16 FLUX.2 latents [B, 32, H/8, W/8] without FP32 conversion."""
+        """Sample raw uint16 BF16 FLUX.2 latents [B, C, H/8, W/8] without FP32 conversion."""
+        handle = self._require_handle()
         fn = getattr(self._lib, "udit_sample_euler_bf16", None)
         if fn is None:
             raise NotImplementedError(
@@ -582,11 +688,7 @@ class UDiTEngine:
 
         txt_c = np.ascontiguousarray(txt_hidden_bf16, dtype=np.uint16)
         mask_c = np.ascontiguousarray(text_mask, dtype=np.uint8)
-        b, l_seq = txt_c.shape[0], txt_c.shape[1]
-        out = np.empty((b, 32, height // 8, width // 8), dtype=np.uint16)
-
-        tu_ptr = ctypes.POINTER(ctypes.c_uint16)()
-        mu_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        tu_c = None
         if txt_uncond_bf16 is not None:
             if txt_uncond_bf16.dtype != np.uint16:
                 raise TypeError(
@@ -594,13 +696,27 @@ class UDiTEngine:
                     f"got {txt_uncond_bf16.dtype}"
                 )
             tu_c = np.ascontiguousarray(txt_uncond_bf16, dtype=np.uint16)
-            tu_ptr = tu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-        if mask_uncond is not None:
-            mu_c = np.ascontiguousarray(mask_uncond, dtype=np.uint8)
-            mu_ptr = mu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        mu_c = (
+            np.ascontiguousarray(mask_uncond, dtype=np.uint8) if mask_uncond is not None else None
+        )
+        b, l_seq = self._validate_sample_inputs(
+            txt_c, mask_c, height, width, nfe_steps, shift_alpha, cfg_scale, tu_c, mu_c
+        )
+        out = np.empty((b, self._latent_channels, height // 8, width // 8), dtype=np.uint16)
+
+        tu_ptr = (
+            tu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+            if tu_c is not None
+            else ctypes.POINTER(ctypes.c_uint16)()
+        )
+        mu_ptr = (
+            mu_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if mu_c is not None
+            else ctypes.POINTER(ctypes.c_uint8)()
+        )
 
         rc = fn(
-            self._handle,
+            handle,
             txt_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
             mask_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             tu_ptr,
@@ -622,9 +738,10 @@ class UDiTEngine:
         self, shard_path: str | Path, start_idx: int, batch_size: int, step_idx: int
     ) -> StepMetrics:
         """Execute one Stage 1/2 training step directly from a .uditshard file."""
+        handle = self._require_handle()
         m = _UDiTCStepMetrics()
         rc = self._lib.udit_train_shard_step(
-            self._handle,
+            handle,
             str(shard_path).encode("utf-8"),
             int(start_idx),
             int(batch_size),
@@ -646,6 +763,7 @@ class UDiTEngine:
         log_every: int = 1,
     ) -> StepMetrics:
         """Run multiple Stage 1/2 training steps in C++ with zero per-step Python overhead."""
+        handle = self._require_handle()
         fn = getattr(self._lib, "udit_train_shard_steps", None)
         if fn is None:
             raise NotImplementedError(
@@ -655,7 +773,7 @@ class UDiTEngine:
         if isinstance(shard, ShardHandle):
             m = _UDiTCStepMetrics()
             rc = fn(
-                self._handle,
+                handle,
                 shard.handle,
                 int(start_step),
                 int(num_steps),
@@ -684,8 +802,9 @@ class UDiTEngine:
         self, path: str | Path, use_ema: bool = True, include_aux: bool = False
     ) -> None:
         """Save native .udit checkpoint."""
+        handle = self._require_handle()
         rc = self._lib.udit_save_checkpoint(
-            self._handle,
+            handle,
             str(path).encode("utf-8"),
             1 if use_ema else 0,
             1 if include_aux else 0,
@@ -695,6 +814,7 @@ class UDiTEngine:
 
     def load_checkpoint(self, path: str | Path) -> None:
         """Load native .udit checkpoint."""
-        rc = self._lib.udit_load_checkpoint(self._handle, str(path).encode("utf-8"))
+        handle = self._require_handle()
+        rc = self._lib.udit_load_checkpoint(handle, str(path).encode("utf-8"))
         if rc != 0:
             raise RuntimeError(f"udit_load_checkpoint failed: {self._last_error()}")

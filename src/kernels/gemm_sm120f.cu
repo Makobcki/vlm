@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace udit {
 
@@ -29,6 +30,7 @@ inline bool is_aligned_bytes(const void* ptr, size_t align) {
 // ----------------------------------------------------------------------------
 __device__ inline void atomic_max_abs_f32(float* addr, float val) {
     val = fabsf(val);
+    if (!(val > 0.0f) || !isfinite(val)) return;
     int* addr_i = reinterpret_cast<int*>(addr);
     int old = *addr_i;
     int assumed;
@@ -102,7 +104,7 @@ __global__ void quantize_bf16_to_fp8_kernel(const bf16* __restrict__ x, Fp8T* __
                                             float* __restrict__ scale_out, float fp8_max,
                                             float* __restrict__ next_amax_zero = nullptr) {
     float a = amax_ptr[0];
-    float scale = (a > 1e-12f) ? fmaxf(a / fp8_max, 1e-12f) : 1.0f;
+    float scale = (isfinite(a) && a > 1e-12f) ? fmaxf(a / fp8_max, 1e-12f) : 1.0f;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         if (scale_out != nullptr) scale_out[0] = scale;
         if (next_amax_zero != nullptr) next_amax_zero[0] = 0.0f;
@@ -115,18 +117,23 @@ __global__ void quantize_bf16_to_fp8_kernel(const bf16* __restrict__ x, Fp8T* __
         if (idx < n_vec) {
             uint4 v = reinterpret_cast<const uint4*>(x)[idx];
             const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
-            Fp8T q[8];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 f = __bfloat1622float2(p2[k]);
-                float a0 = fminf(fmaxf(f.x * inv_scale, -fp8_max), fp8_max);
-                float b0 = fminf(fmaxf(f.y * inv_scale, -fp8_max), fp8_max);
-                q[2 * k] = Fp8T(a0);
-                q[2 * k + 1] = Fp8T(b0);
-            }
-            uint2 packed;
-            std::memcpy(&packed, q, sizeof(packed));
-            reinterpret_cast<uint2*>(out)[idx] = packed;
+            constexpr __nv_fp8_interpretation_t kInterp =
+                std::is_same_v<Fp8T, fp8_e4m3> ? __NV_E4M3 : __NV_E5M2;
+            float2 f0 = __bfloat1622float2(p2[0]);
+            float2 f1 = __bfloat1622float2(p2[1]);
+            float2 f2 = __bfloat1622float2(p2[2]);
+            float2 f3 = __bfloat1622float2(p2[3]);
+            __nv_fp8x2_storage_t q0 = __nv_cvt_float2_to_fp8x2(
+                make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE, kInterp);
+            __nv_fp8x2_storage_t q1 = __nv_cvt_float2_to_fp8x2(
+                make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE, kInterp);
+            __nv_fp8x2_storage_t q2 = __nv_cvt_float2_to_fp8x2(
+                make_float2(f2.x * inv_scale, f2.y * inv_scale), __NV_SATFINITE, kInterp);
+            __nv_fp8x2_storage_t q3 = __nv_cvt_float2_to_fp8x2(
+                make_float2(f3.x * inv_scale, f3.y * inv_scale), __NV_SATFINITE, kInterp);
+            reinterpret_cast<uint2*>(out)[idx] = make_uint2(
+                static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16),
+                static_cast<uint32_t>(q2) | (static_cast<uint32_t>(q3) << 16));
             return;
         }
         size_t tail = (n_vec << 3) + (idx - n_vec);
@@ -158,7 +165,7 @@ __global__ void transpose_quantize_bf16_to_fp8_kernel(const bf16* __restrict__ s
     __shared__ Fp8T tile[32][36];
 
     float a = amax_ptr[0];
-    float scale = (a > 1e-12f) ? fmaxf(a / fp8_max, 1e-12f) : 1.0f;
+    float scale = (isfinite(a) && a > 1e-12f) ? fmaxf(a / fp8_max, 1e-12f) : 1.0f;
     if (scale_out != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 &&
         threadIdx.y == 0) {
         scale_out[0] = scale;
@@ -278,19 +285,26 @@ __global__ void quantize_mxfp8_swizzled_kernel(const bf16* __restrict__ x,
             uint8_t e = encode_ue8m0_from_amax(amax);
             float inv_scale = decode_ue8m0_inv(e);
 
-            fp8_e4m3 q8[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                q8[i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
-            }
             if constexpr (ALIGNED) {
-                uint2 packed;
-                std::memcpy(&packed, q8, sizeof(packed));
-                *reinterpret_cast<uint2*>(q_out + elem_off) = packed;
+                __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[0] * inv_scale, vals[1] * inv_scale), __NV_SATFINITE,
+                    __NV_E4M3);
+                __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[2] * inv_scale, vals[3] * inv_scale), __NV_SATFINITE,
+                    __NV_E4M3);
+                __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[4] * inv_scale, vals[5] * inv_scale), __NV_SATFINITE,
+                    __NV_E4M3);
+                __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[6] * inv_scale, vals[7] * inv_scale), __NV_SATFINITE,
+                    __NV_E4M3);
+                *reinterpret_cast<uint2*>(q_out + elem_off) = make_uint2(
+                    static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                    static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
             } else {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    q_out[elem_off + i] = q8[i];
+                    q_out[elem_off + i] = fp8_e4m3(fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f));
                 }
             }
 
@@ -443,6 +457,7 @@ inline void launch_add_bias_row_major(CudaContext& ctx, bf16* Y, const bf16* bia
         int blocks = static_cast<int>(ceil_div(total, 256ULL));
         add_bias_row_major_kernel<<<blocks, 256, 0, ctx.stream>>>(Y, bias_opt, M, N);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 template <bool ALIGNED16>
@@ -485,6 +500,7 @@ inline void launch_axpy_bf16(CudaContext& ctx, bf16* D, const bf16* C, float bet
         axpy_bf16_kernel<false><<<static_cast<int>(ceil_div(total, 256ULL)), 256, 0, ctx.stream>>>(
             D, C, beta, total);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 /**
@@ -579,15 +595,39 @@ inline void launch_reduce_dbias(CudaContext& ctx, const bf16* dY, bf16* dbias, i
         finalize_dbias_f32_to_bf16_kernel<<<fin_blocks, 256, 0, ctx.stream>>>(scratch, dbias, N,
                                                                               accumulate);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
+struct ScopedLtLayout {
+    cublasLtMatrixLayout_t h = nullptr;
+    ~ScopedLtLayout() {
+        if (h) cublasLtMatrixLayoutDestroy(h);
+    }
+    ScopedLtLayout() = default;
+    ScopedLtLayout(const ScopedLtLayout&) = delete;
+    ScopedLtLayout& operator=(const ScopedLtLayout&) = delete;
+};
+
+struct ScopedLtDesc {
+    cublasLtMatmulDesc_t h = nullptr;
+    ~ScopedLtDesc() {
+        if (h) cublasLtMatmulDescDestroy(h);
+    }
+    ScopedLtDesc() = default;
+    ScopedLtDesc(const ScopedLtDesc&) = delete;
+    ScopedLtDesc& operator=(const ScopedLtDesc&) = delete;
+};
+
 // ----------------------------------------------------------------------------
-// cuBLASLt heuristic selection helper (requests up to 8 algos, picks first valid)
+// cuBLASLt heuristic selection & first-miss autotuner (top-16 heuristics)
 // ----------------------------------------------------------------------------
 LtAlgoCacheEntry query_cublaslt_heuristic(CudaContext& ctx, cublasLtMatmulDesc_t desc,
                                           cublasLtMatrixLayout_t layA, cublasLtMatrixLayout_t layB,
-                                          cublasLtMatrixLayout_t layC,
-                                          cublasLtMatrixLayout_t layD) {
+                                          cublasLtMatrixLayout_t layC, cublasLtMatrixLayout_t layD,
+                                          int m = 0, int n = 0, int k = 0, int batch_count = 1,
+                                          float alpha = 1.0f, const void* A = nullptr,
+                                          const void* B = nullptr, float beta = 1.0f,
+                                          const void* C = nullptr, void* D = nullptr) {
     LtAlgoCacheEntry entry{};
     cublasLtMatmulPreference_t pref = nullptr;
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
@@ -597,18 +637,102 @@ LtAlgoCacheEntry query_cublaslt_heuristic(CudaContext& ctx, cublasLtMatmulDesc_t
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx.lt_workspace_bytes,
         sizeof(ctx.lt_workspace_bytes));
     if (pref_st == CUBLAS_STATUS_SUCCESS) {
-        constexpr int kMaxHeur = 8;
+        constexpr int kMaxHeur = 16;
         cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
         int returned = 0;
         cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(ctx.cublas_lt, desc, layA, layB, layC,
                                                            layD, pref, kMaxHeur, heurs, &returned);
         if (st == CUBLAS_STATUS_SUCCESS) {
+            int valid_indices[kMaxHeur];
+            int num_valid = 0;
             for (int i = 0; i < returned; ++i) {
                 if (heurs[i].state == CUBLAS_STATUS_SUCCESS &&
                     heurs[i].workspaceSize <= ctx.lt_workspace_bytes) {
-                    entry.valid = true;
-                    entry.algo = heurs[i].algo;
-                    break;
+                    valid_indices[num_valid++] = i;
+                }
+            }
+            if (num_valid > 0) {
+                entry.valid = true;
+                entry.algo = heurs[valid_indices[0]].algo;
+
+                // Autotune across top heuristics on first miss when safe (not capturing,
+                // beta==0 so D is write-only and unaliased, and problem is non-trivial).
+                const uint64_t macs =
+                    static_cast<uint64_t>(std::max(0, m)) * static_cast<uint64_t>(std::max(0, n)) *
+                    static_cast<uint64_t>(std::max(0, k)) *
+                    static_cast<uint64_t>(std::max(1, batch_count));
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusActive;
+                bool can_tune = (num_valid > 1) && (beta == 0.0f) && (A != nullptr) &&
+                                (B != nullptr) && (D != nullptr) && (D != A) && (D != B) &&
+                                (macs >= (1ULL << 24)) &&
+                                (cudaStreamIsCapturing(ctx.stream, &cap_status) == cudaSuccess) &&
+                                (cap_status == cudaStreamCaptureStatusNone);
+                if (can_tune) {
+                    const void* c_arg = (C != nullptr) ? C : D;
+                    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+                    if (cudaEventCreate(&ev_start) == cudaSuccess &&
+                        cudaEventCreate(&ev_stop) == cudaSuccess) {
+                        float best_ms = 1e30f;
+                        bool found_exec = false;
+                        int best_vi = -1;
+                        constexpr int kWarmupIters = 2;
+                        constexpr int kBenchTrials = 3;
+                        constexpr int kItersPerTrial = 3;
+                        for (int vi = 0; vi < num_valid; ++vi) {
+                            const auto& cand = heurs[valid_indices[vi]].algo;
+                            // Warmup executions (validate runtime support & stabilize clocks)
+                            bool warm_ok = true;
+                            for (int wi = 0; wi < kWarmupIters; ++wi) {
+                                if (cublasLtMatmul(ctx.cublas_lt, desc, &alpha, A, layA, B, layB,
+                                                   &beta, c_arg, layC, D, layD, &cand,
+                                                   ctx.lt_workspace, ctx.lt_workspace_bytes,
+                                                   ctx.stream) != CUBLAS_STATUS_SUCCESS) {
+                                    warm_ok = false;
+                                    break;
+                                }
+                            }
+                            if (!warm_ok) continue;
+                            // Take minimum over independent trials (immune to upward OS/clock jitter)
+                            float cand_min_ms = 1e30f;
+                            bool trial_ok = true;
+                            for (int tr = 0; tr < kBenchTrials; ++tr) {
+                                if (cudaEventRecord(ev_start, ctx.stream) != cudaSuccess) {
+                                    trial_ok = false;
+                                    break;
+                                }
+                                for (int it = 0; it < kItersPerTrial; ++it) {
+                                    if (cublasLtMatmul(ctx.cublas_lt, desc, &alpha, A, layA, B,
+                                                       layB, &beta, c_arg, layC, D, layD, &cand,
+                                                       ctx.lt_workspace, ctx.lt_workspace_bytes,
+                                                       ctx.stream) != CUBLAS_STATUS_SUCCESS) {
+                                        trial_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (!trial_ok) break;
+                                if (cudaEventRecord(ev_stop, ctx.stream) != cudaSuccess ||
+                                    cudaEventSynchronize(ev_stop) != cudaSuccess) {
+                                    trial_ok = false;
+                                    break;
+                                }
+                                float ms = 0.0f;
+                                if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess) {
+                                    if (ms < cand_min_ms) cand_min_ms = ms;
+                                }
+                            }
+                            if (!trial_ok || cand_min_ms >= 1e29f) continue;
+                            // Require >1.5% gain to replace heuristic #0 (prevents noise flips)
+                            float threshold = (best_vi == 0) ? (best_ms * 0.985f) : best_ms;
+                            if (!found_exec || cand_min_ms < threshold) {
+                                best_ms = cand_min_ms;
+                                entry.algo = cand;
+                                best_vi = vi;
+                                found_exec = true;
+                            }
+                        }
+                    }
+                    if (ev_stop) cudaEventDestroy(ev_stop);
+                    if (ev_start) cudaEventDestroy(ev_start);
                 }
             }
         }
@@ -651,34 +775,34 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
     long long eff_strideC = (C != nullptr) ? strideC : strideD;
     bool separate_layC = (C != nullptr) && (eff_ldc != ldd || eff_strideC != strideD);
 
-    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+    ScopedLtLayout layA, layB, layC_owned, layD;
     int rowsA = (opA == CUBLAS_OP_N) ? m : k;
     int colsA = (opA == CUBLAS_OP_N) ? k : m;
     int rowsB = (opB == CUBLAS_OP_N) ? k : n;
     int colsB = (opB == CUBLAS_OP_N) ? n : k;
 
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, rowsA, colsA, lda));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, rowsB, colsB, ldb));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, m, n, ldd));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA.h, CUDA_R_16BF, rowsA, colsA, lda));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB.h, CUDA_R_16BF, rowsB, colsB, ldb));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layD.h, CUDA_R_16BF, m, n, ldd));
+    cublasLtMatrixLayout_t layC = layD.h;
     if (separate_layC) {
-        UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, m, n, eff_ldc));
-    } else {
-        layC = layD;
+        UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC_owned.h, CUDA_R_16BF, m, n, eff_ldc));
+        layC = layC_owned.h;
     }
 
     if (batch_count > 1) {
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
+            layA.h, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideA, sizeof(strideA)));
+            layA.h, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideA, sizeof(strideA)));
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
+            layB.h, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideB, sizeof(strideB)));
+            layB.h, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideB, sizeof(strideB)));
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layD, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
+            layD.h, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
         UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
-            layD, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideD, sizeof(strideD)));
+            layD.h, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strideD, sizeof(strideD)));
         if (separate_layC) {
             UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(
                 layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count)));
@@ -688,19 +812,18 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
         }
     }
 
-    auto make_desc = [&]() {
-        cublasLtMatmulDesc_t d = nullptr;
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    auto init_desc = [&](ScopedLtDesc& d) {
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d.h, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
-        return d;
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
     };
 
     bool executed = false;
 
     // Attempt fused CUBLASLT_EPILOGUE_BIAS when requested and aligned
+    const int has_beta = (beta != 0.0f) ? 1 : 0;
     if (bias_opt != nullptr && is_aligned_bytes(bias_opt, 16)) {
         LtAlgoCacheKey key_bias{0,
                                 CUDA_R_16BF,
@@ -715,21 +838,24 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
                                 eff_ldc,
                                 ldd,
                                 batch_count,
-                                1};
+                                1,
+                                has_beta};
         auto it_b = ctx.lt_algo_cache.find(key_bias);
         bool skip_bias = (it_b != ctx.lt_algo_cache.end() && !it_b->second.valid);
         if (!skip_bias) {
-            cublasLtMatmulDesc_t desc_b = make_desc();
-            if (attach_bf16_bias_epilogue(desc_b, bias_opt)) {
+            ScopedLtDesc desc_b;
+            init_desc(desc_b);
+            if (attach_bf16_bias_epilogue(desc_b.h, bias_opt)) {
                 if (it_b == ctx.lt_algo_cache.end()) {
-                    LtAlgoCacheEntry ne =
-                        query_cublaslt_heuristic(ctx, desc_b, layA, layB, layC, layD);
+                    LtAlgoCacheEntry ne = query_cublaslt_heuristic(
+                        ctx, desc_b.h, layA.h, layB.h, layC, layD.h, m, n, k, batch_count, alpha, A,
+                        B, beta, c_ptr, D);
                     it_b = ctx.lt_algo_cache.emplace(key_bias, ne).first;
                 }
                 if (it_b->second.valid) {
                     cublasStatus_t st = cublasLtMatmul(
-                        ctx.cublas_lt, desc_b, &alpha, A, layA, B, layB, &beta, c_ptr, layC, D,
-                        layD, &it_b->second.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
+                        ctx.cublas_lt, desc_b.h, &alpha, A, layA.h, B, layB.h, &beta, c_ptr, layC,
+                        D, layD.h, &it_b->second.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
                         ctx.stream);
                     if (st == CUBLAS_STATUS_SUCCESS) {
                         executed = true;
@@ -741,12 +867,12 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
             } else if (it_b == ctx.lt_algo_cache.end()) {
                 ctx.lt_algo_cache.emplace(key_bias, LtAlgoCacheEntry{});
             }
-            cublasLtMatmulDescDestroy(desc_b);
         }
     }
 
     if (!executed) {
-        cublasLtMatmulDesc_t desc = make_desc();
+        ScopedLtDesc desc;
+        init_desc(desc);
         LtAlgoCacheKey key{0,
                            CUDA_R_16BF,
                            CUDA_R_16BF,
@@ -760,23 +886,26 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
                            eff_ldc,
                            ldd,
                            batch_count,
-                           0};
+                           0,
+                           has_beta};
         auto it = ctx.lt_algo_cache.find(key);
         if (it == ctx.lt_algo_cache.end()) {
-            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc, layA, layB, layC, layD);
+            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc.h, layA.h, layB.h, layC,
+                                                           layD.h, m, n, k, batch_count, alpha, A,
+                                                           B, beta, c_ptr, D);
             it = ctx.lt_algo_cache.emplace(key, ne).first;
         }
         LtAlgoCacheEntry& entry = it->second;
 
         if (entry.valid) {
-            cublasStatus_t st = cublasLtMatmul(ctx.cublas_lt, desc, &alpha, A, layA, B, layB, &beta,
-                                               c_ptr, layC, D, layD, &entry.algo, ctx.lt_workspace,
-                                               ctx.lt_workspace_bytes, ctx.stream);
+            cublasStatus_t st = cublasLtMatmul(ctx.cublas_lt, desc.h, &alpha, A, layA.h, B, layB.h,
+                                               &beta, c_ptr, layC, D, layD.h, &entry.algo,
+                                               ctx.lt_workspace, ctx.lt_workspace_bytes,
+                                               ctx.stream);
             if (st == CUBLAS_STATUS_SUCCESS) {
                 executed = true;
             }
         }
-        cublasLtMatmulDescDestroy(desc);
 
         if (!executed) {
             if (batch_count == 1 && c_ptr == D) {
@@ -786,11 +915,26 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
                                                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             } else {
                 if (c_ptr != D && beta != 0.0f) {
-                    UDIT_CUDA_CHECK(cudaMemcpyAsync(
-                        D, c_ptr,
-                        static_cast<size_t>(batch_count) * static_cast<size_t>(n) * ldd *
-                            sizeof(bf16),
-                        cudaMemcpyDeviceToDevice, ctx.stream));
+                    const size_t col_bytes = static_cast<size_t>(m) * sizeof(bf16);
+                    if (eff_ldc == ldd &&
+                        (batch_count == 1 ||
+                         (eff_strideC == strideD &&
+                          strideD == static_cast<long long>(n) * static_cast<long long>(ldd)))) {
+                        UDIT_CUDA_CHECK(cudaMemcpyAsync(
+                            D, c_ptr,
+                            static_cast<size_t>(batch_count) * static_cast<size_t>(n) * ldd *
+                                sizeof(bf16),
+                            cudaMemcpyDeviceToDevice, ctx.stream));
+                    } else {
+                        for (int b_i = 0; b_i < batch_count; ++b_i) {
+                            const bf16* src_b = c_ptr + static_cast<long long>(b_i) * eff_strideC;
+                            bf16* dst_b = D + static_cast<long long>(b_i) * strideD;
+                            UDIT_CUDA_CHECK(cudaMemcpy2DAsync(
+                                dst_b, static_cast<size_t>(ldd) * sizeof(bf16), src_b,
+                                static_cast<size_t>(eff_ldc) * sizeof(bf16), col_bytes,
+                                static_cast<size_t>(n), cudaMemcpyDeviceToDevice, ctx.stream));
+                        }
+                    }
                 }
                 UDIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
                     ctx.cublas, opA, opB, m, n, k, &alpha, A, CUDA_R_16BF, lda, strideA, B,
@@ -799,11 +943,6 @@ void cublaslt_bf16_matmul_ex(CudaContext& ctx, cublasOperation_t opA, cublasOper
             }
         }
     }
-
-    if (separate_layC) cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatrixLayoutDestroy(layD);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layA);
 }
 
 void cublaslt_bf16_matmul(CudaContext& ctx, cublasOperation_t opA, cublasOperation_t opB, int m,
@@ -821,30 +960,29 @@ bool cublaslt_fp8_tn_matmul(CudaContext& ctx, cudaDataType_t typeA, cudaDataType
                             bool* bias_applied_out = nullptr) {
     if (bias_applied_out) *bias_applied_out = false;
 
-    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    ScopedLtLayout layA, layB, layC;
     cublasOperation_t opA = CUBLAS_OP_T;
     cublasOperation_t opB = CUBLAS_OP_N;
 
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA, typeA, k, m, lda));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB, typeB, k, n, ldb));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, m, n, ldd));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA.h, typeA, k, m, lda));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB.h, typeB, k, n, ldb));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC.h, CUDA_R_16BF, m, n, ldd));
 
-    auto make_desc = [&]() {
-        cublasLtMatmulDesc_t d = nullptr;
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    auto init_desc = [&](ScopedLtDesc& d) {
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d.h, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                                                          &scaleA, sizeof(scaleA)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                                                          &scaleB, sizeof(scaleB)));
-        return d;
     };
 
     float alpha = 1.0f;
     float beta = accumulate_D ? 1.0f : 0.0f;
+    const int has_beta = accumulate_D ? 1 : 0;
     bool ok = false;
 
     if (bias_opt != nullptr && is_aligned_bytes(bias_opt, 16)) {
@@ -861,21 +999,24 @@ bool cublaslt_fp8_tn_matmul(CudaContext& ctx, cudaDataType_t typeA, cudaDataType
                                 ldd,
                                 ldd,
                                 1,
-                                1};
+                                1,
+                                has_beta};
         auto it_b = ctx.lt_algo_cache.find(key_bias);
         bool skip_bias = (it_b != ctx.lt_algo_cache.end() && !it_b->second.valid);
         if (!skip_bias) {
-            cublasLtMatmulDesc_t desc_b = make_desc();
-            if (attach_bf16_bias_epilogue(desc_b, bias_opt)) {
+            ScopedLtDesc desc_b;
+            init_desc(desc_b);
+            if (attach_bf16_bias_epilogue(desc_b.h, bias_opt)) {
                 if (it_b == ctx.lt_algo_cache.end()) {
-                    LtAlgoCacheEntry ne =
-                        query_cublaslt_heuristic(ctx, desc_b, layA, layB, layC, layC);
+                    LtAlgoCacheEntry ne = query_cublaslt_heuristic(
+                        ctx, desc_b.h, layA.h, layB.h, layC.h, layC.h, m, n, k, 1, alpha, A_fp8,
+                        B_fp8, beta, D_bf16, D_bf16);
                     it_b = ctx.lt_algo_cache.emplace(key_bias, ne).first;
                 }
                 if (it_b->second.valid) {
                     cublasStatus_t exec_st = cublasLtMatmul(
-                        ctx.cublas_lt, desc_b, &alpha, A_fp8, layA, B_fp8, layB, &beta, D_bf16,
-                        layC, D_bf16, layC, &it_b->second.algo, ctx.lt_workspace,
+                        ctx.cublas_lt, desc_b.h, &alpha, A_fp8, layA.h, B_fp8, layB.h, &beta,
+                        D_bf16, layC.h, D_bf16, layC.h, &it_b->second.algo, ctx.lt_workspace,
                         ctx.lt_workspace_bytes, ctx.stream);
                     if (exec_st == CUBLAS_STATUS_SUCCESS) {
                         ok = true;
@@ -887,12 +1028,12 @@ bool cublaslt_fp8_tn_matmul(CudaContext& ctx, cudaDataType_t typeA, cudaDataType
             } else if (it_b == ctx.lt_algo_cache.end()) {
                 ctx.lt_algo_cache.emplace(key_bias, LtAlgoCacheEntry{});
             }
-            cublasLtMatmulDescDestroy(desc_b);
         }
     }
 
     if (!ok) {
-        cublasLtMatmulDesc_t desc = make_desc();
+        ScopedLtDesc desc;
+        init_desc(desc);
         LtAlgoCacheKey key{1,
                            static_cast<int>(typeA),
                            static_cast<int>(typeB),
@@ -906,25 +1047,24 @@ bool cublaslt_fp8_tn_matmul(CudaContext& ctx, cudaDataType_t typeA, cudaDataType
                            ldd,
                            ldd,
                            1,
-                           0};
+                           0,
+                           has_beta};
         auto it = ctx.lt_algo_cache.find(key);
         if (it == ctx.lt_algo_cache.end()) {
-            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc, layA, layB, layC, layC);
+            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc.h, layA.h, layB.h, layC.h,
+                                                           layC.h, m, n, k, 1, alpha, A_fp8, B_fp8,
+                                                           beta, D_bf16, D_bf16);
             it = ctx.lt_algo_cache.emplace(key, ne).first;
         }
         LtAlgoCacheEntry& entry = it->second;
         if (entry.valid) {
             cublasStatus_t exec_st = cublasLtMatmul(
-                ctx.cublas_lt, desc, &alpha, A_fp8, layA, B_fp8, layB, &beta, D_bf16, layC, D_bf16,
-                layC, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes, ctx.stream);
+                ctx.cublas_lt, desc.h, &alpha, A_fp8, layA.h, B_fp8, layB.h, &beta, D_bf16, layC.h,
+                D_bf16, layC.h, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes, ctx.stream);
             ok = (exec_st == CUBLAS_STATUS_SUCCESS);
         }
-        cublasLtMatmulDescDestroy(desc);
     }
 
-    cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layA);
     return ok;
 }
 
@@ -935,31 +1075,29 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
                                  bool* bias_applied_out = nullptr) {
     if (bias_applied_out) *bias_applied_out = false;
 
-    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    ScopedLtLayout layA, layB, layC;
     cublasOperation_t opA = CUBLAS_OP_T;
     cublasOperation_t opB = CUBLAS_OP_N;
     cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
 
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, k, m, lda));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, k, n, ldb));
-    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, m, n, ldd));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layA.h, CUDA_R_8F_E4M3, k, m, lda));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layB.h, CUDA_R_8F_E4M3, k, n, ldb));
+    UDIT_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layC.h, CUDA_R_16BF, m, n, ldd));
 
-    auto make_desc = [&]() {
-        cublasLtMatmulDesc_t d = nullptr;
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    auto init_desc = [&](ScopedLtDesc& d) {
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescCreate(&d.h, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)));
         UDIT_CUBLAS_CHECK(
-            cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+            cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
                                                          &scale_mode, sizeof(scale_mode)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
                                                          &scale_mode, sizeof(scale_mode)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                                                          &sfA, sizeof(sfA)));
-        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+        UDIT_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(d.h, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                                                          &sfB, sizeof(sfB)));
-        return d;
     };
 
     float alpha = 1.0f;
@@ -967,6 +1105,7 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
     bool ok = false;
 
     // Attempt fused bias epilogue when requested (beta == 0 path in gemm_linear_fwd)
+    const int has_beta = (beta != 0.0f) ? 1 : 0;
     if (bias_opt != nullptr && beta == 0.0f && is_aligned_bytes(bias_opt, 16)) {
         LtAlgoCacheKey key_bias{2,
                                 CUDA_R_8F_E4M3,
@@ -981,21 +1120,24 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
                                 ldd,
                                 ldd,
                                 1,
-                                1};
+                                1,
+                                has_beta};
         auto it_b = ctx.lt_algo_cache.find(key_bias);
         bool skip_bias = (it_b != ctx.lt_algo_cache.end() && !it_b->second.valid);
         if (!skip_bias) {
-            cublasLtMatmulDesc_t desc_b = make_desc();
-            if (attach_bf16_bias_epilogue(desc_b, bias_opt)) {
+            ScopedLtDesc desc_b;
+            init_desc(desc_b);
+            if (attach_bf16_bias_epilogue(desc_b.h, bias_opt)) {
                 if (it_b == ctx.lt_algo_cache.end()) {
-                    LtAlgoCacheEntry ne =
-                        query_cublaslt_heuristic(ctx, desc_b, layA, layB, layC, layC);
+                    LtAlgoCacheEntry ne = query_cublaslt_heuristic(
+                        ctx, desc_b.h, layA.h, layB.h, layC.h, layC.h, m, n, k, 1, alpha, A_fp8,
+                        B_fp8, beta, D_bf16, D_bf16);
                     it_b = ctx.lt_algo_cache.emplace(key_bias, ne).first;
                 }
                 if (it_b->second.valid) {
                     cublasStatus_t exec_st = cublasLtMatmul(
-                        ctx.cublas_lt, desc_b, &alpha, A_fp8, layA, B_fp8, layB, &beta, c_ptr,
-                        layC, D_bf16, layC, &it_b->second.algo, ctx.lt_workspace,
+                        ctx.cublas_lt, desc_b.h, &alpha, A_fp8, layA.h, B_fp8, layB.h, &beta, c_ptr,
+                        layC.h, D_bf16, layC.h, &it_b->second.algo, ctx.lt_workspace,
                         ctx.lt_workspace_bytes, ctx.stream);
                     if (exec_st == CUBLAS_STATUS_SUCCESS) {
                         ok = true;
@@ -1007,12 +1149,12 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
             } else if (it_b == ctx.lt_algo_cache.end()) {
                 ctx.lt_algo_cache.emplace(key_bias, LtAlgoCacheEntry{});
             }
-            cublasLtMatmulDescDestroy(desc_b);
         }
     }
 
     if (!ok) {
-        cublasLtMatmulDesc_t desc = make_desc();
+        ScopedLtDesc desc;
+        init_desc(desc);
         LtAlgoCacheKey key{2,
                            CUDA_R_8F_E4M3,
                            CUDA_R_8F_E4M3,
@@ -1026,10 +1168,13 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
                            ldd,
                            ldd,
                            1,
-                           0};
+                           0,
+                           has_beta};
         auto it = ctx.lt_algo_cache.find(key);
         if (it == ctx.lt_algo_cache.end()) {
-            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc, layA, layB, layC, layC);
+            LtAlgoCacheEntry ne = query_cublaslt_heuristic(ctx, desc.h, layA.h, layB.h, layC.h,
+                                                           layC.h, m, n, k, 1, alpha, A_fp8, B_fp8,
+                                                           beta, D_bf16, D_bf16);
             it = ctx.lt_algo_cache.emplace(key, ne).first;
         }
         LtAlgoCacheEntry& entry = it->second;
@@ -1037,8 +1182,8 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
         if (entry.valid) {
             if (beta == 0.0f || entry.beta_supported) {
                 cublasStatus_t exec_st = cublasLtMatmul(
-                    ctx.cublas_lt, desc, &alpha, A_fp8, layA, B_fp8, layB, &beta, c_ptr, layC,
-                    D_bf16, layC, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
+                    ctx.cublas_lt, desc.h, &alpha, A_fp8, layA.h, B_fp8, layB.h, &beta, c_ptr,
+                    layC.h, D_bf16, layC.h, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
                     ctx.stream);
                 if (exec_st == CUBLAS_STATUS_SUCCESS) {
                     ok = true;
@@ -1050,8 +1195,8 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
             if (!ok && beta != 0.0f && !entry.beta_supported && c_ptr != D_bf16) {
                 float zero = 0.0f;
                 cublasStatus_t exec_st = cublasLtMatmul(
-                    ctx.cublas_lt, desc, &alpha, A_fp8, layA, B_fp8, layB, &zero, D_bf16, layC,
-                    D_bf16, layC, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
+                    ctx.cublas_lt, desc.h, &alpha, A_fp8, layA.h, B_fp8, layB.h, &zero, D_bf16,
+                    layC.h, D_bf16, layC.h, &entry.algo, ctx.lt_workspace, ctx.lt_workspace_bytes,
                     ctx.stream);
                 if (exec_st == CUBLAS_STATUS_SUCCESS) {
                     launch_axpy_bf16(ctx, D_bf16, c_ptr, beta, static_cast<size_t>(m) * n);
@@ -1059,12 +1204,8 @@ bool cublaslt_mxfp8_tn_matmul_ex(CudaContext& ctx, int m, int n, int k, const vo
                 }
             }
         }
-        cublasLtMatmulDescDestroy(desc);
     }
 
-    cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layA);
     return ok;
 }
 
@@ -1089,6 +1230,7 @@ inline void launch_quantize_mxfp8_swizzled(CudaContext& ctx, const bf16* src, fp
         quantize_mxfp8_swizzled_kernel<false>
             <<<grid, blk, 0, ctx.stream>>>(src, dst, sf_dst, rows, K);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void compute_amax_bf16(CudaContext& ctx, const bf16* src, size_t n, float* amax_slot,
@@ -1106,6 +1248,7 @@ void compute_amax_bf16(CudaContext& ctx, const bf16* src, size_t n, float* amax_
         if (blocks < 1) blocks = 1;
         reduce_amax_bf16_kernel<false><<<blocks, 256, 0, ctx.stream>>>(src, n, amax_slot);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename Fp8T>
@@ -1123,6 +1266,7 @@ void quantize_tensor_from_amax(CudaContext& ctx, const bf16* src, Fp8T* dst, siz
         quantize_bf16_to_fp8_kernel<Fp8T, false><<<q_blocks, 256, 0, ctx.stream>>>(
             src, dst, n, amax_slot, scale_slot, fp8_max, next_amax_zero);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename Fp8T>
@@ -1147,6 +1291,69 @@ void transpose_quantize_from_amax(CudaContext& ctx, const bf16* src, Fp8T* dst, 
         transpose_quantize_bf16_to_fp8_kernel<Fp8T, false>
             <<<grid, block, 0, ctx.stream>>>(src, dst, R, C, amax_slot, scale_slot, fp8_max);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
+}
+
+const Mxfp8CachedWeight& get_or_cache_mxfp8_weight(CudaContext& ctx, const bf16* W, int N, int K) {
+    auto it = ctx.mxfp8_weight_cache.find(W);
+    if (it != ctx.mxfp8_weight_cache.end() && it->second.N == N && it->second.K == K) {
+        return it->second;
+    }
+    if (it != ctx.mxfp8_weight_cache.end()) {
+        if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
+        if (it->second.sf_w) cudaFreeAsync(it->second.sf_w, ctx.stream);
+        ctx.mxfp8_weight_cache.erase(it);
+        ++ctx.alloc_epoch;
+    }
+    size_t bytes_w = static_cast<size_t>(N) * K;
+    size_t sf_w_bytes = mxfp8_sf_swizzle_bytes(N, K);
+    Mxfp8CachedWeight cw{};
+    cw.N = N;
+    cw.K = K;
+    try {
+        UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
+                                        ctx.stream));
+        UDIT_CUDA_CHECK(cudaMallocAsync(&cw.sf_w, ((sf_w_bytes + 255ULL) / 256ULL) * 256ULL,
+                                        ctx.stream));
+        launch_quantize_mxfp8_swizzled(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8), cw.sf_w, N,
+                                       K);
+    } catch (...) {
+        if (cw.sf_w) cudaFreeAsync(cw.sf_w, ctx.stream);
+        if (cw.w_fp8) cudaFreeAsync(cw.w_fp8, ctx.stream);
+        throw;
+    }
+    ++ctx.alloc_epoch;
+    return ctx.mxfp8_weight_cache.emplace(W, cw).first->second;
+}
+
+const Fp8CachedWeight& get_or_cache_fp8_weight(CudaContext& ctx, const bf16* W, int N, int K) {
+    auto it = ctx.fp8_weight_cache.find(W);
+    if (it != ctx.fp8_weight_cache.end() && it->second.N == N && it->second.K == K) {
+        return it->second;
+    }
+    if (it != ctx.fp8_weight_cache.end()) {
+        if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
+        if (it->second.scale_w) cudaFreeAsync(it->second.scale_w, ctx.stream);
+        ctx.fp8_weight_cache.erase(it);
+        ++ctx.alloc_epoch;
+    }
+    size_t bytes_w = static_cast<size_t>(N) * K;
+    Fp8CachedWeight cw{};
+    cw.N = N;
+    cw.K = K;
+    try {
+        UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
+                                        ctx.stream));
+        UDIT_CUDA_CHECK(cudaMallocAsync(&cw.scale_w, sizeof(float), ctx.stream));
+        quantize_tensor_dynamic<fp8_e4m3>(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8), bytes_w,
+                                          ctx.scalar_scales + 0, cw.scale_w, 448.0f);
+    } catch (...) {
+        if (cw.scale_w) cudaFreeAsync(cw.scale_w, ctx.stream);
+        if (cw.w_fp8) cudaFreeAsync(cw.w_fp8, ctx.stream);
+        throw;
+    }
+    ++ctx.alloc_epoch;
+    return ctx.fp8_weight_cache.emplace(W, cw).first->second;
 }
 
 template <typename Fp8T>
@@ -1231,6 +1438,7 @@ __global__ void mxfp8_sm120f_ptx_gemm_kernel(const fp8_e4m3* __restrict__ A,
 
 void gemm_bf16_raw(CudaContext& ctx, bool transA, bool transB, int M, int N, int K, float alpha,
                    const bf16* A, int lda, const bf16* B, int ldb, float beta, bf16* C, int ldc) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     cublasOperation_t op_lt_A = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t op_lt_B = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublaslt_bf16_matmul(ctx, op_lt_A, op_lt_B, N, M, K, alpha, B, ldb, A, lda, beta, C, ldc);
@@ -1241,6 +1449,7 @@ void gemm_bf16_strided_batched(CudaContext& ctx, bool transA, bool transB, int M
                                const bf16* B, int ldb, long long strideB, float beta,
                                const bf16* C, int ldc, long long strideC, bf16* D, int ldd,
                                long long strideD, int batch_count) {
+    if (M <= 0 || N <= 0 || K <= 0 || batch_count <= 0) return;
     cublasOperation_t op_lt_A = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t op_lt_B = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublaslt_bf16_matmul_ex(ctx, op_lt_A, op_lt_B, N, M, K, alpha, B, ldb, strideB, A, lda,
@@ -1249,6 +1458,7 @@ void gemm_bf16_strided_batched(CudaContext& ctx, bool transA, bool transB, int M
 
 bool gemm_mxfp8_tn_raw(CudaContext& ctx, const bf16* A, const bf16* B, const bf16* C_opt, bf16* D,
                        int M, int N, int K, float beta) {
+    if (M <= 0 || N <= 0 || K <= 0) return true;
     if (!ctx.is_blackwell_sm120() || (M % 128 != 0) || (N % 128 != 0) || (K % 128 != 0)) {
         return false;
     }
@@ -1256,8 +1466,8 @@ bool gemm_mxfp8_tn_raw(CudaContext& ctx, const bf16* A, const bf16* B, const bf1
     // Col-major D_col[N, M] = B_col[K, N]^T * A_col[K, M] + beta * C_col[N, M]
     size_t bytes_b = static_cast<size_t>(N) * K;
     size_t bytes_a = static_cast<size_t>(M) * K;
-    size_t sf_b = static_cast<size_t>(N) * (K >> 5);
-    size_t sf_a = static_cast<size_t>(M) * (K >> 5);
+    size_t sf_b = mxfp8_sf_swizzle_bytes(N, K);
+    size_t sf_a = mxfp8_sf_swizzle_bytes(M, K);
 
     if (A == B && M == N) {
         ctx.ensure_fp8_scratch(bytes_a, 16, sf_a, 16);
@@ -1278,6 +1488,7 @@ bool gemm_mxfp8_tn_raw(CudaContext& ctx, const bf16* A, const bf16* B, const bf1
 
 bool gemm_mxfp8_sym_left_raw(CudaContext& ctx, const bf16* B_sym, const bf16* X, bf16* D, int M,
                              int N, float beta) {
+    if (M <= 0 || N <= 0) return true;
     if (!ctx.is_blackwell_sm120() || (M % 128 != 0) || (N % 128 != 0)) {
         return false;
     }
@@ -1286,8 +1497,8 @@ bool gemm_mxfp8_sym_left_raw(CudaContext& ctx, const bf16* B_sym, const bf16* X,
     // where X_t is row-major [N, M] (transpose of X[M, N]) and B_sym == B_sym^T.
     size_t bytes_xt = static_cast<size_t>(N) * M;
     size_t bytes_b = static_cast<size_t>(M) * M;
-    size_t sf_xt = static_cast<size_t>(N) * (M >> 5);
-    size_t sf_b = static_cast<size_t>(M) * (M >> 5);
+    size_t sf_xt = mxfp8_sf_swizzle_bytes(N, M);
+    size_t sf_b = mxfp8_sf_swizzle_bytes(M, M);
     ctx.ensure_fp8_scratch(bytes_xt, bytes_b, sf_xt, sf_b);
 
     auto* xt_fp8 = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_a);
@@ -1296,6 +1507,7 @@ bool gemm_mxfp8_sym_left_raw(CudaContext& ctx, const bf16* B_sym, const bf16* X,
     dim3 grid(static_cast<unsigned>(N / 32), static_cast<unsigned>(M / 32));
     transpose_quantize_mxfp8_swizzled_kernel<<<grid, 256, 0, ctx.stream>>>(X, xt_fp8, ctx.sf_buf_a,
                                                                            M, N);
+    UDIT_CUDA_CHECK(cudaGetLastError());
     launch_quantize_mxfp8_swizzled(ctx, B_sym, b_fp8, ctx.sf_buf_b, M, M);
 
     return cublaslt_mxfp8_tn_matmul_ex(ctx, N, M, M, xt_fp8, M, b_fp8, M, ctx.sf_buf_a,
@@ -1304,6 +1516,7 @@ bool gemm_mxfp8_sym_left_raw(CudaContext& ctx, const bf16* B_sym, const bf16* X,
 
 void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16* bias_opt,
                      bf16* Y, int M, int N, int K, PrecisionMode mode, int weight_cache_override) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     bool use_cache =
         (weight_cache_override >= 0) ? (weight_cache_override != 0) : ctx.enable_weight_cache;
     bool done = false;
@@ -1314,34 +1527,16 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
         (N % 128 == 0) && (K % 128 == 0)) {
         size_t bytes_w = static_cast<size_t>(N) * K;
         size_t bytes_x = static_cast<size_t>(M) * K;
-        size_t sf_w_bytes = static_cast<size_t>(N) * (K >> 5);
-        size_t sf_x_bytes = static_cast<size_t>(M) * (K >> 5);
+        size_t sf_w_bytes = mxfp8_sf_swizzle_bytes(N, K);
+        size_t sf_x_bytes = mxfp8_sf_swizzle_bytes(M, K);
 
         const fp8_e4m3* w_fp8 = nullptr;
         const uint8_t* sf_w = nullptr;
 
         if (use_cache) {
-            auto it = ctx.mxfp8_weight_cache.find(W);
-            if (it == ctx.mxfp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
-                if (it != ctx.mxfp8_weight_cache.end()) {
-                    if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
-                    if (it->second.sf_w) cudaFreeAsync(it->second.sf_w, ctx.stream);
-                }
-                Mxfp8CachedWeight cw{};
-                cw.N = N;
-                cw.K = K;
-                UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
-                                                ctx.stream));
-                UDIT_CUDA_CHECK(cudaMallocAsync(&cw.sf_w, ((sf_w_bytes + 255ULL) / 256ULL) * 256ULL,
-                                                ctx.stream));
-                launch_quantize_mxfp8_swizzled(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8),
-                                               cw.sf_w, N, K);
-                ctx.mxfp8_weight_cache[W] = cw;
-                ++ctx.alloc_epoch;
-                it = ctx.mxfp8_weight_cache.find(W);
-            }
-            w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
-            sf_w = it->second.sf_w;
+            const auto& cw = get_or_cache_mxfp8_weight(ctx, W, N, K);
+            w_fp8 = reinterpret_cast<const fp8_e4m3*>(cw.w_fp8);
+            sf_w = cw.sf_w;
             ctx.ensure_fp8_scratch(16, bytes_x, 16, sf_x_bytes);
         } else {
             ctx.ensure_fp8_scratch(bytes_w, bytes_x, sf_w_bytes, sf_x_bytes);
@@ -1368,27 +1563,9 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
         const float* scale_w = nullptr;
 
         if (use_cache) {
-            auto it = ctx.fp8_weight_cache.find(W);
-            if (it == ctx.fp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
-                if (it != ctx.fp8_weight_cache.end()) {
-                    if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
-                    if (it->second.scale_w) cudaFreeAsync(it->second.scale_w, ctx.stream);
-                }
-                Fp8CachedWeight cw{};
-                cw.N = N;
-                cw.K = K;
-                UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
-                                                ctx.stream));
-                UDIT_CUDA_CHECK(cudaMallocAsync(&cw.scale_w, sizeof(float), ctx.stream));
-                quantize_tensor_dynamic<fp8_e4m3>(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8),
-                                                  bytes_w, ctx.scalar_scales + 0, cw.scale_w,
-                                                  448.0f);
-                ctx.fp8_weight_cache[W] = cw;
-                ++ctx.alloc_epoch;
-                it = ctx.fp8_weight_cache.find(W);
-            }
-            w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
-            scale_w = it->second.scale_w;
+            const auto& cw = get_or_cache_fp8_weight(ctx, W, N, K);
+            w_fp8 = reinterpret_cast<const fp8_e4m3*>(cw.w_fp8);
+            scale_w = cw.scale_w;
             ctx.ensure_fp8_scratch(16, bytes_x);
         } else {
             ctx.ensure_fp8_scratch(bytes_w, bytes_x);
@@ -1428,36 +1605,19 @@ void gemm_linear_fwd(CudaContext& ctx, const bf16* X, const bf16* W, const bf16*
 void gemm_linear_fwd_mxfp8_prequant(CudaContext& ctx, const fp8_e4m3* X_fp8, const uint8_t* sf_X,
                                     const bf16* W, const bf16* bias_opt, bf16* Y, int M, int N,
                                     int K, int weight_cache_override) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     bool use_cache =
         (weight_cache_override >= 0) ? (weight_cache_override != 0) : ctx.enable_weight_cache;
     size_t bytes_w = static_cast<size_t>(N) * K;
-    size_t sf_w_bytes = static_cast<size_t>(N) * (K >> 5);
+    size_t sf_w_bytes = mxfp8_sf_swizzle_bytes(N, K);
 
     const fp8_e4m3* w_fp8 = nullptr;
     const uint8_t* sf_w = nullptr;
 
     if (use_cache) {
-        auto it = ctx.mxfp8_weight_cache.find(W);
-        if (it == ctx.mxfp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
-            if (it != ctx.mxfp8_weight_cache.end()) {
-                if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
-                if (it->second.sf_w) cudaFreeAsync(it->second.sf_w, ctx.stream);
-            }
-            Mxfp8CachedWeight cw{};
-            cw.N = N;
-            cw.K = K;
-            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
-                                            ctx.stream));
-            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.sf_w, ((sf_w_bytes + 255ULL) / 256ULL) * 256ULL,
-                                            ctx.stream));
-            launch_quantize_mxfp8_swizzled(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8), cw.sf_w,
-                                           N, K);
-            ctx.mxfp8_weight_cache[W] = cw;
-            ++ctx.alloc_epoch;
-            it = ctx.mxfp8_weight_cache.find(W);
-        }
-        w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
-        sf_w = it->second.sf_w;
+        const auto& cw = get_or_cache_mxfp8_weight(ctx, W, N, K);
+        w_fp8 = reinterpret_cast<const fp8_e4m3*>(cw.w_fp8);
+        sf_w = cw.sf_w;
     } else {
         ctx.ensure_fp8_scratch(bytes_w, 16, sf_w_bytes, 16);
         auto* w_tmp = reinterpret_cast<fp8_e4m3*>(ctx.fp8_buf_a);
@@ -1480,6 +1640,7 @@ void gemm_linear_fwd_mxfp8_prequant(CudaContext& ctx, const fp8_e4m3* X_fp8, con
 void gemm_linear_fwd_fp8_with_amax(CudaContext& ctx, const bf16* X, const float* amax_x_slot,
                                    float* next_amax_zero_opt, const bf16* W, const bf16* bias_opt,
                                    bf16* Y, int M, int N, int K, int weight_cache_override) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     bool use_cache =
         (weight_cache_override >= 0) ? (weight_cache_override != 0) : ctx.enable_weight_cache;
     size_t bytes_w = static_cast<size_t>(N) * K;
@@ -1489,26 +1650,9 @@ void gemm_linear_fwd_fp8_with_amax(CudaContext& ctx, const bf16* X, const float*
     const float* scale_w = nullptr;
 
     if (use_cache) {
-        auto it = ctx.fp8_weight_cache.find(W);
-        if (it == ctx.fp8_weight_cache.end() || it->second.N != N || it->second.K != K) {
-            if (it != ctx.fp8_weight_cache.end()) {
-                if (it->second.w_fp8) cudaFreeAsync(it->second.w_fp8, ctx.stream);
-                if (it->second.scale_w) cudaFreeAsync(it->second.scale_w, ctx.stream);
-            }
-            Fp8CachedWeight cw{};
-            cw.N = N;
-            cw.K = K;
-            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.w_fp8, ((bytes_w + 255ULL) / 256ULL) * 256ULL,
-                                            ctx.stream));
-            UDIT_CUDA_CHECK(cudaMallocAsync(&cw.scale_w, sizeof(float), ctx.stream));
-            quantize_tensor_dynamic<fp8_e4m3>(ctx, W, reinterpret_cast<fp8_e4m3*>(cw.w_fp8),
-                                              bytes_w, ctx.scalar_scales + 0, cw.scale_w, 448.0f);
-            ctx.fp8_weight_cache[W] = cw;
-            ++ctx.alloc_epoch;
-            it = ctx.fp8_weight_cache.find(W);
-        }
-        w_fp8 = reinterpret_cast<const fp8_e4m3*>(it->second.w_fp8);
-        scale_w = it->second.scale_w;
+        const auto& cw = get_or_cache_fp8_weight(ctx, W, N, K);
+        w_fp8 = reinterpret_cast<const fp8_e4m3*>(cw.w_fp8);
+        scale_w = cw.scale_w;
         ctx.ensure_fp8_scratch(16, bytes_x);
     } else {
         ctx.ensure_fp8_scratch(bytes_w, bytes_x);
@@ -1540,6 +1684,7 @@ void gemm_linear_fwd_fp8_with_amax(CudaContext& ctx, const bf16* X, const float*
 void gemm_linear_bwd(CudaContext& ctx, const bf16* dY, const bf16* X, const bf16* W, bf16* dX,
                      bf16* dW, bf16* dbias_opt, int M, int N, int K, PrecisionMode mode,
                      bool accumulate_dW, bool accumulate_dX) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     bool use_fp8 = (mode == PrecisionMode::FP8_DYNAMIC || mode == PrecisionMode::MXFP8_SM120F);
     bool aligned_fp8 = use_fp8 && (M % 16 == 0) && (N % 16 == 0) && (K % 16 == 0);
     bool dy_amax_ready = false;
@@ -1608,8 +1753,10 @@ void gemm_linear_bwd(CudaContext& ctx, const bf16* dY, const bf16* X, const bf16
 
 void mxfp8_sm120f_ptx_gemm_f32(CudaContext& ctx, const bf16* A_bf16, const bf16* B_bf16,
                                float* D_f32, int M, int N, int K) {
-    if ((M % 16 != 0) || (N % 8 != 0) || (K % 32 != 0)) {
-        throw std::invalid_argument("mxfp8_sm120f_ptx_gemm_f32 requires M%16==0, N%8==0, K%32==0");
+    if (M == 0 || N == 0 || K == 0) return;
+    if (M < 0 || N < 0 || K < 0 || (M % 16 != 0) || (N % 8 != 0) || (K % 32 != 0)) {
+        throw std::invalid_argument(
+            "mxfp8_sm120f_ptx_gemm_f32 requires non-negative M%16==0, N%8==0, K%32==0");
     }
     size_t bytes_a = static_cast<size_t>(M) * K;
     size_t bytes_b = static_cast<size_t>(N) * K;

@@ -488,6 +488,10 @@ __global__ void compute_grad_clip_scale_kernel(const float* __restrict__ d_norm_
                                                float inv_accum_scale,
                                                float* __restrict__ d_grad_scale_out) {
     float nsq = *d_norm_sq;
+    if (!isfinite(nsq)) {
+        *d_grad_scale_out = 0.0f;
+        return;
+    }
     float norm = sqrtf(nsq < 0.0f ? 0.0f : nsq) * inv_accum_scale;
     float clip = (max_norm > 0.0f && norm > max_norm) ? (max_norm / (norm + 1e-6f)) : 1.0f;
     *d_grad_scale_out = clip * inv_accum_scale;
@@ -1370,6 +1374,7 @@ void muon_ns5_batched_group_impl(CudaContext& ctx, const MuonSliceDesc* host_sli
             muon_batched_apply_copy_kernel<<<grid_cp, 256, 0, ctx.stream>>>(
                 d_slices, x_cur, slice_elems, lr, aspect_scale);
         }
+        UDIT_CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -1389,6 +1394,7 @@ void sample_shifted_logit_normal_t(CudaContext& ctx, float* t_out, int B, float 
         UDIT_CURAND_CHECK(curandGenerateNormal(ctx.curand_gen, tmp, gen_n, 0.0f, 1.0f));
         shifted_logit_normal_kernel<<<blocks, 256, 0, ctx.stream>>>(tmp, t_out, B, alpha);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void rect_flow_interpolate(CudaContext& ctx, const bf16* x0, const bf16* eps, const float* t,
@@ -1401,6 +1407,7 @@ void rect_flow_interpolate(CudaContext& ctx, const bf16* x0, const bf16* eps, co
     dim3 grid(static_cast<unsigned>(blk_x), static_cast<unsigned>(blk_y));
     rect_flow_interpolate_kernel<<<grid, 256, 0, ctx.stream>>>(x0, eps, t, x_t, v_target, B,
                                                                elems_per_sample);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void mse_loss_fwd_bwd_async(CudaContext& ctx, const bf16* pred, const bf16* target, bf16* dpred,
@@ -1420,6 +1427,7 @@ void mse_loss_fwd_bwd_async(CudaContext& ctx, const bf16* pred, const bf16* targ
         mse_loss_fwd_bwd_kernel<true, false>
             <<<blocks, 256, 0, ctx.stream>>>(pred, target, dpred, n, weight, d_loss_out);
     }
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 float mse_loss_fwd_bwd(CudaContext& ctx, const bf16* pred, const bf16* target, bf16* dpred,
@@ -1440,6 +1448,7 @@ void cosine_repa_loss_fwd_bwd_async(CudaContext& ctx, const bf16* pred, const bf
     if (num_tokens <= 0 || D <= 0) return;
     cosine_token_loss_fwd_bwd_kernel<<<num_tokens, 256, 0, ctx.stream>>>(
         pred, target, dpred, num_tokens, D, weight, 1.0f, d_loss_out);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 float cosine_repa_loss_fwd_bwd(CudaContext& ctx, const bf16* pred, const bf16* target, bf16* dpred,
@@ -1460,6 +1469,7 @@ void feature_distill_loss_fwd_bwd_async(CudaContext& ctx, const bf16* pred, cons
     if (num_tokens <= 0 || D <= 0) return;
     cosine_token_loss_fwd_bwd_kernel<<<num_tokens, 256, 0, ctx.stream>>>(
         pred, target, dpred, num_tokens, D, weight, 3.0f, d_loss_out);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 float feature_distill_loss_fwd_bwd(CudaContext& ctx, const bf16* pred, const bf16* target,
@@ -1486,6 +1496,7 @@ void dmd2_velocity_surrogate_bwd_async(CudaContext& ctx, const bf16* v_real_cfg,
     dim3 grid(static_cast<unsigned>(blk_x), static_cast<unsigned>(blk_y));
     dmd2_velocity_surrogate_kernel<<<grid, 256, 0, ctx.stream>>>(
         v_real_cfg, v_fake, t_dmd, dx0_hat, B, elems_per_sample, weight, d_loss_out);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 float dmd2_velocity_surrogate_bwd(CudaContext& ctx, const bf16* v_real_cfg, const bf16* v_fake,
@@ -1507,6 +1518,7 @@ void euler_rf_step(CudaContext& ctx, bf16* x_t, const bf16* v_pred, float dt, si
     int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 65535ULL));
     if (blocks < 1) blocks = 1;
     euler_rf_step_kernel<<<blocks, 256, 0, ctx.stream>>>(x_t, v_pred, dt, n);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void cfg_combine_velocity(CudaContext& ctx, const bf16* v_uncond, const bf16* v_cond, bf16* v_out,
@@ -1516,17 +1528,20 @@ void cfg_combine_velocity(CudaContext& ctx, const bf16* v_uncond, const bf16* v_
     int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 65535ULL));
     if (blocks < 1) blocks = 1;
     cfg_combine_kernel<<<blocks, 256, 0, ctx.stream>>>(v_uncond, v_cond, v_out, cfg_scale, n);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void compute_grad_clip_scale_cuda(CudaContext& ctx, const float* d_norm_sq, float max_norm,
                                   float inv_accum_scale, float* d_grad_scale_out) {
     compute_grad_clip_scale_kernel<<<1, 1, 0, ctx.stream>>>(d_norm_sq, max_norm, inv_accum_scale,
                                                             d_grad_scale_out);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void zero_tensors_multi_cuda(CudaContext& ctx, const TensorSpan* d_spans, int num_spans) {
     if (num_spans <= 0) return;
     zero_tensors_multi_kernel<<<kMultiTensorBlocks, 256, 0, ctx.stream>>>(d_spans, num_spans);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void accumulate_grad_norm_sq_cuda(CudaContext& ctx, const bf16* grad, size_t n,
@@ -1536,6 +1551,7 @@ void accumulate_grad_norm_sq_cuda(CudaContext& ctx, const bf16* grad, size_t n,
     int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 512ULL));
     if (blocks < 1) blocks = 1;
     grad_norm_sq_kernel<<<blocks, 256, 0, ctx.stream>>>(grad, n, d_norm_sq_accum);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void accumulate_grad_norm_sq_multi_dev_cuda(CudaContext& ctx, const TensorSpan* d_spans,
@@ -1543,6 +1559,7 @@ void accumulate_grad_norm_sq_multi_dev_cuda(CudaContext& ctx, const TensorSpan* 
     if (num_spans <= 0) return;
     grad_norm_sq_multi_kernel<<<kMultiTensorBlocks, 256, 0, ctx.stream>>>(d_spans, num_spans,
                                                                           d_norm_sq_accum);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void accumulate_grad_norm_sq_multi_cuda(CudaContext& ctx, const TensorSpan* host_spans,
@@ -1580,6 +1597,7 @@ void adamw_step_cuda(CudaContext& ctx, bf16* param_bf16, float* master_f32, cons
     adamw_step_kernel<<<blocks, 256, 0, ctx.stream>>>(
         param_bf16, master_f32, grad_bf16, m_f32, v_f32, n, beta1, 1.0f - beta1, beta2,
         1.0f - beta2, step_size, inv_bc2, decay_mul, eps, grad_scale);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void adamw_step_multi_cuda(CudaContext& ctx, const AdamWParamDesc* d_descs, int num_descs,
@@ -1593,6 +1611,7 @@ void adamw_step_multi_cuda(CudaContext& ctx, const AdamWParamDesc* d_descs, int 
     adamw_step_multi_kernel<<<kMultiTensorBlocks, 256, 0, ctx.stream>>>(
         d_descs, num_descs, lr, beta1, 1.0f - beta1, beta2, 1.0f - beta2, step_size, inv_bc2, eps,
         d_grad_scale);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void muon_ns5_batched_group_cuda(CudaContext& ctx, const MuonSliceDesc* host_slices, int num_slices,
@@ -1631,12 +1650,14 @@ void ema_update_cuda(CudaContext& ctx, bf16* ema_bf16, const bf16* param_bf16, s
     int blocks = static_cast<int>(std::min<size_t>(ceil_div(n_vec, 256ULL), 65535ULL));
     if (blocks < 1) blocks = 1;
     ema_update_kernel<<<blocks, 256, 0, ctx.stream>>>(ema_bf16, param_bf16, n, decay);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void ema_update_multi_dev_cuda(CudaContext& ctx, const TensorSpan* d_spans, int num_spans,
                                float decay) {
     if (num_spans <= 0) return;
     ema_update_multi_kernel<<<kMultiTensorBlocks, 256, 0, ctx.stream>>>(d_spans, num_spans, decay);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 void ema_update_multi_cuda(CudaContext& ctx, const TensorSpan* host_spans, int num_spans,

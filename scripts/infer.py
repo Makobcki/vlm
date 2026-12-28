@@ -17,9 +17,11 @@ except ImportError:
 
 def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     """Convert contiguous float32 array to raw uint16 BF16 (round-to-nearest-even)."""
-    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = f32.view(np.uint32)
     rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
-    return ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+    out = ((u32 + rounding) >> np.uint32(16)).astype(np.uint16)
+    return np.where(np.isnan(f32), np.uint16(0x7FC0), out)
 
 
 def _bf16_u16_to_f32(arr: np.ndarray) -> np.ndarray:
@@ -61,18 +63,27 @@ def main() -> int:
     elif "looped_dit_v11" not in cfg:
         cfg["looped_dit_v11"] = False
 
+    default_res = int(cfg.get("resolution", 1024))
     if args.height is not None:
         cfg["target_height"] = args.height
     elif "target_height" not in cfg:
-        cfg["target_height"] = 1024
+        cfg["target_height"] = default_res
 
     if args.width is not None:
         cfg["target_width"] = args.width
     elif "target_width" not in cfg:
-        cfg["target_width"] = 1024
+        cfg["target_width"] = default_res
 
     height = int(cfg["target_height"])
     width = int(cfg["target_width"])
+    if height <= 0 or height % 32 != 0 or width <= 0 or width % 32 != 0:
+        parser.error(f"height and width must be positive multiples of 32, got {height}x{width}")
+    if args.text_len <= 0:
+        parser.error(f"--text-len must be > 0, got {args.text_len}")
+    if args.nfe <= 0:
+        parser.error(f"--nfe must be > 0, got {args.nfe}")
+    if not np.isfinite(args.shift_alpha) or args.shift_alpha <= 0.0:
+        parser.error(f"--shift-alpha must be finite and > 0, got {args.shift_alpha}")
 
     with UDiTEngine(config=cfg, allocate_train_state=False, allocate_aux_heads=False) as engine:
         if args.checkpoint is not None:

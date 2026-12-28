@@ -180,6 +180,30 @@ void gated_residual_rmsnorm_adaln_mxfp8_fwd(
     int b_slot, bf16* res_out, fp8_e4m3* q_out, uint8_t* sf_out, int B, int T, int D,
     float eps = 1e-6f);
 
+/**
+ * @brief Fused previous-block gated residual + U-Skip injection + RMSNorm + AdaLN-Single:
+ *        z_prev = res_x + alpha_res * res_h (in registers),
+ *        x_out = z_prev + gate * skip (on visual slice if visual_only),
+ *        y_out = rmsnorm_adaln(x_out, ...) with optional tensor amax tracking.
+ */
+void gated_residual_uskip_rmsnorm_adaln_fwd(
+    CudaContext& ctx, const bf16* res_x, const bf16* res_h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* skip, const bf16* gate,
+    const bf16* norm_w, const bf16* norm_global_mod, const bf16* norm_table_mod,
+    int norm_mod_stride, int g_slot, int b_slot, bf16* x_out, bf16* y_out, float* rstd, int B,
+    int L, int N_img, int D, bool visual_only, float eps = 1e-6f, float* out_amax_opt = nullptr);
+
+/**
+ * @brief Fused previous-block gated residual + U-Skip + RMSNorm + AdaLN-Single directly
+ *        outputting MXFP8 E4M3 + 128x4 swizzled UE8M0 scales.
+ */
+void gated_residual_uskip_rmsnorm_adaln_mxfp8_fwd(
+    CudaContext& ctx, const bf16* res_x, const bf16* res_h, const bf16* res_global_mod,
+    const bf16* res_table_mod, int res_mod_stride, int a_slot, const bf16* skip, const bf16* gate,
+    const bf16* norm_w, const bf16* norm_global_mod, const bf16* norm_table_mod,
+    int norm_mod_stride, int g_slot, int b_slot, bf16* x_out, fp8_e4m3* q_out, uint8_t* sf_out,
+    int B, int L, int N_img, int D, bool visual_only, float eps = 1e-6f);
+
 void gated_residual_bwd(CudaContext& ctx, const bf16* dout, const bf16* h, const bf16* global_mod,
                         const bf16* table_mod, int mod_stride, int a_slot, bf16* dx, bf16* dh,
                         bf16* dglobal_mod, bf16* dtable_mod, int B, int T, int D);

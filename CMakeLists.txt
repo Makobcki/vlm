@@ -21,16 +21,12 @@ set(UDIT_CUDA_FLAGS
     -Xcompiler=-fPIC
     -Xcompiler=-Wall
     -Xcompiler=-Wextra
-    -Xcompiler=-Wno-unused-parameter
-    -Xcompiler=-Wno-sign-compare
 )
 
 set(UDIT_CXX_FLAGS
     -fPIC
     -Wall
     -Wextra
-    -Wno-unused-parameter
-    -Wno-sign-compare
 )
 
 set(UDIT_KERNEL_SOURCES

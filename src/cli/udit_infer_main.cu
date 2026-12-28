@@ -34,52 +34,81 @@ void print_help() {
 int main(int argc, char** argv) {
     std::string config_path;
     std::string ckpt_path;
-    std::string prec = "fp8";
+    std::string prec_override;
     int H = 1024, W = 1024, L = 128, nfe = 4;
+    bool height_set = false, width_set = false;
     float shift_alpha = 3.0f;
-    bool looped = false;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_help();
-            return 0;
-        } else if (arg == "--config" && i + 1 < argc) {
-            config_path = argv[++i];
-        } else if (arg == "--checkpoint" && i + 1 < argc) {
-            ckpt_path = argv[++i];
-        } else if (arg == "--height" && i + 1 < argc) {
-            H = std::stoi(argv[++i]);
-        } else if (arg == "--width" && i + 1 < argc) {
-            W = std::stoi(argv[++i]);
-        } else if (arg == "--text-len" && i + 1 < argc) {
-            L = std::stoi(argv[++i]);
-        } else if (arg == "--nfe" && i + 1 < argc) {
-            nfe = std::stoi(argv[++i]);
-        } else if (arg == "--shift-alpha" && i + 1 < argc) {
-            shift_alpha = std::stof(argv[++i]);
-        } else if (arg == "--precision" && i + 1 < argc) {
-            prec = argv[++i];
-        } else if (arg == "--looped") {
-            looped = true;
-        } else {
-            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
-            print_help();
-            return 2;
-        }
-    }
+    bool looped_override = false;
 
     try {
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                print_help();
+                return 0;
+            } else if (arg == "--config" && i + 1 < argc) {
+                config_path = argv[++i];
+            } else if (arg == "--checkpoint" && i + 1 < argc) {
+                ckpt_path = argv[++i];
+            } else if (arg == "--height" && i + 1 < argc) {
+                H = std::stoi(argv[++i]);
+                height_set = true;
+            } else if (arg == "--width" && i + 1 < argc) {
+                W = std::stoi(argv[++i]);
+                width_set = true;
+            } else if (arg == "--text-len" && i + 1 < argc) {
+                L = std::stoi(argv[++i]);
+            } else if (arg == "--nfe" && i + 1 < argc) {
+                nfe = std::stoi(argv[++i]);
+            } else if (arg == "--shift-alpha" && i + 1 < argc) {
+                shift_alpha = std::stof(argv[++i]);
+            } else if (arg == "--precision" && i + 1 < argc) {
+                prec_override = argv[++i];
+            } else if (arg == "--looped") {
+                looped_override = true;
+            } else {
+                std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+                print_help();
+                return 2;
+            }
+        }
+
         udit::UDiTConfig cfg = config_path.empty() ? udit::UDiTConfig::canonical_0_4b()
                                                    : udit::UDiTConfig::from_json_file(config_path);
-        cfg.looped_dit_v11 = looped;
-        if (prec == "bf16") cfg.precision = udit::PrecisionMode::BF16_BASE;
-        else if (prec == "fp8") cfg.precision = udit::PrecisionMode::FP8_DYNAMIC;
-        else if (prec == "mxfp8") cfg.precision = udit::PrecisionMode::MXFP8_SM120F;
-        else {
-            std::cerr << "Invalid --precision value: " << prec << "\n";
+        if (looped_override) cfg.looped_dit_v11 = true;
+        if (!prec_override.empty()) {
+            if (prec_override == "bf16") cfg.precision = udit::PrecisionMode::BF16_BASE;
+            else if (prec_override == "fp8") cfg.precision = udit::PrecisionMode::FP8_DYNAMIC;
+            else if (prec_override == "mxfp8") cfg.precision = udit::PrecisionMode::MXFP8_SM120F;
+            else {
+                std::cerr << "Invalid --precision value: " << prec_override << "\n";
+                return 2;
+            }
+        }
+        if (!height_set && !config_path.empty()) H = cfg.target_height;
+        if (!width_set && !config_path.empty()) W = cfg.target_width;
+        if (H <= 0 || W <= 0 || (H % 32) != 0 || (W % 32) != 0) {
+            std::cerr << "Invalid --height/--width: must be positive multiples of 32\n";
             return 2;
         }
+        if (L <= 0 || L > cfg.max_text_len) {
+            std::cerr << "Invalid --text-len: must be in [1, " << cfg.max_text_len << "]\n";
+            return 2;
+        }
+        if (nfe <= 0) {
+            std::cerr << "Invalid --nfe: must be >= 1\n";
+            return 2;
+        }
+        if (!(shift_alpha > 0.0f && std::isfinite(shift_alpha))) {
+            std::cerr << "Invalid --shift-alpha: must be finite and > 0\n";
+            return 2;
+        }
+
+        const char* prec_label = (cfg.precision == udit::PrecisionMode::BF16_BASE)
+                                     ? "bf16"
+                                     : ((cfg.precision == udit::PrecisionMode::MXFP8_SM120F)
+                                            ? "mxfp8"
+                                            : "fp8");
 
         udit::CudaContext ctx(0);
         udit::UDiTModel model(ctx, cfg, false, false);
@@ -124,7 +153,7 @@ int main(int argc, char** argv) {
         mac += cfg.n_text_refiner * ((4.0 * D * D + 3.0 * D * FFN) * L + 2.0 * L * L * D);
         double gmac_step = mac * 1e-9;
         std::printf("U-DiT-0.4B Inference (%s, sm_%d%d, %s)\n", ctx.props.name, ctx.props.major,
-                    ctx.props.minor, prec.c_str());
+                    ctx.props.minor, prec_label);
         std::printf("  Backbone params : %.2fM (effective DiT blocks: %d)\n",
                     rep.backbone_total / 1e6, model.last_effective_dit_passes());
         std::printf("  Resolution / L  : %dx%d (latent [1, 32, %d, %d]), L=%d\n", H, W, H / 8,

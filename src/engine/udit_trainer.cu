@@ -91,6 +91,7 @@ inline void launch_euler_rf_step_from_sched(CudaContext& ctx, bf16* x_t, const b
     if (blocks < 1) blocks = 1;
     euler_rf_step_from_sched_kernel<<<blocks, 256, 0, ctx.stream>>>(x_t, v_pred, dt_sched,
                                                                     step_idx, n);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void apply_cfg_dropout_mask_kernel(const uint8_t* __restrict__ src_mask,
@@ -156,6 +157,7 @@ void logistic_gan_fwd_bwd_async(CudaContext& ctx, const bf16* logits, bf16* dlog
     UDIT_CUDA_CHECK(cudaMemsetAsync(d_loss_out, 0, sizeof(float), ctx.stream));
     logistic_gan_loss_kernel<<<static_cast<int>(ceil_div(static_cast<size_t>(B), 256ULL)), 256, 0,
                                ctx.stream>>>(logits, dlogit, B, target_sign, weight, d_loss_out);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 /**
@@ -225,8 +227,22 @@ ShardDatasetReader::ShardDatasetReader(const std::string& shard_path) : path_(sh
         if (!f) throw std::runtime_error("Cannot open dataset shard: " + path_);
         raw_data_.resize(mmap_size_);
         f.read(reinterpret_cast<char*>(raw_data_.data()), static_cast<std::streamsize>(mmap_size_));
+        if (!f || static_cast<size_t>(f.gcount()) != mmap_size_) {
+            throw std::runtime_error("Failed reading dataset shard fallback buffer: " + path_);
+        }
         base_ptr = raw_data_.data();
     }
+
+    auto cleanup_mapping = [&]() {
+        if (mmap_ptr_) {
+            ::munmap(mmap_ptr_, mmap_size_);
+            mmap_ptr_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    };
 
     uint64_t magic = 0;
     uint32_t ver = 0;
@@ -236,14 +252,7 @@ ShardDatasetReader::ShardDatasetReader(const std::string& shard_path) : path_(sh
     std::memcpy(hdr, base_ptr + sizeof(magic) + sizeof(ver), sizeof(hdr));
 
     if (magic != UDIT_SHARD_MAGIC || ver != UDIT_SHARD_VERSION) {
-        if (mmap_ptr_) {
-            ::munmap(mmap_ptr_, mmap_size_);
-            mmap_ptr_ = nullptr;
-        }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
+        cleanup_mapping();
         throw std::runtime_error("Invalid .uditshard magic or version: " + path_);
     }
 
@@ -257,28 +266,32 @@ ShardDatasetReader::ShardDatasetReader(const std::string& shard_path) : path_(sh
     d_teacher_ = hdr[7];
     data_offset_ = kHeaderBytes;
 
-    size_t lat_elems = static_cast<size_t>(latent_c_) * (height_ / 8) * (width_ / 8);
-    size_t txt_elems = static_cast<size_t>(text_len_) * d_txt_;
+    if (num_samples_ < 0 || latent_c_ <= 0 || height_ <= 0 || width_ <= 0 || (height_ % 16) != 0 ||
+        (width_ % 16) != 0 || text_len_ <= 0 || d_txt_ <= 0 || d_dino_ < 0 || d_teacher_ < 0) {
+        cleanup_mapping();
+        throw std::runtime_error("Invalid .uditshard header dimensions: " + path_);
+    }
+
+    size_t lat_elems = static_cast<size_t>(latent_c_) * static_cast<size_t>(height_ / 8) *
+                       static_cast<size_t>(width_ / 8);
+    size_t txt_elems = static_cast<size_t>(text_len_) * static_cast<size_t>(d_txt_);
     size_t mask_bytes = static_cast<size_t>(text_len_);
     size_t dino_elems =
-        (d_dino_ > 0) ? (static_cast<size_t>(height_ / 16) * (width_ / 16) * d_dino_) : 0;
+        (d_dino_ > 0) ? (static_cast<size_t>(height_ / 16) * static_cast<size_t>(width_ / 16) *
+                         static_cast<size_t>(d_dino_))
+                      : 0;
     size_t tv_elems = (d_teacher_ > 0) ? lat_elems : 0;
     size_t tf_elems =
-        (d_teacher_ > 0) ? (static_cast<size_t>(height_ / 16) * (width_ / 16) * d_teacher_) : 0;
+        (d_teacher_ > 0) ? (static_cast<size_t>(height_ / 16) * static_cast<size_t>(width_ / 16) *
+                            static_cast<size_t>(d_teacher_))
+                         : 0;
     sample_bytes_ =
         (lat_elems + txt_elems + dino_elems + tv_elems + 2 * tf_elems) * sizeof(uint16_t) +
         mask_bytes;
 
-    size_t expected_bytes = data_offset_ + static_cast<size_t>(num_samples_) * sample_bytes_;
-    if (expected_bytes > mmap_size_) {
-        if (mmap_ptr_) {
-            ::munmap(mmap_ptr_, mmap_size_);
-            mmap_ptr_ = nullptr;
-        }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
+    size_t payload_avail = mmap_size_ - data_offset_;
+    if (sample_bytes_ == 0 || static_cast<size_t>(num_samples_) > (payload_avail / sample_bytes_)) {
+        cleanup_mapping();
         throw std::runtime_error("Truncated .uditshard payload: " + path_);
     }
 
@@ -286,6 +299,11 @@ ShardDatasetReader::ShardDatasetReader(const std::string& shard_path) : path_(sh
 }
 
 ShardDatasetReader::~ShardDatasetReader() {
+    if (compute_sync_event_) {
+        cudaEventSynchronize(compute_sync_event_);
+        cudaEventDestroy(compute_sync_event_);
+        compute_sync_event_ = nullptr;
+    }
     for (int s = 0; s < 2; ++s) {
         if (copy_done_[s]) {
             cudaEventSynchronize(copy_done_[s]);
@@ -307,6 +325,9 @@ void ShardDatasetReader::prefetch_batch_async(CudaContext& ctx, int start_idx, i
                                               TrainingBatch& out, int slot, int sample_limit,
                                               uint64_t shuffle_seed) {
     if (num_samples_ <= 0) throw std::runtime_error("Empty shard: " + path_);
+    if (batch_size <= 0) {
+        throw std::invalid_argument("batch_size must be positive in prefetch_batch_async");
+    }
     int s = slot & 1;
     int effective_n =
         (sample_limit > 0 && sample_limit < num_samples_) ? sample_limit : num_samples_;
@@ -349,12 +370,13 @@ void ShardDatasetReader::prefetch_batch_async(CudaContext& ctx, int start_idx, i
     const size_t tf_bytes = tf_elems * sizeof(bf16);
 
     for (int b = 0; b < batch_size; ++b) {
-        int gidx = start_idx + b;
-        int pos = gidx % effective_n;
-        if (pos < 0) pos += effective_n;
+        int64_t gidx = static_cast<int64_t>(start_idx) + static_cast<int64_t>(b);
+        int64_t rem = gidx % static_cast<int64_t>(effective_n);
+        if (rem < 0) rem += effective_n;
+        int pos = static_cast<int>(rem);
         int sidx = pos;
         if (shuffle_seed != 0) {
-            int epoch = gidx / effective_n;
+            int64_t epoch = (gidx - rem) / static_cast<int64_t>(effective_n);
             uint64_t epoch_seed =
                 shuffle_seed ^ (static_cast<uint64_t>(epoch) * 0x9e3779b97f4a7c15ULL);
             sidx = permute_index(pos, effective_n, epoch_seed);
@@ -411,12 +433,12 @@ void ShardDatasetReader::wait_prefetch_on_compute(CudaContext& ctx, int slot) {
 
 void ShardDatasetReader::read_batch(CudaContext& ctx, int start_idx, int batch_size,
                                     TrainingBatch& out, int sample_limit) {
-    // Order copy_stream after any prior compute reading `out`, without stalling host CPU
-    if (copy_done_[1] == nullptr) {
-        UDIT_CUDA_CHECK(cudaEventCreateWithFlags(&copy_done_[1], cudaEventDisableTiming));
+    // Order copy_stream after any prior compute reading `out`, without aliasing prefetch slot 1
+    if (compute_sync_event_ == nullptr) {
+        UDIT_CUDA_CHECK(cudaEventCreateWithFlags(&compute_sync_event_, cudaEventDisableTiming));
     }
-    UDIT_CUDA_CHECK(cudaEventRecord(copy_done_[1], ctx.stream));
-    UDIT_CUDA_CHECK(cudaStreamWaitEvent(ctx.copy_stream, copy_done_[1], 0));
+    UDIT_CUDA_CHECK(cudaEventRecord(compute_sync_event_, ctx.stream));
+    UDIT_CUDA_CHECK(cudaStreamWaitEvent(ctx.copy_stream, compute_sync_event_, 0));
     prefetch_batch_async(ctx, start_idx, batch_size, out, 0, sample_limit, 0);
     wait_prefetch_on_compute(ctx, 0);
 }
@@ -443,6 +465,7 @@ void UDiTTrainer::fill_gaussian_bf16(DeviceBuffer<bf16>& buf, size_t count) {
     UDIT_CURAND_CHECK(curandGenerateNormal(ctx_.curand_gen, f32_rng_tmp_.data(), gen_n, 0.0f, 1.0f));
     f32_to_bf16_kernel<<<static_cast<int>(ceil_div(count, 256ULL)), 256, 0, ctx_.stream>>>(
         f32_rng_tmp_.data(), buf.data(), count);
+    UDIT_CUDA_CHECK(cudaGetLastError());
 }
 
 TrainStepMetrics UDiTTrainer::step_stage1_2(const TrainingBatch& batch, int step_idx,
@@ -455,10 +478,20 @@ TrainStepMetrics UDiTTrainer::step_stage1_2(const TrainingBatch& batch, int step
         throw std::runtime_error(
             "Stage 1 (256px) warmup step cap exceeded (RFC Invariant #1: do not overtrain 256px)");
     }
+    if (batch.B <= 0 || batch.L <= 0 || batch.L > cfg.max_text_len || batch.H <= 0 ||
+        batch.W <= 0 || (batch.H % 32) != 0 || (batch.W % 32) != 0) {
+        throw std::invalid_argument("Invalid batch dimensions in step_stage1_2");
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
     size_t elems_per_sample = static_cast<size_t>(cfg.latent_channels) * (batch.H / 8) * (batch.W / 8);
     size_t total_elems = static_cast<size_t>(batch.B) * elems_per_sample;
+    size_t expected_txt = static_cast<size_t>(batch.B) * batch.L * cfg.d_txt;
+    if (batch.x0_latent.size() != total_elems || batch.txt_hidden.size() != expected_txt ||
+        (!batch.text_mask.empty() &&
+         batch.text_mask.size() != static_cast<size_t>(batch.B) * batch.L)) {
+        throw std::invalid_argument("TrainingBatch tensor sizes do not match model config");
+    }
 
     t_buf_.resize(batch.B, ctx_.stream);
     if (fixed_t_opt != nullptr) {
@@ -492,10 +525,22 @@ TrainStepMetrics UDiTTrainer::step_stage1_2(const TrainingBatch& batch, int step
         apply_cfg_dropout_mask_kernel<<<static_cast<int>(ceil_div(mask_n, 256ULL)), 256, 0,
                                         ctx_.stream>>>(mask_ptr, dropped_mask_buf_.data(), batch.B,
                                                        batch.L, cfg.cfg_dropout, drop_seed);
+        UDIT_CUDA_CHECK(cudaGetLastError());
         mask_ptr = dropped_mask_buf_.data();
     }
 
     bool use_repa = (!batch.dino_features.empty() && cfg.lambda_repa > 0.0f);
+    if (use_repa) {
+        if (!model_.has_aux_heads()) {
+            throw std::runtime_error(
+                "REPA loss requires model created with allocate_aux_heads=true");
+        }
+        size_t expected_dino =
+            static_cast<size_t>(batch.B) * (batch.H / 16) * (batch.W / 16) * cfg.d_dino;
+        if (batch.dino_features.size() != expected_dino) {
+            throw std::invalid_argument("batch.dino_features size does not match cfg.d_dino");
+        }
+    }
     if (zero_grad_before) {
         model_.zero_grad();
     }
@@ -552,10 +597,20 @@ TrainStepMetrics UDiTTrainer::step_stage3_distill(const TrainingBatch& batch, in
             "Stage 3 distillation blocked (RFC Invariant #5: set teacher_license_confirmed=true "
             "after confirming FLUX.2-klein-4B Apache-2.0 license compliance)");
     }
+    if (batch.B <= 0 || batch.L <= 0 || batch.L > cfg.max_text_len || batch.H <= 0 ||
+        batch.W <= 0 || (batch.H % 32) != 0 || (batch.W % 32) != 0) {
+        throw std::invalid_argument("Invalid batch dimensions in step_stage3_distill");
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
     size_t elems_per_sample = static_cast<size_t>(cfg.latent_channels) * (batch.H / 8) * (batch.W / 8);
     size_t total_elems = static_cast<size_t>(batch.B) * elems_per_sample;
+    size_t expected_txt = static_cast<size_t>(batch.B) * batch.L * cfg.d_txt;
+    if (batch.x0_latent.size() != total_elems || batch.txt_hidden.size() != expected_txt ||
+        (!batch.text_mask.empty() &&
+         batch.text_mask.size() != static_cast<size_t>(batch.B) * batch.L)) {
+        throw std::invalid_argument("TrainingBatch tensor sizes do not match model config");
+    }
 
     t_buf_.resize(batch.B, ctx_.stream);
     sample_shifted_logit_normal_t(ctx_, t_buf_.data(), batch.B, cfg.shift_alpha);
@@ -578,6 +633,7 @@ TrainStepMetrics UDiTTrainer::step_stage3_distill(const TrainingBatch& batch, in
         apply_cfg_dropout_mask_kernel<<<static_cast<int>(ceil_div(mask_n, 256ULL)), 256, 0,
                                         ctx_.stream>>>(mask_ptr, dropped_mask_buf_.data(), batch.B,
                                                        batch.L, cfg.cfg_dropout, drop_seed);
+        UDIT_CUDA_CHECK(cudaGetLastError());
         mask_ptr = dropped_mask_buf_.data();
     }
 
@@ -586,6 +642,28 @@ TrainStepMetrics UDiTTrainer::step_stage3_distill(const TrainingBatch& batch, in
     bool use_feat = (!batch.teacher_feat0.empty() && !batch.teacher_feat1.empty() &&
                      cfg.lambda_feat_64 > 0.0f);
     bool use_tv = (!batch.teacher_v.empty() && cfg.lambda_teacher_v > 0.0f);
+    if ((use_repa || use_feat) && !model_.has_aux_heads()) {
+        throw std::runtime_error(
+            "Stage 3 REPA/feature distillation requires model created with allocate_aux_heads=true");
+    }
+    if (use_repa) {
+        size_t expected_dino =
+            static_cast<size_t>(batch.B) * (batch.H / 16) * (batch.W / 16) * cfg.d_dino;
+        if (batch.dino_features.size() != expected_dino) {
+            throw std::invalid_argument("batch.dino_features size does not match cfg.d_dino");
+        }
+    }
+    if (use_tv && batch.teacher_v.size() != total_elems) {
+        throw std::invalid_argument("batch.teacher_v size does not match latent shape");
+    }
+    if (use_feat) {
+        size_t expected_tf =
+            static_cast<size_t>(batch.B) * (batch.H / 16) * (batch.W / 16) * cfg.d_teacher;
+        if (batch.teacher_feat0.size() != expected_tf ||
+            batch.teacher_feat1.size() != expected_tf) {
+            throw std::invalid_argument("batch.teacher_feat0/1 size does not match cfg.d_teacher");
+        }
+    }
 
     if (zero_grad_before) {
         model_.zero_grad();
@@ -662,11 +740,21 @@ TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTM
                                                UDiTModel& fake_critic, int step_idx) {
     invalidate_sample_graph();
     const auto& cfg = model_.config();
+    if (batch.B <= 0 || batch.L <= 0 || batch.L > cfg.max_text_len || batch.H <= 0 ||
+        batch.W <= 0 || (batch.H % 32) != 0 || (batch.W % 32) != 0) {
+        throw std::invalid_argument("Invalid batch dimensions in step_stage4_dmd2");
+    }
     auto t0 = std::chrono::high_resolution_clock::now();
 
     const size_t elems_per_sample =
         static_cast<size_t>(cfg.latent_channels) * (batch.H / 8) * (batch.W / 8);
     const size_t total_elems = static_cast<size_t>(batch.B) * elems_per_sample;
+    if (batch.x0_latent.size() != total_elems ||
+        batch.txt_hidden.size() != static_cast<size_t>(batch.B) * batch.L * cfg.d_txt ||
+        (!batch.text_mask.empty() &&
+         batch.text_mask.size() != static_cast<size_t>(batch.B) * batch.L)) {
+        throw std::invalid_argument("TrainingBatch tensor sizes do not match model config");
+    }
     const int nfe = std::max(1, cfg.dmd2_nfe_steps);
     const int ttur = std::max(1, cfg.dmd2_ttur_critic_steps);
     const bool update_student = ((step_idx % ttur) == 0);
@@ -690,6 +778,7 @@ TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTM
     for (int k = 0; k < k_grad; ++k) {
         fill_f32_kernel<<<b_blocks, 256, 0, ctx_.stream>>>(dmd_t_step_dev_.data(), t_sched[k],
                                                            batch.B);
+        UDIT_CUDA_CHECK(cudaGetLastError());
         model_.forward(dmd_z_roll_.data(), dmd_t_step_dev_.data(), batch.txt_hidden.data(),
                        mask_ptr, batch.B, batch.L, batch.H, batch.W, step_out_, false, false, false,
                        false, false, /*reuse_text_cache=*/(k > 0));
@@ -700,6 +789,7 @@ TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTM
     // Final prediction of clean x0_hat at t_k (only save activations on student-update steps)
     float t_k = t_sched[k_grad];
     fill_f32_kernel<<<b_blocks, 256, 0, ctx_.stream>>>(dmd_t_step_dev_.data(), t_k, batch.B);
+    UDIT_CUDA_CHECK(cudaGetLastError());
     if (update_student) {
         model_.zero_grad();
     }
@@ -806,6 +896,7 @@ TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTM
         dv_pred_buf_.resize(total_elems, ctx_.stream);
         scale_bf16_kernel<<<static_cast<int>(ceil_div(total_elems, 256ULL)), 256, 0, ctx_.stream>>>(
             dmd_dx0_hat_.data(), dv_pred_buf_.data(), -t_k, total_elems);
+        UDIT_CUDA_CHECK(cudaGetLastError());
 
         // Optional GAN generator branch (reuses fake_critic saved activations + skips decoder bwd)
         if (use_gan) {
@@ -821,6 +912,7 @@ TrainStepMetrics UDiTTrainer::step_stage4_dmd2(const TrainingBatch& batch, UDiTM
                                         ctx_.stream>>>(dmd_dx_t_gan_.data(), t_buf_.data(),
                                                        dv_pred_buf_.data(), t_k, batch.B,
                                                        elems_per_sample);
+            UDIT_CUDA_CHECK(cudaGetLastError());
         }
 
         model_.backward(dv_pred_buf_.data());
@@ -887,6 +979,21 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
                                   float cfg_scale, DeviceBuffer<bf16>& latent_out,
                                   const bf16* init_noise_opt) {
     const auto& cfg = model_.config();
+    if (B <= 0) {
+        throw std::invalid_argument("sample_euler_rf requires B > 0");
+    }
+    if (L <= 0 || L > cfg.max_text_len) {
+        throw std::invalid_argument("sample_euler_rf requires L in [1, max_text_len]");
+    }
+    if (H <= 0 || W <= 0 || (H % 32) != 0 || (W % 32) != 0) {
+        throw std::invalid_argument("sample_euler_rf requires positive H and W multiples of 32px");
+    }
+    if (nfe_steps < 0) {
+        throw std::invalid_argument("sample_euler_rf requires nfe_steps >= 0");
+    }
+    if (nfe_steps > 0 && !(shift_alpha > 0.0f && std::isfinite(shift_alpha))) {
+        throw std::invalid_argument("sample_euler_rf requires finite shift_alpha > 0");
+    }
     const size_t total = static_cast<size_t>(B) * cfg.latent_channels * (H / 8) * (W / 8);
     if (init_noise_opt != nullptr) {
         latent_out.copy_from_device(init_noise_opt, total, ctx_.stream);
@@ -981,6 +1088,7 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
             int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(2 * B), 256ULL));
             fill_f32_from_sched_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(
                 cfg_t_buf_.data(), d_t_sched_.data(), d_graph_step_.data(), 2 * B);
+            UDIT_CUDA_CHECK(cudaGetLastError());
             UDIT_CUDA_CHECK(cudaMemcpyAsync(cfg_x_buf_.data(), latent_out.data(),
                                             total * sizeof(bf16), cudaMemcpyDeviceToDevice,
                                             ctx_.stream));
@@ -999,6 +1107,7 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
             int t_blocks = static_cast<int>(ceil_div(static_cast<size_t>(B), 256ULL));
             fill_f32_from_sched_kernel<<<t_blocks, 256, 0, ctx_.stream>>>(
                 t_buf_.data(), d_t_sched_.data(), d_graph_step_.data(), B);
+            UDIT_CUDA_CHECK(cudaGetLastError());
             model_.forward(latent_out.data(), t_buf_.data(), txt_hidden, eff_mask_ptr, B, L, H, W,
                            step_out_, false, false, false, false, false,
                            /*reuse_text_cache=*/true);
@@ -1006,6 +1115,7 @@ void UDiTTrainer::sample_euler_rf(const bf16* txt_hidden, const uint8_t* text_ma
                                             d_dt_sched_.data(), d_graph_step_.data(), total);
         }
         advance_step_idx_kernel<<<1, 1, 0, ctx_.stream>>>(d_graph_step_.data());
+        UDIT_CUDA_CHECK(cudaGetLastError());
     };
 
     auto make_key = [&]() {

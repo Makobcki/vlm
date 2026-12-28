@@ -24,7 +24,7 @@ def validate_stage_invariants(cfg: dict[str, Any], requested_steps: int) -> None
     """
     stage = int(cfg.get("stage", 1))
     if stage == 1:
-        max_steps = int(cfg.get("max_warmup_steps", 15000))
+        max_steps = int(cfg.get("max_warmup_steps", cfg.get("stage1_max_warmup_steps", 15000)))
         if requested_steps > max_steps:
             raise ValueError(
                 f"Stage 1 (256px) requested {requested_steps} steps > max_warmup_steps={max_steps} "
@@ -122,6 +122,21 @@ def run_training_stage(
     train_bin: Path | None = None,
 ) -> int:
     """Validate stage invariants and invoke the native CUDA udit_train binary."""
+    if steps <= 0:
+        raise ValueError(f"steps must be > 0, got {steps}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    if grad_accum < 1:
+        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
+    if ema_every < 1:
+        raise ValueError(f"ema_every must be >= 1, got {ema_every}")
+    if overfit_samples < 0:
+        raise ValueError(f"overfit_samples must be >= 0, got {overfit_samples}")
+    if save_every < 0:
+        raise ValueError(f"save_every must be >= 0, got {save_every}")
+    if log_every < 0:
+        raise ValueError(f"log_every must be >= 0, got {log_every}")
+
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
     validate_stage_invariants(cfg, steps)
 

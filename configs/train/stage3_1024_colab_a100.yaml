@@ -9,6 +9,7 @@ model:
   rope_scaling: "ntk"
   grad_checkpointing: "dit_only"
   compile_model: true
+  fp8_linear: false
 
 data:
   source: "gdrive_api"
@@ -54,6 +55,7 @@ ema:
   decay_fast: 0.999
   decay_slow: 0.9997
   update_every: 10
+  dtype: "bfloat16"
 
 checkpoint:
   dir: "outputs/checkpoints/stage3_1024_colab"

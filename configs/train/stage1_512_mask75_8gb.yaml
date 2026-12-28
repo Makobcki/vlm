@@ -7,7 +7,7 @@ model:
   uskip_visual_only: true
   rope_base_grid: 16
   rope_scaling: "ntk"
-  grad_checkpointing: "conv_half"
+  grad_checkpointing: "none"
   compile_model: true
   fp8_linear: true
 
@@ -56,6 +56,7 @@ ema:
   decay_fast: 0.999
   decay_slow: 0.9997
   update_every: 10
+  dtype: "bfloat16"
 
 checkpoint:
   dir: "outputs/checkpoints/stage1_512_mask75"

@@ -56,6 +56,7 @@ ema:
   decay_fast: 0.999
   decay_slow: 0.9997
   update_every: 10
+  dtype: "bfloat16"
 
 checkpoint:
   dir: "outputs/checkpoints/stage2a_512_mask65"

@@ -22,6 +22,372 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from .fp8_linear import (
+    _HAS_TRITON,
+    fp8_linear_forward,
+    fused_convnext_fp8_mlp_and_residual,
+    fused_gated_residual_packed,
+    fused_qkv_qk_norm_rope_packed,
+    fused_rmsnorm_adaln,
+    fused_rmsnorm_adaln_packed,
+    fused_swiglu_fp8_mlp,
+    fused_uskip_rmsnorm_adaln_packed,
+    zero_trailing_out_lse_,
+    zero_trailing_qkv_,
+)
+
+if _HAS_TRITON:
+    from torch.library import triton_op, wrap_triton
+
+    from .fp8_linear import _zero_trailing_3_kernel, _zero_trailing_out_lse_kernel
+
+_CAN_VARLEN_FLASH = hasattr(torch.ops.aten, "_flash_attention_forward") and hasattr(
+    torch.ops.aten, "_flash_attention_backward"
+)
+_FLASH_BWD_DUMMY_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_flash_bwd_dummy(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached read-only zero philox tensors for dropout-free FlashAttention backward."""
+    pair = _FLASH_BWD_DUMMY_CACHE.get(device)
+    if pair is None:
+        with torch.inference_mode(False):
+            pair = (
+                torch.zeros((2,), device=device, dtype=torch.uint64),
+                torch.zeros((), device=device, dtype=torch.uint64),
+            )
+        _FLASH_BWD_DUMMY_CACHE[device] = pair
+    return pair
+
+
+@torch.library.custom_op("udit::dwconv7x7_nhwc_fwd", mutates_args=())
+def _dwconv7x7_nhwc_fwd(x_nhwc: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """NHWC 7x7 depthwise conv forward preserving zero-copy `channels_last` layout."""
+    x_cl = x_nhwc.contiguous().permute(0, 3, 1, 2)
+    y_cl = F.conv2d(x_cl, weight, bias=None, stride=1, padding=3, groups=int(weight.shape[0]))
+    return y_cl.permute(0, 2, 3, 1).contiguous()
+
+
+@_dwconv7x7_nhwc_fwd.register_fake
+def _(x_nhwc: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch.empty(x_nhwc.shape, device=x_nhwc.device, dtype=x_nhwc.dtype)
+
+
+@torch.library.custom_op("udit::dwconv7x7_nhwc_bwd", mutates_args=())
+def _dwconv7x7_nhwc_bwd(
+    grad_out_nhwc: torch.Tensor, x_nhwc: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fast NHWC 7x7 depthwise conv backward using flipped forward conv for `dgrad`."""
+    dy_cast = (
+        grad_out_nhwc if grad_out_nhwc.dtype == weight.dtype else grad_out_nhwc.to(weight.dtype)
+    )
+    x_cast = x_nhwc if x_nhwc.dtype == weight.dtype else x_nhwc.to(weight.dtype)
+    dy_cl = dy_cast.contiguous().permute(0, 3, 1, 2)
+    x_cl = x_cast.contiguous().permute(0, 3, 1, 2)
+    c = int(weight.shape[0])
+    # Exact mathematical identity: stride-1 padding-3 depthwise dgrad == conv2d(dy, flip180(w)),
+    # hitting cuDNN's fast forward kernel (~3.3x faster than dgrad2d_c1_k1_nhwc_specialized).
+    w_flip = weight.flip(-2, -1).contiguous(memory_format=torch.channels_last)
+    dx_cl = F.conv2d(dy_cl, w_flip, bias=None, stride=1, padding=3, groups=c)
+    _, dw, _ = torch.ops.aten.convolution_backward(
+        dy_cl,
+        x_cl,
+        weight,
+        None,
+        [1, 1],
+        [3, 3],
+        [1, 1],
+        False,
+        [0, 0],
+        c,
+        [False, True, False],
+    )
+    dx = dx_cl.permute(0, 2, 3, 1).contiguous()
+    if dx.dtype != x_nhwc.dtype:
+        dx = dx.to(x_nhwc.dtype)
+    return dx, dw
+
+
+@_dwconv7x7_nhwc_bwd.register_fake
+def _(
+    grad_out_nhwc: torch.Tensor, x_nhwc: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x_nhwc), torch.empty_like(weight)
+
+
+def _dwconv7x7_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    del output
+    x_nhwc, weight = inputs
+    ctx.save_for_backward(x_nhwc, weight)
+
+
+def _dwconv7x7_autograd_bwd(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x_nhwc, weight = ctx.saved_tensors
+    return torch.ops.udit.dwconv7x7_nhwc_bwd(grad_out, x_nhwc, weight)
+
+
+_dwconv7x7_nhwc_fwd.register_autograd(_dwconv7x7_autograd_bwd, setup_context=_dwconv7x7_setup_ctx)
+
+
+if _CAN_VARLEN_FLASH:
+
+    @torch.library.custom_op("udit::varlen_flash_fwd", mutates_args=())
+    def _varlen_flash_fwd(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Packed variable-length FlashAttention forward (`dropout_p=0`, fixed-buffer safe)."""
+        out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            0.0,
+            False,
+            return_debug_mask=False,
+        )
+        # FlashAttention leaves trailing buffer slots [cu_seqlens[-1], T_buf) uninitialized in
+        # both `out` and `lse`. Zero both sync-free in a single fused kernel launch.
+        zero_trailing_out_lse_(out, lse, cu_seqlens)
+        return out, lse
+
+    @_varlen_flash_fwd.register_fake
+    def _(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty_like(q),
+            torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("udit::varlen_flash_bwd", mutates_args=())
+    def _varlen_flash_bwd(
+        grad_out: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Packed variable-length FlashAttention backward (`dropout_p=0`)."""
+        rng, unused = _get_flash_bwd_dummy(q.device)
+        dq, dk, dv = torch.ops.aten._flash_attention_backward(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            0.0,
+            False,
+            rng,
+            unused,
+        )
+        # Zero uninitialized trailing slots [cu_seqlens[-1], T_buf) in (dq, dk, dv) sync-free.
+        zero_trailing_qkv_(dq, dk, dv, cu_seqlens)
+        return dq, dk, dv
+
+    @_varlen_flash_bwd.register_fake
+    def _(
+        grad_out: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty(q.shape, device=q.device, dtype=q.dtype),
+            torch.empty(k.shape, device=k.device, dtype=k.dtype),
+            torch.empty(v.shape, device=v.device, dtype=v.dtype),
+        )
+
+    def _varlen_flash_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        q, k, v, cu_seqlens, max_seqlen = inputs
+        out, lse = output
+        ctx.save_for_backward(q, k, v, out, lse, cu_seqlens)
+        ctx.max_seqlen = max_seqlen
+
+    def _varlen_flash_autograd_bwd(
+        ctx: Any, grad_out: torch.Tensor | None, _grad_lse: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
+        if grad_out is None:
+            return None, None, None, None, None
+        q, k, v, out, lse, cu_seqlens = ctx.saved_tensors
+        dq, dk, dv = torch.ops.udit.varlen_flash_bwd(
+            grad_out.contiguous(), q, k, v, out, lse, cu_seqlens, ctx.max_seqlen
+        )
+        return dq, dk, dv, None, None
+
+    _varlen_flash_fwd.register_autograd(
+        _varlen_flash_autograd_bwd, setup_context=_varlen_flash_setup_ctx
+    )
+
+    if _HAS_TRITON:
+
+        @triton_op("udit::varlen_flash_fwd_triton", mutates_args={})
+        def _varlen_flash_fwd_triton(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            cu_seqlens: torch.Tensor,
+            max_seqlen: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """Inductor-inlineable varlen FlashAttention fwd + fused trailing-slot zeroing."""
+            out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
+                q,
+                k,
+                v,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                0.0,
+                False,
+                return_debug_mask=False,
+            )
+            t_buf = q.shape[0]
+            h = q.shape[1]
+            d = h * q.shape[2]
+            b = cu_seqlens.shape[0] - 1
+            block_d = 128 if d <= 128 else (512 if d <= 512 else (1024 if d <= 1024 else 2048))
+            block_h = 16 if h <= 16 else (32 if h <= 32 else 64)
+            nw = 8 if block_d == 2048 else 4
+            wrap_triton(_zero_trailing_out_lse_kernel)[(64,)](
+                out,
+                lse,
+                cu_seqlens.contiguous(),
+                b,
+                t_buf,
+                d,
+                h,
+                lse.stride(0),
+                lse.stride(1),
+                BLOCK_D=block_d,
+                BLOCK_H=block_h,
+                num_warps=nw,
+            )
+            return out, lse
+
+        @triton_op("udit::varlen_flash_bwd_triton", mutates_args={})
+        def _varlen_flash_bwd_triton(
+            grad_out: torch.Tensor,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            out: torch.Tensor,
+            lse: torch.Tensor,
+            cu_seqlens: torch.Tensor,
+            max_seqlen: int,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Inductor-inlineable varlen FlashAttention bwd + fused trailing-slot zeroing."""
+            rng = torch.zeros((2,), device=q.device, dtype=torch.uint64)
+            unused = torch.zeros((), device=q.device, dtype=torch.uint64)
+            dq, dk, dv = torch.ops.aten._flash_attention_backward(
+                grad_out,
+                q,
+                k,
+                v,
+                out,
+                lse,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                0.0,
+                False,
+                rng,
+                unused,
+            )
+            t_buf = q.shape[0]
+            d = q.shape[1] * q.shape[2]
+            b = cu_seqlens.shape[0] - 1
+            block_d = 128 if d <= 128 else (512 if d <= 512 else (1024 if d <= 1024 else 2048))
+            nw = 8 if block_d == 2048 else 4
+            wrap_triton(_zero_trailing_3_kernel)[(64,)](
+                dq,
+                dk,
+                dv,
+                cu_seqlens.contiguous(),
+                b,
+                t_buf,
+                d,
+                BLOCK_D=block_d,
+                num_warps=nw,
+            )
+            return dq, dk, dv
+
+        class _VarlenFlashAttnFn(torch.autograd.Function):
+            @staticmethod
+            def forward(  # type: ignore[override]
+                ctx: Any,
+                q: torch.Tensor,
+                k: torch.Tensor,
+                v: torch.Tensor,
+                cu_seqlens: torch.Tensor,
+                max_seqlen: int,
+            ) -> torch.Tensor:
+                out, lse = torch.ops.udit.varlen_flash_fwd_triton(q, k, v, cu_seqlens, max_seqlen)
+                ctx.save_for_backward(q, k, v, out, lse, cu_seqlens)
+                ctx.max_seqlen = max_seqlen
+                return out
+
+            @staticmethod
+            def backward(  # type: ignore[override]
+                ctx: Any, grad_out: torch.Tensor | None
+            ) -> tuple[
+                torch.Tensor | None,
+                torch.Tensor | None,
+                torch.Tensor | None,
+                None,
+                None,
+            ]:
+                if grad_out is None or not any(ctx.needs_input_grad[:3]):
+                    return None, None, None, None, None
+                q, k, v, out, lse, cu_seqlens = ctx.saved_tensors
+                dq, dk, dv = torch.ops.udit.varlen_flash_bwd_triton(
+                    grad_out.contiguous(), q, k, v, out, lse, cu_seqlens, ctx.max_seqlen
+                )
+                return (
+                    dq if ctx.needs_input_grad[0] else None,
+                    dk if ctx.needs_input_grad[1] else None,
+                    dv if ctx.needs_input_grad[2] else None,
+                    None,
+                    None,
+                )
+
+
+def _run_varlen_flash_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+) -> torch.Tensor:
+    """Run packed variable-length FlashAttention using Inductor-inlineable Triton ops when ready."""
+    if _HAS_TRITON and q.is_cuda and q.shape[1] <= 64 and (q.shape[1] * q.shape[2]) <= 2048:
+        return _VarlenFlashAttnFn.apply(q, k, v, cu_seqlens, max_seqlen)
+    attn_out, _ = torch.ops.udit.varlen_flash_fwd(q, k, v, cu_seqlens, max_seqlen)
+    return attn_out
+
 
 @dataclass
 class UDiTConfig:
@@ -304,15 +670,27 @@ class TextPooler(nn.Module):
 
     def forward(self, h_txt: torch.Tensor, text_mask: torch.Tensor | None) -> torch.Tensor:
         b, seq_len, _ = h_txt.shape
-        x_norm = self.norm(h_txt)  # [B, L, D]
-        logits = self.score(x_norm).transpose(1, 2)  # [B, H, L]
+        if seq_len == 0:
+            return self.out(torch.zeros((b, self.d_model), device=h_txt.device, dtype=h_txt.dtype))
         if text_mask is not None:
             valid = text_mask.bool()  # [B, L]
             any_valid = valid.any(dim=1)  # [B]
-            logits_f = logits.float().masked_fill(~valid.unsqueeze(1), -1e9)
+            # Zero masked positions before RMSNorm/matmul so NaN/Inf in pad slots cannot leak.
+            h_safe = torch.where(valid.unsqueeze(-1), h_txt, 0.0)
+            x_norm = torch.where(valid.unsqueeze(-1), self.norm(h_safe), 0.0)
+            logits = self.score(x_norm).transpose(1, 2)  # [B, H, L]
+            first_col = valid[:, :1] | (~any_valid).unsqueeze(1)
+            safe_valid = torch.cat([first_col, valid[:, 1:]], dim=1)
+            logits_f = torch.where(safe_valid.unsqueeze(1), logits.float(), float("-inf"))
             weights = torch.softmax(logits_f, dim=-1)
-            weights = weights * valid.unsqueeze(1).float() * any_valid.view(b, 1, 1).float()
+            weights = torch.where(
+                valid.unsqueeze(1) & any_valid.view(b, 1, 1),
+                weights,
+                0.0,
+            )
         else:
+            x_norm = self.norm(h_txt)  # [B, L, D]
+            logits = self.score(x_norm).transpose(1, 2)  # [B, H, L]
             weights = torch.softmax(logits.float(), dim=-1)
         x_heads = x_norm.view(b, seq_len, self.n_heads, self.d_head).transpose(1, 2)  # [B, H, L, d]
         pooled = torch.matmul(weights.unsqueeze(2).to(x_heads.dtype), x_heads)  # [B, H, 1, d]
@@ -356,12 +734,76 @@ class TransformerBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
         all_empty: bool = False,
         row_valid_mask: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int = 0,
+        batch_idx: torch.Tensor | None = None,
+        valid_u8: torch.Tensor | None = None,
+        skip_z: torch.Tensor | None = None,
+        uskip_gate: torch.Tensor | None = None,
+        is_vis_u8: torch.Tensor | None = None,
+        fp8_presynced: bool = False,
     ) -> torch.Tensor:
+        if cu_seqlens is not None:
+            assert batch_idx is not None and valid_u8 is not None
+            t_buf, d = x.shape
+
+            # 1. Fused (optional U-Skip +) Pre-RMSNorm + AdaLN-Single -> QKV
+            g0 = adaln_mod[:, 0, :] + self.adaln_tbl[0, :]
+            b0 = adaln_mod[:, 1, :] + self.adaln_tbl[1, :]
+            if skip_z is not None:
+                assert uskip_gate is not None and is_vis_u8 is not None
+                x, h = fused_uskip_rmsnorm_adaln_packed(
+                    x,
+                    skip_z,
+                    uskip_gate,
+                    is_vis_u8,
+                    self.norm1.weight,
+                    g0,
+                    b0,
+                    cu_seqlens,
+                    batch_idx,
+                    valid_u8,
+                    self.norm1.eps,
+                )
+            else:
+                h = fused_rmsnorm_adaln_packed(
+                    x, self.norm1.weight, g0, b0, cu_seqlens, batch_idx, valid_u8, self.norm1.eps
+                )
+            qkv = fp8_linear_forward(self.w_qkv, h, presynced=fp8_presynced)
+            # 2. Fused per-head QK-RMSNorm + 3D-mRoPE + zero-copy strided V
+            q, k, v = fused_qkv_qk_norm_rope_packed(
+                qkv, self.q_norm, self.k_norm, cos, sin, self.n_heads, self.d_head, 1e-6
+            )
+
+            # 3. Sync-free packed varlen FlashAttention + fused gated residual
+            attn_out = _run_varlen_flash_attn(q, k, v, cu_seqlens, max_seqlen).reshape(t_buf, d)
+            a2 = adaln_mod[:, 2, :] + self.adaln_tbl[2, :]
+            x = fused_gated_residual_packed(
+                x,
+                fp8_linear_forward(self.w_o, attn_out, presynced=fp8_presynced),
+                a2,
+                cu_seqlens,
+                batch_idx,
+                valid_u8,
+            )
+
+            # 4. Fused Pre-RMSNorm + AdaLN-Single -> SwiGLU FFN + fused gated residual
+            g3 = adaln_mod[:, 3, :] + self.adaln_tbl[3, :]
+            b4 = adaln_mod[:, 4, :] + self.adaln_tbl[4, :]
+            h2 = fused_rmsnorm_adaln_packed(
+                x, self.norm2.weight, g3, b4, cu_seqlens, batch_idx, valid_u8, self.norm2.eps
+            )
+            ffn_out = fused_swiglu_fp8_mlp(h2, self.w_gate_up, self.w_down, presynced=fp8_presynced)
+            a5 = adaln_mod[:, 5, :] + self.adaln_tbl[5, :]
+            return fused_gated_residual_packed(x, ffn_out, a5, cu_seqlens, batch_idx, valid_u8)
+
         b, n_tot, d = x.shape
 
         # 1. Pre-RMSNorm + AdaLN-Single -> QKV
         h = _apply_adaln(self.norm1(x), adaln_mod, self.adaln_tbl, 0, 1)
-        qkv = self.w_qkv(h).view(b, n_tot, 3, self.n_heads, self.d_head)
+        qkv = fp8_linear_forward(self.w_qkv, h, presynced=fp8_presynced).view(
+            b, n_tot, 3, self.n_heads, self.d_head
+        )
         q, k, v = qkv.unbind(dim=2)  # each [B, N, H, d_head]
         q = q.transpose(1, 2)  # [B, H, N, d_head]
         k = k.transpose(1, 2)
@@ -381,15 +823,20 @@ class TransformerBlock(nn.Module):
         else:
             attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
             if row_valid_mask is not None:
-                attn_out = attn_out * row_valid_mask.to(attn_out.dtype)
+                attn_out = torch.where(row_valid_mask, attn_out, 0.0)
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, n_tot, d)
-        x = _apply_gated_residual(x, self.w_o(attn_out), adaln_mod, self.adaln_tbl, 2)
+        x = _apply_gated_residual(
+            x,
+            fp8_linear_forward(self.w_o, attn_out, presynced=fp8_presynced),
+            adaln_mod,
+            self.adaln_tbl,
+            2,
+        )
 
         # 4. Pre-RMSNorm + AdaLN-Single -> SwiGLU FFN
         h2 = _apply_adaln(self.norm2(x), adaln_mod, self.adaln_tbl, 3, 4)
-        gate, up = self.w_gate_up(h2).chunk(2, dim=-1)
-        ffn_out = self.w_down(F.silu(gate) * up)
+        ffn_out = fused_swiglu_fp8_mlp(h2, self.w_gate_up, self.w_down, presynced=fp8_presynced)
         x = _apply_gated_residual(x, ffn_out, adaln_mod, self.adaln_tbl, 5)
         return x
 
@@ -412,16 +859,37 @@ class ConvNeXtBlock(nn.Module):
         _tag_muon(self.pw1.weight, num_slices=1)
         _tag_muon(self.pw2.weight, num_slices=1)
 
-    def forward(self, x_nhwc: torch.Tensor, adaln_conv: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x_nhwc: torch.Tensor, adaln_conv: torch.Tensor, fp8_presynced: bool = False
+    ) -> torch.Tensor:
         # x_nhwc: [B, H16, W16, C]
         b, h16, w16, c = x_nhwc.shape
-        dw_in = x_nhwc.permute(0, 3, 1, 2)
-        dw_out = self.dw_conv(dw_in).permute(0, 2, 3, 1)  # [B, H16, W16, C]
+        if (
+            x_nhwc.is_cuda
+            and self.dw_conv.bias is None
+            and self.dw_conv.kernel_size == (7, 7)
+            and self.dw_conv.stride == (1, 1)
+            and self.dw_conv.padding == (3, 3)
+            and self.dw_conv.dilation == (1, 1)
+            and self.dw_conv.padding_mode == "zeros"
+            and self.dw_conv.groups == c
+        ):
+            dw_out = torch.ops.udit.dwconv7x7_nhwc_fwd(x_nhwc, self.dw_conv.weight)
+        else:
+            dw_in = x_nhwc.permute(0, 3, 1, 2)
+            dw_out = self.dw_conv(dw_in).permute(0, 2, 3, 1)  # [B, H16, W16, C]
         dw_flat = dw_out.reshape(b, h16 * w16, c)
-        h = _apply_adaln(self.norm(dw_flat), adaln_conv, self.adaln_tbl, 0, 1)
-        h = self.pw2(F.gelu(self.pw1(h)))
-        out_flat = _apply_gated_residual(
-            x_nhwc.reshape(b, h16 * w16, c), h, adaln_conv, self.adaln_tbl, 2
+        g0 = adaln_conv[:, 0, :] + self.adaln_tbl[0, :]
+        b0 = adaln_conv[:, 1, :] + self.adaln_tbl[1, :]
+        h = fused_rmsnorm_adaln(dw_flat, self.norm.weight, g0, b0, self.norm.eps)
+        a2 = adaln_conv[:, 2, :] + self.adaln_tbl[2, :]
+        out_flat = fused_convnext_fp8_mlp_and_residual(
+            x_nhwc.reshape(b, h16 * w16, c),
+            h,
+            self.pw1,
+            self.pw2,
+            a2,
+            presynced=fp8_presynced,
         )
         return out_flat.reshape(b, h16, w16, c)
 
@@ -669,11 +1137,9 @@ class UDiTModel(nn.Module):
 
     def refresh_fp8_weights(self) -> None:
         """Refresh cached FP8 weights for all enabled `FastFP8Linear` layers."""
-        fp8_mods = getattr(self, "_fp8_linears", None)
-        if not fp8_mods:
-            return
-        for mod in fp8_mods:
-            mod.refresh_fp8_weight()
+        from .fp8_linear import refresh_fp8_weights as _refresh_fp8
+
+        _refresh_fp8(self)
 
     def compile_blocks(self, *, dynamic: bool = True) -> None:
         """Apply regional `torch.compile` per repeated block without altering `state_dict` keys.
@@ -725,10 +1191,11 @@ class UDiTModel(nn.Module):
         x_nhwc: torch.Tensor,
         adaln_conv: torch.Tensor,
         use_ckpt: bool,
+        fp8_presynced: bool = False,
     ) -> torch.Tensor:
         if use_ckpt:
-            return torch_checkpoint(blk, x_nhwc, adaln_conv, use_reentrant=False)
-        return blk(x_nhwc, adaln_conv)
+            return torch_checkpoint(blk, x_nhwc, adaln_conv, fp8_presynced, use_reentrant=False)
+        return blk(x_nhwc, adaln_conv, fp8_presynced)
 
     def _run_dit_block(
         self,
@@ -739,10 +1206,84 @@ class UDiTModel(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None,
         use_ckpt: bool,
+        fp8_presynced: bool = False,
     ) -> torch.Tensor:
         if use_ckpt:
-            return torch_checkpoint(blk, x, adaln_mod, cos, sin, attn_mask, use_reentrant=False)
-        return blk(x, adaln_mod, cos, sin, attn_mask)
+            return torch_checkpoint(
+                blk,
+                x,
+                adaln_mod,
+                cos,
+                sin,
+                attn_mask,
+                False,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                fp8_presynced,
+                use_reentrant=False,
+            )
+        return blk(x, adaln_mod, cos, sin, attn_mask, fp8_presynced=fp8_presynced)
+
+    def _run_dit_block_packed(
+        self,
+        blk: TransformerBlock,
+        x: torch.Tensor,
+        adaln_mod: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        batch_idx: torch.Tensor,
+        valid_u8: torch.Tensor,
+        use_ckpt: bool,
+        skip_z: torch.Tensor | None = None,
+        uskip_gate: torch.Tensor | None = None,
+        is_vis_u8: torch.Tensor | None = None,
+        fp8_presynced: bool = False,
+    ) -> torch.Tensor:
+        if use_ckpt:
+            return torch_checkpoint(
+                blk,
+                x,
+                adaln_mod,
+                cos,
+                sin,
+                None,
+                False,
+                None,
+                cu_seqlens,
+                max_seqlen,
+                batch_idx,
+                valid_u8,
+                skip_z,
+                uskip_gate,
+                is_vis_u8,
+                fp8_presynced,
+                use_reentrant=False,
+            )
+        return blk(
+            x,
+            adaln_mod,
+            cos,
+            sin,
+            None,
+            False,
+            None,
+            cu_seqlens,
+            max_seqlen,
+            batch_idx,
+            valid_u8,
+            skip_z,
+            uskip_gate,
+            is_vis_u8,
+            fp8_presynced,
+        )
 
     def forward(
         self,
@@ -776,6 +1317,16 @@ class UDiTModel(nn.Module):
             raise ValueError(
                 f"Latent spatial dims must be divisible by 4 (image % 32 == 0), got ({h8}, {w8})"
             )
+        fp8_presynced = False
+        if self.training and not torch.compiler.is_compiling():
+            fp8_mods = getattr(self, "_fp8_linears", None)
+            if fp8_mods:
+                has_pre_hooks = any(
+                    bool(getattr(mod, "_forward_pre_hooks", None)) for mod in fp8_mods
+                )
+                for mod in fp8_mods:
+                    mod.ensure_fp8_weight()
+                fp8_presynced = not has_pre_hooks
         h16, w16 = h8 // 2, w8 // 2
         h32, w32 = h8 // 4, w8 // 4
         n_img = h32 * w32
@@ -795,7 +1346,13 @@ class UDiTModel(nn.Module):
         )
 
         # 1. Text Projector + Masked Attention Pooler + Global Conditioning
-        h_txt = self.txt_proj(self.txt_proj_norm(txt_hidden))
+        # Zero masked pad slots up-front so arbitrary/non-finite pad values never leak into fwd/bwd.
+        txt_in = (
+            torch.where(text_mask.bool().unsqueeze(-1), txt_hidden, 0.0)
+            if text_mask is not None
+            else txt_hidden
+        )
+        h_txt = self.txt_proj(self.txt_proj_norm(txt_in))
         c_pool = self.txt_pooler(h_txt, text_mask)
 
         t_sin = sinusoidal_timestep_embedding(t, self.cfg.time_sin_dim).to(dtype)
@@ -808,17 +1365,18 @@ class UDiTModel(nn.Module):
         adaln_conv = self.adaln_conv(e_silu).view(b, 3, c)
 
         # Text Refiner (1D-RoPE, bidirectional with pad isolation)
-        cos_txt, sin_txt = compute_1d_rope_cos_sin(seq_len, self.cfg.rope_theta, device)
-        txt_attn_mask, txt_row_valid = self._build_text_attn_mask(text_mask)
-        for blk in self.text_refiner:
-            h_txt = blk(
-                h_txt,
-                adaln_dit,
-                cos_txt,
-                sin_txt,
-                txt_attn_mask,
-                row_valid_mask=txt_row_valid,
-            )
+        if seq_len > 0:
+            cos_txt, sin_txt = compute_1d_rope_cos_sin(seq_len, self.cfg.rope_theta, device)
+            txt_attn_mask, txt_row_valid = self._build_text_attn_mask(text_mask)
+            for blk in self.text_refiner:
+                h_txt = blk(
+                    h_txt,
+                    adaln_dit,
+                    cos_txt,
+                    sin_txt,
+                    txt_attn_mask,
+                    row_valid_mask=txt_row_valid,
+                )
 
         # 2. Input Stem (stride 8 -> stride 16)
         x_unshuf = F.pixel_unshuffle(x_t, 2)  # [B, 128, H/16, W/16]
@@ -827,7 +1385,11 @@ class UDiTModel(nn.Module):
         # 3. Encoder ConvNeXt (stride 16)
         for idx, blk in enumerate(self.enc_conv):
             h_conv = self._run_convnext(
-                blk, h_conv, adaln_conv, self._should_ckpt_conv(idx, conv_ckpt_mode)
+                blk,
+                h_conv,
+                adaln_conv,
+                self._should_ckpt_conv(idx, conv_ckpt_mode),
+                fp8_presynced,
             )
         h_enc64 = h_conv  # saved for skip fusion after Upsample
 
@@ -836,18 +1398,27 @@ class UDiTModel(nn.Module):
         h_img = h_img.permute(0, 2, 3, 1).reshape(b, n_img, d)  # [B, N_img, D]
 
         # 4b. Micro-Diffusion / MaskDiT Token Masking (before Core DiT)
+        if visible_indices is None and not (0.0 <= mask_ratio < 1.0):
+            raise ValueError(f"mask_ratio must be in [0, 1), got {mask_ratio}")
         do_mask = visible_indices is not None or mask_ratio > 0.0
         if do_mask:
             if visible_indices is None:
-                if not (0.0 < mask_ratio < 1.0):
-                    raise ValueError(f"mask_ratio must be in [0, 1), got {mask_ratio}")
                 n_vis = max(1, int(round(n_img * (1.0 - mask_ratio))))
                 rand_scores = torch.rand((b, n_img), device=device, generator=mask_generator)
                 vis_idx = torch.topk(rand_scores, k=n_vis, dim=1, largest=False).indices
                 vis_idx, _ = torch.sort(vis_idx, dim=1)
             else:
+                if visible_indices.ndim != 2 or int(visible_indices.shape[0]) != b:
+                    raise ValueError(
+                        f"visible_indices must have shape ({b}, N_vis), "
+                        f"got {tuple(visible_indices.shape)}"
+                    )
+                n_vis = int(visible_indices.shape[1])
+                if not (1 <= n_vis <= n_img):
+                    raise ValueError(
+                        f"visible_indices length N_vis={n_vis} must be in [1, {n_img}]"
+                    )
                 vis_idx = visible_indices.to(device=device, dtype=torch.long)
-                n_vis = int(vis_idx.shape[1])
 
             vis_mask_flat = torch.zeros((b, n_img), device=device, dtype=torch.bool)
             vis_mask_flat.scatter_(1, vis_idx, True)
@@ -875,35 +1446,168 @@ class UDiTModel(nn.Module):
             visible_indices=vis_idx,
             device=device,
         )
-        joint_mask = self._build_joint_attn_mask(text_mask, b, seq_len, n_vis, device)
-
         half = self.cfg.n_dit_blocks // 2
         uskip_saved: list[torch.Tensor | None] = [None] * half
         repa_pred: torch.Tensor | None = None
 
-        for i, blk in enumerate(self.dit_blocks):
-            if i >= half:
-                src_i = (self.cfg.n_dit_blocks - 1) - i
-                skip_z = uskip_saved[src_i]
-                assert skip_z is not None
-                gate = self.uskip_gates[src_i].view(1, 1, d)
+        use_packed_flash = (
+            _CAN_VARLEN_FLASH
+            and text_mask is not None
+            and device.type == "cuda"
+            and dtype in (torch.bfloat16, torch.float16)
+            and self.cfg.d_head <= 256
+        )
+        if use_packed_flash:
+            assert text_mask is not None
+            n_tot = seq_len + n_vis
+            total_slots = b * n_tot
+            with torch.no_grad():
+                valid_txt = text_mask.bool()
+                valid_vis = torch.ones((b, n_vis), device=device, dtype=torch.bool)
+                valid_k = torch.cat([valid_txt, valid_vis], dim=1)  # [B, N_tot]
+
+                seqlens = valid_k.sum(dim=1, dtype=torch.int32)
+                cu_seqlens = torch.zeros((b + 1,), device=device, dtype=torch.int32)
+                torch.cumsum(seqlens, dim=0, out=cu_seqlens[1:])
+
+                flat_valid = valid_k.reshape(-1)
+                packed_slot = torch.cumsum(flat_valid.to(torch.int64), dim=0) - 1
+                dst_slot = torch.where(flat_valid, packed_slot, total_slots)
+
+                half_d = self.cfg.d_head // 2
+                cos_flat = cos_dit.squeeze(1).expand(b, n_tot, half_d).reshape(total_slots, half_d)
+                sin_flat = sin_dit.squeeze(1).expand(b, n_tot, half_d).reshape(total_slots, half_d)
+                cos_p = (
+                    torch.zeros((total_slots + 1, half_d), device=device, dtype=cos_dit.dtype)
+                    .index_copy_(0, dst_slot, cos_flat)[:total_slots]
+                    .unsqueeze(1)
+                    .contiguous()
+                    .clone()
+                )
+                sin_p = (
+                    torch.zeros((total_slots + 1, half_d), device=device, dtype=sin_dit.dtype)
+                    .index_copy_(0, dst_slot, sin_flat)[:total_slots]
+                    .unsqueeze(1)
+                    .contiguous()
+                    .clone()
+                )
+                b_ids_flat = (
+                    torch.arange(b, device=device, dtype=torch.int32)
+                    .unsqueeze(1)
+                    .expand(b, n_tot)
+                    .reshape(-1)
+                )
+                batch_idx = (
+                    torch.zeros((total_slots + 1,), device=device, dtype=torch.int32)
+                    .index_copy_(0, dst_slot, b_ids_flat)[:total_slots]
+                    .clone()
+                )
+                valid_u8 = (
+                    torch.arange(total_slots, device=device, dtype=torch.int32) < cu_seqlens[-1]
+                ).to(torch.uint8)
+                vis_packed_idx = dst_slot.view(b, n_tot)[:, seq_len:].reshape(-1)
                 if self.cfg.uskip_visual_only:
-                    z_vis_upd = z[:, seq_len:, :] + gate * skip_z[:, seq_len:, :]
-                    z = torch.cat([z[:, :seq_len, :], z_vis_upd], dim=1)
+                    is_vis_flat = torch.cat(
+                        [
+                            torch.zeros((b, seq_len), device=device, dtype=torch.uint8),
+                            torch.ones((b, n_vis), device=device, dtype=torch.uint8),
+                        ],
+                        dim=1,
+                    ).reshape(-1)
+                    is_vis_u8 = (
+                        torch.zeros((total_slots + 1,), device=device, dtype=torch.uint8)
+                        .index_copy_(0, dst_slot, is_vis_flat)[:total_slots]
+                        .clone()
+                    )
                 else:
-                    z = z + gate * skip_z
-                uskip_saved[src_i] = None
+                    is_vis_u8 = valid_u8
 
-            z = self._run_dit_block(blk, z, adaln_dit, cos_dit, sin_dit, joint_mask, use_ckpt_dit)
+            # Materialize z_p as a non-view tensor so dit_blocks[0] shares the exact Dynamo frame
+            # with dit_blocks[1..25] (avoiding x._base view-vs-non-view recompilation guards).
+            z_p = (
+                torch.zeros((total_slots + 1, d), device=device, dtype=dtype)
+                .index_copy(0, dst_slot, z.reshape(total_slots, d))[:total_slots]
+                .clone()
+            )
 
-            if i < half:
-                uskip_saved[i] = z
+            for i, blk in enumerate(self.dit_blocks):
+                skip_z: torch.Tensor | None = None
+                uskip_gate: torch.Tensor | None = None
+                if i == half:
+                    # For the middle decoder block (i == half), skip_z aliases z_p; apply inline
+                    # so Dynamo never sees duplicate tensor inputs to autograd.Function.apply.
+                    src_i = (self.cfg.n_dit_blocks - 1) - i
+                    uskip_saved[src_i] = None
+                    gate = self.uskip_gates[src_i].view(1, d)
+                    z_p = z_p + (gate * z_p) * is_vis_u8.to(dtype).unsqueeze(1)
+                elif i > half:
+                    src_i = (self.cfg.n_dit_blocks - 1) - i
+                    skip_z = uskip_saved[src_i]
+                    assert skip_z is not None
+                    uskip_gate = self.uskip_gates[src_i]
+                    uskip_saved[src_i] = None
 
-            if run_repa and self.repa_head is not None and i == self.cfg.repa_tap_block:
-                repa_pred = self.repa_head(z[:, seq_len:, :])
+                z_p = self._run_dit_block_packed(
+                    blk,
+                    z_p,
+                    adaln_dit,
+                    cos_p,
+                    sin_p,
+                    cu_seqlens,
+                    n_tot,
+                    batch_idx,
+                    valid_u8,
+                    use_ckpt_dit,
+                    skip_z,
+                    uskip_gate,
+                    is_vis_u8 if skip_z is not None else None,
+                    fp8_presynced,
+                )
 
-        # 5b. Unmask: drop text, scatter visible tokens back onto full H32 x W32 grid
-        h_vis_out = z[:, seq_len:, :]
+                if i < half:
+                    uskip_saved[i] = z_p
+
+                if run_repa and self.repa_head is not None and i == self.cfg.repa_tap_block:
+                    vis_toks = z_p.index_select(0, vis_packed_idx).view(b, n_vis, d)
+                    repa_pred = self.repa_head(vis_toks)
+
+            # 5b. Unmask: gather packed visual tokens back into [B, N_vis, D]
+            h_vis_out = z_p.index_select(0, vis_packed_idx).view(b, n_vis, d)
+        else:
+            joint_mask = self._build_joint_attn_mask(text_mask, b, seq_len, n_vis, device)
+
+            for i, blk in enumerate(self.dit_blocks):
+                if i >= half:
+                    src_i = (self.cfg.n_dit_blocks - 1) - i
+                    skip_z = uskip_saved[src_i]
+                    assert skip_z is not None
+                    gate = self.uskip_gates[src_i].view(1, 1, d)
+                    if self.cfg.uskip_visual_only:
+                        z_vis_upd = z[:, seq_len:, :] + gate * skip_z[:, seq_len:, :]
+                        z = torch.cat([z[:, :seq_len, :], z_vis_upd], dim=1)
+                    else:
+                        z = z + gate * skip_z
+                    uskip_saved[src_i] = None
+
+                z = self._run_dit_block(
+                    blk,
+                    z,
+                    adaln_dit,
+                    cos_dit,
+                    sin_dit,
+                    joint_mask,
+                    use_ckpt_dit,
+                    fp8_presynced,
+                )
+
+                if i < half:
+                    uskip_saved[i] = z
+
+                if run_repa and self.repa_head is not None and i == self.cfg.repa_tap_block:
+                    repa_pred = self.repa_head(z[:, seq_len:, :])
+
+            # 5b. Unmask: drop text, scatter visible tokens back onto full H32 x W32 grid
+            h_vis_out = z[:, seq_len:, :]
         if vis_idx is not None:
             mask_canvas = self.mask_token.to(dtype).expand(b, n_img, d)
             scatter_idx = vis_idx.unsqueeze(-1).expand(b, n_vis, d)
@@ -912,10 +1616,17 @@ class UDiTModel(nn.Module):
             h_full = h_vis_out
 
         # 6. Upsample (stride 32 -> stride 16) + Skip Fusion
-        up = self.up_conv(h_full).view(b, h32, w32, 4 * c).permute(0, 3, 1, 2).contiguous()
-        up = F.pixel_shuffle(up, 2).permute(0, 2, 3, 1).contiguous()  # [B, H16, W16, C]
+        # Direct NHWC pixel-shuffle avoids intermediate NCHW contiguous copies.
+        up = (
+            fp8_linear_forward(self.up_conv, h_full, presynced=fp8_presynced)
+            .view(b, h32, w32, c, 2, 2)
+            .permute(0, 1, 4, 2, 5, 3)
+            .reshape(b, h16, w16, c)
+        )
         fused = torch.cat([up, h_enc64], dim=-1)  # [B, H16, W16, 2C]
-        h_dec = self.skip_conv(self.skip_norm(fused))  # [B, H16, W16, C]
+        h_dec = fp8_linear_forward(
+            self.skip_conv, self.skip_norm(fused), presynced=fp8_presynced
+        )  # [B, H16, W16, C]
 
         # 7. Decoder ConvNeXt (stride 16)
         for idx, blk in enumerate(self.dec_conv):
@@ -924,15 +1635,14 @@ class UDiTModel(nn.Module):
                 h_dec,
                 adaln_conv,
                 self._should_ckpt_conv(len(self.enc_conv) + idx, conv_ckpt_mode),
+                fp8_presynced,
             )
 
         # 8. Output Head (stride 16 -> stride 8)
-        h_out = _apply_adaln(
-            self.out_norm(h_dec.view(b, h16 * w16, c)),
-            adaln_conv,
-            self.out_adaln_tbl,
-            0,
-            1,
+        g_out = adaln_conv[:, 0, :] + self.out_adaln_tbl[0, :]
+        b_out = adaln_conv[:, 1, :] + self.out_adaln_tbl[1, :]
+        h_out = fused_rmsnorm_adaln(
+            h_dec.reshape(b, h16 * w16, c), self.out_norm.weight, g_out, b_out, self.out_norm.eps
         )
         h_out_nchw = h_out.view(b, h16, w16, c).permute(0, 3, 1, 2).contiguous()
         v_pred = F.pixel_shuffle(self.out_conv(h_out_nchw), 2)  # [B, 32, H/8, W/8]
@@ -975,14 +1685,20 @@ def compute_masked_repa_loss(
     `(2*iy:2*iy+2, 2*ix:2*ix+2)` in `[B, H/16, W/16, 64]`.
     """
     b, h16, w16, d_dino = dino_target.shape
+    if h16 % 2 != 0 or w16 % 2 != 0:
+        raise ValueError(
+            f"dino_target spatial dims must be even (2x2 stride-32 blocks), got ({h16}, {w16})"
+        )
     h32, w32 = h16 // 2, w16 // 2
     target_grid = (
-        dino_target.view(b, h32, 2, w32, 2, d_dino)
+        dino_target.reshape(b, h32, 2, w32, 2, d_dino)
         .permute(0, 1, 3, 2, 4, 5)
         .reshape(b, h32 * w32, 2, 2, d_dino)
     )
     if visible_indices is not None:
-        idx = visible_indices.view(b, -1, 1, 1, 1).expand(b, visible_indices.shape[1], 2, 2, d_dino)
+        idx = visible_indices.reshape(b, -1, 1, 1, 1).expand(
+            b, visible_indices.shape[1], 2, 2, d_dino
+        )
         target_vis = torch.gather(target_grid, dim=1, index=idx)
     else:
         target_vis = target_grid

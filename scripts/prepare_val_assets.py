@@ -24,6 +24,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from fp8_pipeline.config import load_config  # noqa: E402
+from fp8_pipeline.device import resolve_accelerator, xla_sync  # noqa: E402
 from fp8_pipeline.models import ModelsManifest  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -188,7 +189,7 @@ NEGATIVE_PROMPT = "low quality"
 
 def _atomic_save(obj: Any, dst_path: Path) -> None:
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
+    tmp_path = dst_path.with_name(f"{dst_path.name}.{os.getpid()}.tmp")
     tmp_path.unlink(missing_ok=True)
     try:
         torch.save(obj, tmp_path)
@@ -203,7 +204,11 @@ def _encode_single(
     tokenizer: Any,
     hidden_idx: int,
     max_length: int,
-    device: str,
+    device: Any,
+    *,
+    backend: str = "cpu",
+    expected_hidden_size: int = 1024,
+    label: str = "",
 ) -> torch.Tensor:
     toks = tokenizer(
         [text],
@@ -222,6 +227,7 @@ def _encode_single(
         input_ids = torch.tensor([[int(fallback_id)]], dtype=torch.long)
         attn_mask = torch.tensor([[1]], dtype=torch.long)
 
+    valid_cpu = attn_mask[0].bool().detach().cpu()
     input_ids = input_ids.to(device)
     attn_mask = attn_mask.to(device)
     with torch.inference_mode():
@@ -232,50 +238,108 @@ def _encode_single(
             use_cache=False,
         )
         hs = out.hidden_states[hidden_idx][0]  # [L_real, D]
-        valid = attn_mask[0].bool()
-        real_hs = hs[valid].detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        if backend == "xla":
+            xla_sync()
+        hs_cpu = hs.detach().cpu()
+        real_hs = hs_cpu[valid_cpu].to(dtype=torch.bfloat16).contiguous()
+
+    if (
+        real_hs.ndim != 2
+        or int(real_hs.shape[0]) < 1
+        or int(real_hs.shape[-1]) != expected_hidden_size
+    ):
+        raise RuntimeError(
+            f"Unexpected text embedding shape {tuple(real_hs.shape)} for {label or repr(text)}; "
+            f"expected (L>=1, {expected_hidden_size})."
+        )
+    if not bool(torch.isfinite(real_hs).all()):
+        raise RuntimeError(
+            f"Non-finite values (NaN/Inf) in encoded text embedding for {label or repr(text)}."
+        )
     return real_hs
 
 
 def prepare_assets(
     pipeline_config_path: Path,
-    out_dir: Path,
-    device: str = "cuda",
+    out_dir: Path | None = None,
+    device: str = "auto",
     max_length: int = 128,
 ) -> tuple[Path, Path]:
     """Encode and atomically persist `null_text_emb.pt` and `val_prompts.pt`."""
     from transformers import AutoModel, AutoTokenizer
 
+    if max_length < 1:
+        raise ValueError(f"max_length must be >= 1, got {max_length}.")
+
     cfg = load_config(pipeline_config_path)
+    target_dir = out_dir if out_dir is not None else cfg.env.state_dir
     manifest = ModelsManifest.load(cfg.models_manifest_path)
-    hidden_idx = int(
-        cfg.raw.get("models", {}).get("text_encoder", {}).get("hidden_state_index", -2)
+    txt_cfg = (cfg.raw.get("models") or {}).get("text_encoder") or {}
+    hidden_idx = int(txt_cfg.get("hidden_state_index", -2))
+    expected_hidden_size = int(txt_cfg.get("expected_hidden_size", 1024))
+    backend, use_dev = resolve_accelerator(
+        requested_device=device,
+        accelerator=cfg.runtime.accelerator,
     )
-    use_dev = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
 
     logger.info("Loading Qwen3.5-0.8B from %s on %s...", manifest.text_encoder.local_dir, use_dev)
-    tokenizer = AutoTokenizer.from_pretrained(manifest.text_encoder.local_dir)
+    tokenizer = AutoTokenizer.from_pretrained(
+        manifest.text_encoder.local_dir,
+        token=cfg.env.hf_token,
+    )
     tokenizer.padding_side = "right"
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    full_model = AutoModel.from_pretrained(
-        manifest.text_encoder.local_dir,
-        dtype=torch.bfloat16,
-    ).eval()
-    lm = getattr(full_model, "language_model", full_model)
-    if lm is not full_model:
-        del full_model
-        gc.collect()
-    lm = lm.to(use_dev)
-
+    lm: Any = None
     try:
-        null_emb = _encode_single("", lm, tokenizer, hidden_idx, max_length, use_dev)
-        neg_emb = _encode_single(NEGATIVE_PROMPT, lm, tokenizer, hidden_idx, max_length, use_dev)
+        full_model = AutoModel.from_pretrained(
+            manifest.text_encoder.local_dir,
+            dtype=torch.bfloat16,
+            token=cfg.env.hf_token,
+        ).eval()
+        lm = getattr(full_model, "language_model", full_model)
+        if lm is not full_model:
+            del full_model
+            gc.collect()
+        lm = lm.to(use_dev)
+
+        null_emb = _encode_single(
+            "",
+            lm,
+            tokenizer,
+            hidden_idx,
+            max_length,
+            use_dev,
+            backend=backend,
+            expected_hidden_size=expected_hidden_size,
+            label="null_prompt",
+        )
+        neg_emb = _encode_single(
+            NEGATIVE_PROMPT,
+            lm,
+            tokenizer,
+            hidden_idx,
+            max_length,
+            use_dev,
+            backend=backend,
+            expected_hidden_size=expected_hidden_size,
+            label="negative_prompt",
+        )
 
         encoded_prompts: list[dict[str, Any]] = []
         for entry in VAL_PROMPTS:
-            emb = _encode_single(entry["prompt"], lm, tokenizer, hidden_idx, max_length, use_dev)
+            emb = _encode_single(
+                entry["prompt"],
+                lm,
+                tokenizer,
+                hidden_idx,
+                max_length,
+                use_dev,
+                backend=backend,
+                expected_hidden_size=expected_hidden_size,
+                label=str(entry["name"]),
+            )
             encoded_prompts.append(
                 {
                     "name": entry["name"],
@@ -288,13 +352,14 @@ def prepare_assets(
                 }
             )
     finally:
-        del lm
+        if lm is not None:
+            del lm
         gc.collect()
-        if use_dev == "cuda":
+        if backend == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    null_path = out_dir / "null_text_emb.pt"
-    val_path = out_dir / "val_prompts.pt"
+    null_path = target_dir / "null_text_emb.pt"
+    val_path = target_dir / "val_prompts.pt"
     _atomic_save(
         {
             "emb": null_emb,
@@ -331,10 +396,22 @@ def main() -> int:
         description="Precompute null_text_emb.pt and val_prompts.pt with Qwen3.5-0.8B."
     )
     parser.add_argument("--pipeline-config", type=Path, default=Path("config.yaml"))
-    parser.add_argument("--out-dir", type=Path, default=Path("pipeline_state"))
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory (defaults to cfg.env.state_dir).",
+    )
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Accelerator device (auto, cuda, cuda:<idx>, xla, tpu, or cpu).",
+    )
     parser.add_argument("--max-length", type=int, default=128)
     args = parser.parse_args()
+
+    if args.max_length < 1:
+        parser.error("--max-length must be >= 1.")
 
     logging.basicConfig(
         level=logging.INFO,

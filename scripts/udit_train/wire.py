@@ -22,6 +22,39 @@ WIRE_VERSION = 1
 _WIRE_PREFIX_STRUCT = struct.Struct("<8sII")
 _SAMPLE_OVERHEAD_BYTES = 512
 _KNOWN_EXTS = (".latent.u8", ".dino.u8", ".text.u8", ".meta.json")
+MAX_WIRE_HEADER_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_WIRE_FRAME_BYTES = 512 * 1024 * 1024  # 512 MiB
+_ZERO_PAD_MV = memoryview(bytes(65_536))
+_ONE_MASK_MV = memoryview(bytes([1]) * 4096)
+
+
+def _validate_int(val: Any, name: str, *, min_val: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Expected integer for {name}, got {val!r}")
+    if val < min_val:
+        raise ValueError(f"Expected {name} >= {min_val}, got {val}")
+    return val
+
+
+def _validate_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Expected finite number for {name}, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"Expected finite number for {name}, got {val!r}")
+    return out
+
+
+def _validate_shape(val: Any, name: str, rank: int, *, min_dim: int = 1) -> tuple[int, ...]:
+    if not isinstance(val, (list, tuple)) or len(val) != rank:
+        raise ValueError(f"Expected {rank}D shape for {name}, got {val!r}")
+    return tuple(_validate_int(d, f"{name}[{i}]", min_val=min_dim) for i, d in enumerate(val))
+
+
+def _validate_scales(val: Any, name: str, expected_len: int) -> list[float]:
+    if not isinstance(val, (list, tuple)) or len(val) != expected_len:
+        raise ValueError(f"Expected {expected_len} scale(s) for {name}, got {val!r}")
+    return [_validate_finite_float(s, f"{name}[{i}]") for i, s in enumerate(val)]
 
 
 @dataclass(slots=True)
@@ -72,23 +105,32 @@ def _build_compact_sample(prefix: str, files: dict[str, bytes]) -> CompactFP8Sam
     if meta_raw is None or latent_raw is None or text_raw is None:
         return None
 
-    meta = json.loads(meta_raw.decode("utf-8"))
-    tinfo = meta["tensors"]
-    lat_info = tinfo["latent"]
-    txt_info = tinfo["text_emb"]
+    try:
+        meta = json.loads(meta_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed .meta.json for {prefix}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"Expected JSON object in .meta.json for {prefix}")
 
-    lat_shape = tuple(int(d) for d in lat_info["shape"])
-    if len(lat_shape) != 3:
-        raise ValueError(f"Expected 3D latent shape for {prefix}, got {lat_shape}")
+    tinfo = meta.get("tensors")
+    if not isinstance(tinfo, dict):
+        raise ValueError(f"Missing/invalid 'tensors' in .meta.json for {prefix}")
+    lat_info = tinfo.get("latent")
+    txt_info = tinfo.get("text_emb")
+    if not isinstance(lat_info, dict) or not isinstance(txt_info, dict):
+        raise ValueError(f"Missing latent/text_emb metadata for {prefix}")
+
+    lat_shape = _validate_shape(lat_info.get("shape"), f"{prefix}.latent.shape", 3, min_dim=1)
     if len(latent_raw) != math.prod(lat_shape):
         raise ValueError(
             f"Latent byte size mismatch for {prefix}: {len(latent_raw)} != {math.prod(lat_shape)}"
         )
 
-    txt_shape = tuple(int(d) for d in txt_info["shape"])
-    if len(txt_shape) != 2:
-        raise ValueError(f"Expected 2D text shape for {prefix}, got {txt_shape}")
-    text_len, text_dim = txt_shape
+    txt_shape_raw = txt_info.get("shape")
+    if not isinstance(txt_shape_raw, (list, tuple)) or len(txt_shape_raw) != 2:
+        raise ValueError(f"Expected 2D text shape for {prefix}, got {txt_shape_raw!r}")
+    text_len = _validate_int(txt_shape_raw[0], f"{prefix}.text_emb.shape[0]", min_val=0)
+    text_dim = _validate_int(txt_shape_raw[1], f"{prefix}.text_emb.shape[1]", min_val=1)
     if len(text_raw) != text_len * text_dim:
         raise ValueError(
             f"Text byte size mismatch for {prefix}: {len(text_raw)} != {text_len * text_dim}"
@@ -103,33 +145,37 @@ def _build_compact_sample(prefix: str, files: dict[str, bytes]) -> CompactFP8Sam
         if ".dino.u8" not in files:
             return None
         dino_info = tinfo["dino_pca"]
+        if not isinstance(dino_info, dict):
+            raise ValueError(f"Invalid dino_pca metadata for {prefix}")
         dino_raw = files[".dino.u8"]
-        ds = tuple(int(d) for d in dino_info["shape"])
-        if len(ds) != 3:
-            raise ValueError(f"Expected 3D dino shape for {prefix}, got {ds}")
+        ds = _validate_shape(dino_info.get("shape"), f"{prefix}.dino_pca.shape", 3, min_dim=1)
         if len(dino_raw) != math.prod(ds):
             raise ValueError(
                 f"DINO byte size mismatch for {prefix}: {len(dino_raw)} != {math.prod(ds)}"
             )
         dino_shape = (ds[0], ds[1], ds[2])
-        dino_scale = float(dino_info["scale"])
+        dino_scale = _validate_finite_float(dino_info.get("scale"), f"{prefix}.dino_pca.scale")
         has_dino = True
 
-    bh, bw = int(meta["bucket_hw"][0]), int(meta["bucket_hw"][1])
+    bucket_hw = _validate_shape(meta.get("bucket_hw"), f"{prefix}.bucket_hw", 2, min_dim=1)
+    bh, bw = bucket_hw[0], bucket_hw[1]
     if bh % 32 != 0 or bw % 32 != 0:
         raise ValueError(f"Bucket hw must be divisible by 32 for {prefix}, got {(bh, bw)}")
+
+    latent_scale = _validate_finite_float(lat_info.get("scale"), f"{prefix}.latent.scale")
+    text_scale = _validate_finite_float(txt_info.get("scale"), f"{prefix}.text_emb.scale")
 
     return CompactFP8Sample(
         latent_bytes=latent_raw,
         latent_shape=(lat_shape[0], lat_shape[1], lat_shape[2]),
-        latent_scale=float(lat_info["scale"]),
+        latent_scale=latent_scale,
         dino_bytes=dino_raw,
         dino_shape=dino_shape,
         dino_scale=dino_scale,
         text_bytes=text_raw,
-        text_len=int(text_len),
-        text_dim=int(text_dim),
-        text_scale=float(txt_info["scale"]),
+        text_len=text_len,
+        text_dim=text_dim,
+        text_scale=text_scale,
         bucket_hw=(bh, bw),
         has_dino=has_dino,
         orig_id=str(meta.get("orig_id", "")),
@@ -143,8 +189,16 @@ def _is_entry_ready(files: dict[str, bytes]) -> bool:
     meta_raw = files.get(".meta.json")
     if meta_raw is None or ".latent.u8" not in files or ".text.u8" not in files:
         return False
-    meta = json.loads(meta_raw.decode("utf-8"))
-    if bool(meta.get("has_dino", "dino_pca" in meta.get("tensors", {}))):
+    try:
+        meta = json.loads(meta_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # Return True so `_build_compact_sample` immediately surfaces a clean ValueError.
+        return True
+    if not isinstance(meta, dict):
+        return True
+    tinfo = meta.get("tensors")
+    has_dino_meta = bool(meta.get("has_dino", isinstance(tinfo, dict) and "dino_pca" in tinfo))
+    if has_dino_meta and isinstance(tinfo, dict) and "dino_pca" in tinfo:
         return ".dino.u8" in files
     return True
 
@@ -185,6 +239,152 @@ def iter_tar_fp8_samples(fileobj: BinaryIO) -> Iterator[CompactFP8Sample]:
             yield sample
 
 
+def _append_zero_pad(parts: list[bytes | memoryview], nbytes: int) -> None:
+    """Append `nbytes` of zero-padding slices to `parts` without allocating on common sizes."""
+    rem = nbytes
+    chunk_len = len(_ZERO_PAD_MV)
+    while rem > chunk_len:
+        parts.append(_ZERO_PAD_MV)
+        rem -= chunk_len
+    if rem > 0:
+        parts.append(_ZERO_PAD_MV[:rem])
+
+
+def _append_one_mask(parts: list[bytes | memoryview], nbytes: int) -> None:
+    """Append `nbytes` of `0x01` mask slices to `parts` without allocating on common sizes."""
+    rem = nbytes
+    chunk_len = len(_ONE_MASK_MV)
+    while rem > chunk_len:
+        parts.append(_ONE_MASK_MV)
+        rem -= chunk_len
+    if rem > 0:
+        parts.append(_ONE_MASK_MV[:rem])
+
+
+def pack_fp8_batch_frame_parts(
+    samples: list[CompactFP8Sample],
+) -> tuple[int, list[bytes | memoryview]]:
+    """Build zero-copy scatter-gather buffers for a binary `UDITFP8B` micro-batch frame.
+
+    Validates all sample invariants identically to `pack_fp8_batch_frame` and returns
+    `(total_frame_nbytes, buffer_parts)` suitable for `socket.sendmsg` or `b"".join(parts)`.
+    """
+    if not samples:
+        raise ValueError("Cannot pack an empty micro-batch.")
+
+    bs = len(samples)
+    first = samples[0]
+    bucket_hw = _validate_shape(first.bucket_hw, "bucket_hw", 2, min_dim=1)
+    lat_shape = _validate_shape(first.latent_shape, "latent_shape", 3, min_dim=1)
+    has_dino = bool(first.has_dino)
+    dino_shape: tuple[int, ...] | None = None
+    if has_dino:
+        if first.dino_shape is None:
+            raise ValueError("Sample has has_dino=True but dino_shape is None.")
+        dino_shape = _validate_shape(first.dino_shape, "dino_shape", 3, min_dim=1)
+    text_dim = _validate_int(first.text_dim, "text_dim", min_val=1)
+
+    lat_nbytes_each = math.prod(lat_shape)
+    dino_nbytes_each = math.prod(dino_shape) if (has_dino and dino_shape is not None) else 0
+
+    for i, s in enumerate(samples):
+        if i > 0:
+            if s.bucket_hw != bucket_hw:
+                raise ValueError(f"Mixed bucket_hw in micro-batch: {s.bucket_hw} != {bucket_hw}")
+            if s.latent_shape != lat_shape:
+                raise ValueError(
+                    f"Mixed latent_shape in micro-batch: {s.latent_shape} != {lat_shape}"
+                )
+            if bool(s.has_dino) != has_dino:
+                raise ValueError("Mixed has_dino flags in micro-batch.")
+            if has_dino and s.dino_shape != dino_shape:
+                raise ValueError(f"Mixed dino_shape in micro-batch: {s.dino_shape} != {dino_shape}")
+            if s.text_dim != text_dim:
+                raise ValueError(f"Mixed text_dim in micro-batch: {s.text_dim} != {text_dim}")
+        if s.text_len < 0:
+            raise ValueError(f"Negative text_len in sample {i}: {s.text_len}")
+        if len(s.latent_bytes) != lat_nbytes_each:
+            raise ValueError(
+                f"Latent byte length mismatch in sample {i}: "
+                f"{len(s.latent_bytes)} != {lat_nbytes_each}"
+            )
+        if has_dino:
+            if s.dino_bytes is None:
+                raise ValueError(f"Missing dino_bytes in sample {i} with has_dino=True")
+            if len(s.dino_bytes) != dino_nbytes_each:
+                raise ValueError(
+                    f"DINO byte length mismatch in sample {i}: "
+                    f"{len(s.dino_bytes)} != {dino_nbytes_each}"
+                )
+        if len(s.text_bytes) != s.text_len * text_dim:
+            raise ValueError(
+                f"Text byte length mismatch in sample {i}: "
+                f"{len(s.text_bytes)} != {s.text_len * text_dim}"
+            )
+        _validate_finite_float(s.latent_scale, f"samples[{i}].latent_scale")
+        _validate_finite_float(s.text_scale, f"samples[{i}].text_scale")
+        if has_dino and s.dino_scale is not None:
+            _validate_finite_float(s.dino_scale, f"samples[{i}].dino_scale")
+
+    max_text_len = max(1, max(s.text_len for s in samples))
+    txt_row_bytes = max_text_len * text_dim
+
+    total_payload = (
+        bs * lat_nbytes_each + bs * dino_nbytes_each + bs * txt_row_bytes + bs * max_text_len
+    )
+
+    header = {
+        "batch_size": bs,
+        "bucket_hw": [bucket_hw[0], bucket_hw[1]],
+        "latent_shape": list(lat_shape),
+        "latent_scales": [float(s.latent_scale) for s in samples],
+        "has_dino": has_dino,
+        "dino_shape": list(dino_shape) if dino_shape is not None else None,
+        "dino_scales": (
+            [float(s.dino_scale) if s.dino_scale is not None else 1.0 for s in samples]
+            if has_dino
+            else None
+        ),
+        "max_text_len": max_text_len,
+        "text_dim": text_dim,
+        "text_lengths": [s.text_len for s in samples],
+        "text_scales": [float(s.text_scale) for s in samples],
+        "orig_ids": [s.orig_id for s in samples],
+        "sources": [s.source for s in samples],
+        "ratings": [s.rating for s in samples],
+        "quality_tags": [s.quality_tag for s in samples],
+    }
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    prefix_bytes = _WIRE_PREFIX_STRUCT.pack(WIRE_MAGIC, WIRE_VERSION, len(header_bytes))
+
+    parts: list[bytes | memoryview] = [prefix_bytes, header_bytes]
+    for s in samples:
+        parts.append(s.latent_bytes)
+
+    if has_dino:
+        for s in samples:
+            if s.dino_bytes is None:
+                raise ValueError("Missing dino_bytes for sample with has_dino=True.")
+            parts.append(s.dino_bytes)
+
+    for s in samples:
+        if s.text_len > 0:
+            parts.append(s.text_bytes)
+        pad_bytes = (max_text_len - s.text_len) * text_dim
+        if pad_bytes > 0:
+            _append_zero_pad(parts, pad_bytes)
+
+    for s in samples:
+        if s.text_len > 0:
+            _append_one_mask(parts, s.text_len)
+        pad_mask = max_text_len - s.text_len
+        if pad_mask > 0:
+            _append_zero_pad(parts, pad_mask)
+
+    total_len = len(prefix_bytes) + len(header_bytes) + total_payload
+    return total_len, parts
+
+
 def pack_fp8_batch_frame(samples: list[CompactFP8Sample]) -> bytes:
     """Pack a homogeneous-bucket list of FP8 samples into a compact binary HTTP frame.
 
@@ -198,126 +398,98 @@ def pack_fp8_batch_frame(samples: list[CompactFP8Sample]) -> bytes:
         - `text_u8`: dynamically right-padded `[B, max_L, D_txt]` uint8 bytes (`0x00` pad)
         - `text_mask_u8`: `[B, max_L]` uint8 (`1` real token, `0` pad)
     """
-    if not samples:
-        raise ValueError("Cannot pack an empty micro-batch.")
+    _, parts = pack_fp8_batch_frame_parts(samples)
+    return b"".join(parts)
 
-    bs = len(samples)
-    first = samples[0]
-    bucket_hw = first.bucket_hw
-    lat_shape = first.latent_shape
-    has_dino = first.has_dino
-    dino_shape = first.dino_shape
-    text_dim = first.text_dim
 
-    for s in samples[1:]:
-        if s.bucket_hw != bucket_hw:
-            raise ValueError(f"Mixed bucket_hw in micro-batch: {s.bucket_hw} != {bucket_hw}")
-        if s.latent_shape != lat_shape:
-            raise ValueError(f"Mixed latent_shape in micro-batch: {s.latent_shape} != {lat_shape}")
-        if s.has_dino != has_dino:
-            raise ValueError("Mixed has_dino flags in micro-batch.")
-        if has_dino and s.dino_shape != dino_shape:
-            raise ValueError(f"Mixed dino_shape in micro-batch: {s.dino_shape} != {dino_shape}")
-        if s.text_dim != text_dim:
-            raise ValueError(f"Mixed text_dim in micro-batch: {s.text_dim} != {text_dim}")
+def parse_fp8_batch_header(
+    header_bytes: bytes | bytearray | memoryview,
+) -> tuple[dict[str, Any], int, int, int, int]:
+    """Parse and validate a UTF-8 JSON `UDITFP8B` header and return payload section sizes.
 
-    max_text_len = max(1, max(s.text_len for s in samples))
-    lat_nbytes_each = math.prod(lat_shape)
-    dino_nbytes_each = math.prod(dino_shape) if (has_dino and dino_shape is not None) else 0
-    txt_row_bytes = max_text_len * text_dim
+    Returns:
+        `(header_dict, latent_nbytes, dino_nbytes, text_nbytes, mask_nbytes)`.
+    """
+    try:
+        raw = bytes(header_bytes) if not isinstance(header_bytes, bytes) else header_bytes
+        header = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed FP8 frame header JSON: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Expected JSON object in FP8 frame header, got {type(header).__name__}")
 
-    total_payload = (
-        bs * lat_nbytes_each + bs * dino_nbytes_each + bs * txt_row_bytes + bs * max_text_len
-    )
+    bs = _validate_int(header.get("batch_size"), "batch_size", min_val=1)
+    _validate_shape(header.get("bucket_hw"), "bucket_hw", 2, min_dim=1)
+    lat_shape = _validate_shape(header.get("latent_shape"), "latent_shape", 3, min_dim=1)
+    _validate_scales(header.get("latent_scales"), "latent_scales", bs)
 
-    header = {
-        "batch_size": bs,
-        "bucket_hw": [bucket_hw[0], bucket_hw[1]],
-        "latent_shape": list(lat_shape),
-        "latent_scales": [s.latent_scale for s in samples],
-        "has_dino": has_dino,
-        "dino_shape": list(dino_shape) if dino_shape is not None else None,
-        "dino_scales": [float(s.dino_scale or 1.0) for s in samples] if has_dino else None,
-        "max_text_len": max_text_len,
-        "text_dim": text_dim,
-        "text_lengths": [s.text_len for s in samples],
-        "text_scales": [s.text_scale for s in samples],
-        "orig_ids": [s.orig_id for s in samples],
-        "sources": [s.source for s in samples],
-        "ratings": [s.rating for s in samples],
-        "quality_tags": [s.quality_tag for s in samples],
-    }
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    has_dino_raw = header.get("has_dino")
+    if not isinstance(has_dino_raw, bool):
+        raise ValueError(f"Expected boolean has_dino, got {has_dino_raw!r}")
+    has_dino = has_dino_raw
 
-    out = bytearray(_WIRE_PREFIX_STRUCT.size + len(header_bytes) + total_payload)
-    _WIRE_PREFIX_STRUCT.pack_into(out, 0, WIRE_MAGIC, WIRE_VERSION, len(header_bytes))
-    cursor = _WIRE_PREFIX_STRUCT.size
-    out[cursor : cursor + len(header_bytes)] = header_bytes
-    cursor += len(header_bytes)
-
-    for s in samples:
-        out[cursor : cursor + lat_nbytes_each] = s.latent_bytes
-        cursor += lat_nbytes_each
-
+    dino_nbytes = 0
     if has_dino:
-        for s in samples:
-            assert s.dino_bytes is not None
-            out[cursor : cursor + dino_nbytes_each] = s.dino_bytes
-            cursor += dino_nbytes_each
+        dino_shape = _validate_shape(header.get("dino_shape"), "dino_shape", 3, min_dim=1)
+        _validate_scales(header.get("dino_scales"), "dino_scales", bs)
+        dino_nbytes = bs * math.prod(dino_shape)
 
-    txt_base = cursor
-    for i, s in enumerate(samples):
-        if s.text_len > 0:
-            row_start = txt_base + i * txt_row_bytes
-            n_copy = s.text_len * text_dim
-            out[row_start : row_start + n_copy] = s.text_bytes
-    cursor += bs * txt_row_bytes
+    max_text_len = _validate_int(header.get("max_text_len"), "max_text_len", min_val=1)
+    text_dim = _validate_int(header.get("text_dim"), "text_dim", min_val=1)
+    _validate_scales(header.get("text_scales"), "text_scales", bs)
 
-    mask_base = cursor
-    for i, s in enumerate(samples):
-        if s.text_len > 0:
-            row_start = mask_base + i * max_text_len
-            out[row_start : row_start + s.text_len] = b"\x01" * s.text_len
+    if "text_lengths" in header and header["text_lengths"] is not None:
+        tl = header["text_lengths"]
+        if not isinstance(tl, list) or len(tl) != bs:
+            raise ValueError(f"Expected text_lengths list of length {bs}, got {tl!r}")
+        for i, length in enumerate(tl):
+            val = _validate_int(length, f"text_lengths[{i}]", min_val=0)
+            if val > max_text_len:
+                raise ValueError(f"text_lengths[{i}]={val} exceeds max_text_len={max_text_len}")
 
-    return bytes(out)
+    lat_nbytes = bs * math.prod(lat_shape)
+    txt_nbytes = bs * max_text_len * text_dim
+    mask_nbytes = bs * max_text_len
+    return header, lat_nbytes, dino_nbytes, txt_nbytes, mask_nbytes
 
 
 def unpack_fp8_batch_frame(
     data: bytes | bytearray | memoryview,
 ) -> tuple[dict[str, Any], memoryview, memoryview | None, memoryview, memoryview]:
     """Parse a binary FP8 micro-batch frame into header metadata and zero-copy byte views."""
-    mv = memoryview(data)
-    if len(mv) < _WIRE_PREFIX_STRUCT.size:
-        raise ValueError(f"Truncated FP8 frame: {len(mv)} bytes")
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError(f"Expected bytes-like FP8 frame payload, got {type(data).__name__}")
+    mv = memoryview(data).cast("B")
+    total_len = len(mv)
+    if total_len < _WIRE_PREFIX_STRUCT.size:
+        raise ValueError(f"Truncated FP8 frame: {total_len} bytes")
+    if total_len > MAX_WIRE_FRAME_BYTES:
+        raise ValueError(
+            f"Oversized FP8 frame: {total_len} bytes exceeds limit {MAX_WIRE_FRAME_BYTES}"
+        )
     magic, version, header_len = _WIRE_PREFIX_STRUCT.unpack_from(mv, 0)
     if magic != WIRE_MAGIC:
         raise ValueError(f"Invalid FP8 frame magic: {magic!r}")
     if version != WIRE_VERSION:
         raise ValueError(f"Unsupported FP8 frame version: {version}")
+    if header_len == 0 or header_len > MAX_WIRE_HEADER_BYTES:
+        raise ValueError(
+            f"Invalid FP8 frame header length: {header_len} (max={MAX_WIRE_HEADER_BYTES})"
+        )
 
     cursor = _WIRE_PREFIX_STRUCT.size
-    if cursor + header_len > len(mv):
+    if cursor + header_len > total_len:
         raise ValueError("Truncated FP8 frame header.")
-    header = json.loads(bytes(mv[cursor : cursor + header_len]).decode("utf-8"))
-    cursor += header_len
-
-    bs = int(header["batch_size"])
-    lat_nbytes = bs * math.prod(int(d) for d in header["latent_shape"])
-    has_dino = bool(header["has_dino"])
-    dino_nbytes = (
-        bs * math.prod(int(d) for d in header["dino_shape"])
-        if has_dino and header.get("dino_shape") is not None
-        else 0
+    header, lat_nbytes, dino_nbytes, txt_nbytes, mask_nbytes = parse_fp8_batch_header(
+        mv[cursor : cursor + header_len]
     )
-    max_text_len = int(header["max_text_len"])
-    text_dim = int(header["text_dim"])
-    txt_nbytes = bs * max_text_len * text_dim
-    mask_nbytes = bs * max_text_len
+    cursor += header_len
+    has_dino = bool(header["has_dino"])
 
     expected_end = cursor + lat_nbytes + dino_nbytes + txt_nbytes + mask_nbytes
-    if expected_end != len(mv):
+    if expected_end != total_len:
         raise ValueError(
-            f"FP8 frame payload mismatch: got {len(mv)} bytes, expected {expected_end}"
+            f"FP8 frame payload mismatch: got {total_len} bytes, expected {expected_end}"
         )
 
     lat_view = mv[cursor : cursor + lat_nbytes]
@@ -339,6 +511,21 @@ class _PoolEntry:
 
     sample: CompactFP8Sample
     remaining_uses: int
+
+
+_PoolKey = tuple[int, int, bool, tuple[int, int, int], tuple[int, int, int] | None, int]
+
+
+def _sample_pool_key(sample: CompactFP8Sample) -> _PoolKey:
+    """Internal bucket key ensuring strict shape homogeneity for `pack_fp8_batch_frame`."""
+    return (
+        sample.bucket_hw[0],
+        sample.bucket_hw[1],
+        sample.has_dino,
+        sample.latent_shape,
+        sample.dino_shape,
+        sample.text_dim,
+    )
 
 
 class BucketShufflePool:
@@ -372,9 +559,9 @@ class BucketShufflePool:
         self._cooldown_depth = max(1, int(cooldown_batches))
 
         self._cond = threading.Condition()
-        self._buckets: dict[tuple[int, int, bool], list[_PoolEntry]] = {}
-        self._cooldown: dict[tuple[int, int, bool], collections.deque[list[_PoolEntry]]] = {}
-        self._cooldown_counts: dict[tuple[int, int, bool], int] = {}
+        self._buckets: dict[_PoolKey, list[_PoolEntry]] = {}
+        self._cooldown: dict[_PoolKey, collections.deque[list[_PoolEntry]]] = {}
+        self._cooldown_counts: dict[_PoolKey, int] = {}
         self._ram_bytes = 0
         self._total_samples = 0
         self._warmed_up = False
@@ -391,7 +578,7 @@ class BucketShufflePool:
         with self._cond:
             return self._ram_bytes / float(self.max_ram_bytes)
 
-    def _promote_oldest_cooldown(self, key: tuple[int, int, bool], rng: random.Random) -> bool:
+    def _promote_oldest_cooldown(self, key: _PoolKey, rng: random.Random) -> bool:
         """Move the oldest deferred-return batch for `key` into random active bucket positions."""
         dq = self._cooldown.get(key)
         if not dq:
@@ -419,7 +606,7 @@ class BucketShufflePool:
         Returns False if aborted by `stop_event` or `close()`.
         """
         size = sample.nbytes
-        key = sample.bucket_key
+        key = _sample_pool_key(sample)
         entry = _PoolEntry(sample=sample, remaining_uses=self.reuse_factor)
         with self._cond:
             while self._ram_bytes >= self.max_ram_bytes and not self._closed:
@@ -453,11 +640,11 @@ class BucketShufflePool:
                 self._cond.notify_all()
 
     def pop_batch(self, batch_size: int, rng: random.Random) -> list[CompactFP8Sample] | None:
-        """Pop `batch_size` unique random samples sharing a single `(H, W, has_dino)` bucket."""
+        """Pop `batch_size` unique random samples sharing a single homogeneous bucket."""
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         with self._cond:
-            if not self._warmed_up:
+            if self._closed or not self._warmed_up:
                 return None
 
             for key in list(self._cooldown.keys()):
@@ -465,7 +652,7 @@ class BucketShufflePool:
                     self._promote_oldest_cooldown(key, rng)
 
             all_keys = self._buckets.keys() | self._cooldown.keys()
-            eligible: list[tuple[tuple[int, int, bool], int]] = []
+            eligible: list[tuple[_PoolKey, int]] = []
             for key in all_keys:
                 total_unique = len(self._buckets.get(key, ())) + self._cooldown_counts.get(key, 0)
                 if total_unique >= batch_size:
@@ -523,15 +710,18 @@ class BucketShufflePool:
     def stats(self) -> dict[str, Any]:
         """Return thread-safe pool occupancy and bucket counts for `/health`."""
         with self._cond:
-            buckets_ready: dict[str, int] = {}
-            all_keys = sorted(self._buckets.keys() | self._cooldown_counts.keys())
-            for bh, bw, has_dino in all_keys:
-                key = (bh, bw, has_dino)
+            grouped: dict[tuple[int, int, bool], int] = {}
+            all_keys = self._buckets.keys() | self._cooldown_counts.keys()
+            for key in all_keys:
                 count = len(self._buckets.get(key, ())) + self._cooldown_counts.get(key, 0)
                 if count <= 0:
                     continue
+                pub_key = (key[0], key[1], key[2])
+                grouped[pub_key] = grouped.get(pub_key, 0) + count
+            buckets_ready: dict[str, int] = {}
+            for bh, bw, has_dino in sorted(grouped.keys()):
                 label = f"{bh}x{bw}" if has_dino else f"{bh}x{bw}_nodino"
-                buckets_ready[label] = count
+                buckets_ready[label] = grouped[(bh, bw, has_dino)]
             return {
                 "ram_used_gb": round(self._ram_bytes / (1024**3), 4),
                 "max_ram_gb": round(self.max_ram_gb, 4),

@@ -24,7 +24,7 @@ class WSDSchedule:
 
     def start_decay(self, at_step: int, decay_steps: int) -> None:
         """Activate linear decay starting from `at_step` over `decay_steps`."""
-        self.decay_start_step = int(at_step)
+        self.decay_start_step = max(0, int(at_step))
         self.decay_steps = max(1, int(decay_steps))
 
     def lr_scale(self, step: int) -> float:
@@ -54,13 +54,24 @@ class WSDSchedule:
     @classmethod
     def from_state_dict(cls, data: dict[str, int | float | None]) -> WSDSchedule:
         """Restore WSD state from checkpoint dictionary."""
+        ws = data.get("warmup_steps", 2000)
+        dsteps = data.get("decay_steps", 0)
         ds = data.get("decay_start_step")
+        mlr = data.get("min_lr_ratio", 0.0)
         return cls(
-            warmup_steps=int(data.get("warmup_steps", 2000) or 0),
-            decay_steps=int(data.get("decay_steps", 0) or 0),
+            warmup_steps=int(ws) if ws is not None else 0,
+            decay_steps=int(dsteps) if dsteps is not None else 0,
             decay_start_step=int(ds) if ds is not None else None,
-            min_lr_ratio=float(data.get("min_lr_ratio", 0.0) or 0.0),
+            min_lr_ratio=float(mlr) if mlr is not None else 0.0,
         )
+
+    def load_state_dict(self, data: dict[str, int | float | None]) -> None:
+        """Restore WSD state in-place from a serialized `state_dict()` dictionary."""
+        restored = self.from_state_dict(data)
+        self.warmup_steps = restored.warmup_steps
+        self.decay_steps = restored.decay_steps
+        self.decay_start_step = restored.decay_start_step
+        self.min_lr_ratio = restored.min_lr_ratio
 
 
 @dataclass
@@ -81,6 +92,8 @@ class LinearSchedule:
 
 def shift_timesteps(t: torch.Tensor, alpha: float) -> torch.Tensor:
     """Apply resolution-dependent flow time shift `t' = (alpha * t) / (1 + (alpha - 1) * t)`."""
+    if alpha <= 0.0:
+        raise ValueError(f"shift_timesteps requires alpha > 0.0, got {alpha}")
     if abs(alpha - 1.0) < 1e-6:
         return t
     return (alpha * t) / (1.0 + (alpha - 1.0) * t)
@@ -100,6 +113,15 @@ def sample_stratified_logit_normal_t(
     Draws one uniform quantile per stratum `[(i + u_i) / B]` (shuffled across the batch),
     maps via inverse normal CDF (`erfinv`) -> `sigmoid` -> resolution shift `alpha`.
     """
+    if batch_size < 0:
+        raise ValueError(f"batch_size must be >= 0, got {batch_size}")
+    if std < 0.0:
+        raise ValueError(f"std must be >= 0.0, got {std}")
+    if shift_alpha <= 0.0:
+        raise ValueError(f"shift_alpha must be > 0.0, got {shift_alpha}")
+    if batch_size == 0:
+        return torch.empty((0,), device=device, dtype=torch.float32)
+
     u = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
     strata = (torch.arange(batch_size, device=device, dtype=torch.float32) + u) / float(batch_size)
     strata = strata.clamp(1e-5, 1.0 - 1e-5)

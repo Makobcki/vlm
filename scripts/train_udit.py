@@ -66,9 +66,28 @@ def _apply_cfg_dropout(
     if drop_prob <= 0.0:
         return text_emb, text_mask
     bs, seq_len, d_txt = text_emb.shape
-    drop = torch.rand(bs, device=text_emb.device, generator=generator) < drop_prob
+    if bs == 0:
+        return text_emb, text_mask
 
-    l_null = int(null_emb_gpu.shape[0])
+    if generator is not None and generator.device != text_emb.device:
+        rand_vals = torch.rand(bs, device=generator.device, generator=generator).to(
+            device=text_emb.device
+        )
+    else:
+        rand_vals = torch.rand(bs, device=text_emb.device, generator=generator)
+    drop = rand_vals < drop_prob
+
+    null_2d = (
+        null_emb_gpu.squeeze(0)
+        if null_emb_gpu.ndim == 3 and null_emb_gpu.shape[0] == 1
+        else null_emb_gpu
+    )
+    if null_2d.ndim != 2 or int(null_2d.shape[1]) != d_txt:
+        raise ValueError(
+            f"Expected null_emb shape [L_null, {d_txt}], got {tuple(null_emb_gpu.shape)}"
+        )
+    null_dev = null_2d.to(device=text_emb.device, dtype=text_emb.dtype)
+    l_null = int(null_dev.shape[0])
     target_l = max(seq_len, l_null)
     if target_l > seq_len:
         base_emb = torch.zeros((bs, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype)
@@ -80,18 +99,21 @@ def _apply_cfg_dropout(
         base_mask = text_mask
 
     if l_null == target_l:
-        null_padded = null_emb_gpu.to(dtype=text_emb.dtype).unsqueeze(0)
+        null_padded = null_dev.unsqueeze(0)
         null_mask = torch.ones((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
     else:
         null_padded = torch.zeros(
             (1, target_l, d_txt), device=text_emb.device, dtype=text_emb.dtype
         )
-        null_padded[0, :l_null, :] = null_emb_gpu.to(dtype=text_emb.dtype)
+        if l_null > 0:
+            null_padded[0, :l_null, :] = null_dev
         null_mask = torch.zeros((1, target_l), device=text_mask.device, dtype=text_mask.dtype)
-        null_mask[0, :l_null] = 1
+        if l_null > 0:
+            null_mask[0, :l_null] = 1
 
+    drop_mask = drop.to(device=text_mask.device) if drop.device != text_mask.device else drop
     new_emb = torch.where(drop.view(bs, 1, 1), null_padded, base_emb)
-    new_mask = torch.where(drop.view(bs, 1), null_mask, base_mask)
+    new_mask = torch.where(drop_mask.view(bs, 1), null_mask, base_mask)
     return new_emb, new_mask
 
 
@@ -195,10 +217,14 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     seed = int(train_cfg.get("seed", 42))
     torch.manual_seed(seed)
     if device.type == "cuda":
+        if device.index is not None:
+            torch.cuda.set_device(device)
+        else:
+            device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.manual_seed_all(seed)
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_memory_stats(device)
         # Keep background DualCPUEMA lerp_ on 1 CPU thread so OpenMP never starves main/autograd
         # kernel-launch threads on 4-core hosts (e.g. i3-12100F).
         torch.set_num_threads(1)
@@ -256,325 +282,390 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         optimizer.adamw_backend,
     )
 
-    # Dual CPU EMA (0.999 & 0.9997, 0 GB VRAM); async background worker on CUDA
-    ema = DualCPUEMA(
-        raw_model,
-        decays=(float(ema_cfg.get("decay_fast", 0.999)), float(ema_cfg.get("decay_slow", 0.9997))),
-        update_every=int(ema_cfg.get("update_every", 10)),
-        dtype=torch.float32,
-        async_update=(device.type == "cuda"),
-    )
-
-    # WSD LR schedule + linear schedules for REPA weight & mask_ratio
-    wsd_cfg = opt_cfg.get("wsd", {})
-    wsd = WSDSchedule(
-        warmup_steps=int(wsd_cfg.get("warmup_steps", 2000)),
-        decay_steps=int(wsd_cfg.get("decay_steps", 0)),
-        decay_start_step=wsd_cfg.get("decay_start_step"),
-        min_lr_ratio=float(wsd_cfg.get("min_lr_ratio", 0.0)),
-    )
-
-    mask_start = float(train_cfg.get("mask_ratio_start", train_cfg.get("mask_ratio", 0.0)))
-    mask_end = float(train_cfg.get("mask_ratio_end", mask_start))
-    mask_steps = int(train_cfg.get("mask_decay_steps", max_steps or 100000))
-    mask_sched = LinearSchedule(mask_start, mask_end, mask_steps)
-
-    repa_start = float(train_cfg.get("repa_weight_start", train_cfg.get("repa_weight", 0.0)))
-    repa_end = float(train_cfg.get("repa_weight_end", repa_start))
-    repa_steps = int(train_cfg.get("repa_decay_steps", max_steps or 100000))
-    repa_sched = LinearSchedule(repa_start, repa_end, repa_steps)
-
-    mask_loss_weight = float(train_cfg.get("mask_loss_weight", 0.1))
-    shift_alpha = float(train_cfg.get("alpha", 2.0))
-    cfg_dropout = float(train_cfg.get("cfg_dropout", 0.10))
-    log_every = max(1, int(args.log_every or train_cfg.get("log_every", 10)))
-
-    # Resume or --init-from
-    ckpt_dir = Path(args.ckpt_dir or ckpt_cfg.get("dir", "outputs/checkpoints"))
-    step = 0
-    seen_images = 0
-    if args.init_from:
-        load_training_checkpoint(
-            args.init_from, raw_model, optimizer=None, ema=ema, wsd=None, init_from_only=True
-        )
-        raw_model.refresh_fp8_weights()
-    elif args.resume:
-        resume_path = (
-            find_latest_checkpoint(ckpt_dir) if args.resume == "auto" else Path(args.resume)
-        )
-        if resume_path is not None and resume_path.is_file():
-            resumed = load_training_checkpoint(
-                resume_path, raw_model, optimizer=optimizer, ema=ema, wsd=wsd
-            )
-            step = int(resumed["step"])
-            seen_images = int(resumed["seen_images"])
-            raw_model.refresh_fp8_weights()
-        else:
-            logger.info("No checkpoint found for --resume=%s; starting from step 0.", args.resume)
-
-    if args.decay_steps is not None and args.decay_steps > 0:
-        wsd.start_decay(at_step=step, decay_steps=int(args.decay_steps))
-        logger.info("Activated WSD linear decay at step=%d over %d steps.", step, args.decay_steps)
-
-    # Precomputed empty prompt embedding (no Qwen3.5 in training RAM/VRAM!)
-    null_emb_path = args.null_emb or data_cfg.get(
-        "null_text_emb", "pipeline_state/null_text_emb.pt"
-    )
-    null_emb_gpu = _load_null_emb(null_emb_path, model_cfg.d_txt, device)
-
-    # Streaming dataset (with background prefetch thread & interruptible LAN wait)
-    stop_event = threading.Event()
-    lan_wait_timeout_sec = float(data_cfg.get("lan_wait_timeout_sec", 600.0))
-    syn_hw = _parse_hw(args.synthetic_hw) if args.synthetic_hw else (resolution, resolution)
-    syn_has_dino = (resolution < 1024) if args.synthetic_no_dino is False else False
-    dataset = FP8BatchIterableDataset(
-        source=source,
-        micro_batch_size=micro_bs,
-        resolution=resolution,
-        lan_url=lan_url,
-        local_tar_dir=args.local_tar_dir or data_cfg.get("local_tar_dir"),
-        remote=args.remote or str(data_cfg.get("remote", "gdrive:udit_fp8_dataset")),
-        pipeline_config=args.pipeline_config,
-        prefetch_batches=int(data_cfg.get("prefetch_batches", 6)),
-        pin_memory=(device.type == "cuda"),
-        lan_wait_timeout_sec=lan_wait_timeout_sec,
-        external_stop_event=stop_event,
-        seed=seed + step,
-        synthetic_hw=syn_hw,
-        synthetic_has_dino=syn_has_dino and bool(model_cfg.enable_repa),
-        synthetic_text_len=int(data_cfg.get("synthetic_text_len", 32)),
-    )
-    loader = DataLoader(dataset, batch_size=None, num_workers=0)
-    data_iter = iter(loader)
-
-    # Optional async cloud backup
-    cloud_enabled = (not args.no_cloud) and bool(ckpt_cfg.get("cloud_backup_enabled", False))
-    cloud_backup = AsyncCloudBackup(args.pipeline_config, enabled=cloud_enabled)
-
-    save_every_steps = int(ckpt_cfg.get("save_every_steps", 500))
-    save_every_minutes = float(ckpt_cfg.get("save_every_minutes", 30.0))
-    save_every_sec = save_every_minutes * 60.0
-    if "cloud_backup_every_minutes" in ckpt_cfg:
-        cloud_backup_every_minutes = float(ckpt_cfg["cloud_backup_every_minutes"])
+    # Dual CPU EMA (0.999 & 0.9997, 0 GB VRAM); BF16+SR by default to halve host RAM.
+    ema_dtype_str = str(ema_cfg.get("dtype", "bfloat16")).strip().lower()
+    if ema_dtype_str in ("bfloat16", "bf16"):
+        ema_dtype = torch.bfloat16
+    elif ema_dtype_str in ("float32", "fp32"):
+        ema_dtype = torch.float32
     else:
-        cloud_backup_every_minutes = float(ckpt_cfg.get("cloud_backup_every_hours", 8.0)) * 60.0
-    backup_every_sec = cloud_backup_every_minutes * 60.0
-    keep_last_k = int(ckpt_cfg.get("keep_last_k", 3))
-
-    logger.info(
-        "Checkpointing: dir=%s | save_every_steps=%d | save_every_minutes=%.1f | "
-        "cloud_backup_every_minutes=%.1f (enabled=%s) | keep_last_k=%d | save_on_interrupt=True",
-        ckpt_dir.resolve(),
-        save_every_steps,
-        save_every_minutes,
-        cloud_backup_every_minutes,
-        cloud_enabled,
-        keep_last_k,
-    )
-
-    val_every_steps = int(val_cfg.get("every_steps", 1000))
-    val_every_sec = float(val_cfg.get("every_hours", 8.0)) * 3600.0
-    val_output_dir = Path(args.val_dir or val_cfg.get("output_dir", "outputs/val"))
-    val_prompts_path = val_cfg.get("prompts_path", "pipeline_state/val_prompts.pt")
-    val_steps_nfe = int(args.val_nfe or val_cfg.get("nfe_steps", 25))
-    val_cfg_scale = float(val_cfg.get("cfg_scale", 4.5))
-    val_max_prompts = args.val_max_prompts or val_cfg.get("max_prompts")
-
-    last_save_t = time.monotonic()
-    last_backup_t = time.monotonic()
-    last_val_t = time.monotonic()
-    last_saved_step = step
-    first_step_rec: dict[str, Any] | None = None
-    last_step_rec: dict[str, Any] | None = None
-    max_peak_vram_gb = 0.0
-    val_results: list[dict[str, Any]] = []
-
-    use_async_metrics = device.type == "cuda"
-    metrics_pinned: list[torch.Tensor] = []
-    metrics_events: list[Any] = []
-    step_start_evs: list[Any] = []
-    step_end_evs: list[Any] = []
-    next_metric_slot = 0
-    pending_log: dict[str, Any] | None = None
-    if use_async_metrics:
-        for _ in range(2):
-            try:
-                buf = torch.empty(5, dtype=torch.float32, pin_memory=True)
-            except RuntimeError:
-                buf = torch.empty(5, dtype=torch.float32)
-            metrics_pinned.append(buf)
-            metrics_events.append(torch.cuda.Event())
-            step_start_evs.append(torch.cuda.Event(enable_timing=True))
-            step_end_evs.append(torch.cuda.Event(enable_timing=True))
-
-    def _emit_log_record(
-        meta: dict[str, Any],
-        sum_rf: float,
-        sum_repa: float,
-        sum_total: float,
-        gn_muon: float,
-        gn_adamw: float,
-        dt: float,
-        vram_gb: float,
-        peak_gb: float,
-    ) -> None:
-        nonlocal first_step_rec, last_step_rec, max_peak_vram_gb
-        s_step = int(meta["step"])
-        s_seen = int(meta["seen_images"])
-        s_repa_count = int(meta["repa_count"])
-        s_imgs = int(meta["imgs_this_step"])
-        s_hw = meta["last_hw"]
-        avg_rf = sum_rf / float(grad_accum)
-        avg_repa = (sum_repa / float(s_repa_count)) if s_repa_count > 0 else 0.0
-        avg_total = sum_total / float(grad_accum)
-        dt_safe = max(1e-6, dt)
-        rec = {
-            "step": s_step,
-            "seen_images": s_seen,
-            "rf_loss": avg_rf,
-            "repa_loss": avg_repa if s_repa_count > 0 else None,
-            "total_loss": avg_total,
-            "gnorm_muon": gn_muon,
-            "gnorm_adamw": gn_adamw,
-            "lr_muon": float(meta["lr_muon"]),
-            "lr_adamw": float(meta["lr_adamw"]),
-            "mask_ratio": float(meta["mask_ratio"]),
-            "lambda_repa": float(meta["lambda_repa"]),
-            "bucket_hw": list(s_hw),
-            "img_s": s_imgs / dt_safe,
-            "vram_gb": vram_gb,
-            "peak_vram_gb": peak_gb,
-        }
-        if first_step_rec is None:
-            first_step_rec = rec
-        last_step_rec = rec
-        max_peak_vram_gb = max(max_peak_vram_gb, peak_gb)
-
-        repa_str = f"{avg_repa:.4f}" if s_repa_count > 0 else "n/a"
-        logger.info(
-            "step=%d seen=%d | total=%.4f rf=%.4f repa=%s | gn_m=%.3f gn_a=%.3f | "
-            "lr_m=%.2e lr_a=%.2e | mask=%.2f repa_w=%.2f | %dx%d | %.1f img/s | "
-            "vram=%.2fG peak=%.2fG",
-            s_step,
-            s_seen,
-            avg_total,
-            avg_rf,
-            repa_str,
-            gn_muon,
-            gn_adamw,
-            rec["lr_muon"],
-            rec["lr_adamw"],
-            rec["mask_ratio"],
-            rec["lambda_repa"],
-            s_hw[0],
-            s_hw[1],
-            rec["img_s"],
-            vram_gb,
-            peak_gb,
+        raise ValueError(
+            f"Unsupported ema.dtype={ema_dtype_str!r}; expected 'bfloat16' or 'float32'."
         )
 
-    def _flush_pending_log() -> None:
-        nonlocal pending_log
-        if pending_log is None:
-            return
-        meta = pending_log
-        pending_log = None
-        slot = int(meta["slot"])
-        metrics_events[slot].synchronize()
-        vals = metrics_pinned[slot].tolist()
-        dt = float(step_start_evs[slot].elapsed_time(step_end_evs[slot])) / 1000.0
-        _emit_log_record(
-            meta,
-            sum_rf=vals[0],
-            sum_repa=vals[1],
-            sum_total=vals[2],
-            gn_muon=vals[3],
-            gn_adamw=vals[4],
-            dt=dt,
-            vram_gb=float(meta["vram_gb"]),
-            peak_gb=float(meta["peak_vram_gb"]),
-        )
-
-    # Graceful SIGINT / SIGTERM handling (first signal aborts accum cleanly & saves; second exits).
-    stop_requested = False
-    saving_checkpoint = False
-    interrupt_count = 0
+    stop_event = threading.Event()
     in_main_thread = threading.current_thread() is threading.main_thread()
-    prev_sigint = None
-    prev_sigterm = None
+    prev_sigint: Any = None
+    prev_sigterm: Any = None
+    ema: DualCPUEMA | None = None
+    cloud_backup: AsyncCloudBackup | None = None
+    dataset: FP8BatchIterableDataset | None = None
 
-    def _handle_signal(signum: int, _frame: Any) -> None:
-        nonlocal stop_requested, interrupt_count
-        interrupt_count += 1
-        if interrupt_count >= 2:
-            logger.warning("Second interrupt received (sig=%d) — forcing immediate exit.", signum)
-            raise KeyboardInterrupt
-        stop_requested = True
-        stop_event.set()
-        if saving_checkpoint:
-            logger.warning(
-                "Interrupt received (sig=%d) during active checkpoint write — "
-                "finishing atomic os.replace before exiting...",
-                signum,
-            )
-        else:
-            logger.warning(
-                "Interrupt received — aborting current accumulation and saving checkpoint..."
-            )
-
-    def _save_and_log_checkpoint(reason: str, trigger_cloud: bool = False) -> None:
-        nonlocal last_saved_step, last_save_t, last_backup_t, saving_checkpoint
-        t_save_0 = time.perf_counter()
-        saving_checkpoint = True
-        try:
-            full_p, ema_p = save_training_checkpoint(
-                ckpt_dir,
-                raw_model,
-                optimizer,
-                ema,
-                wsd,
-                step=step,
-                seen_images=seen_images,
-                config=cfg,
-                keep_last_k=keep_last_k,
-            )
-        finally:
-            saving_checkpoint = False
-        save_elapsed = time.perf_counter() - t_save_0
-        last_saved_step = step
-        last_save_t = time.monotonic()
-        logger.info(
-            "Checkpoint saved (%s): path=%s step=%d seen=%d elapsed=%.2fs",
-            reason,
-            full_p.resolve(),
-            step,
-            seen_images,
-            save_elapsed,
+    try:
+        ema = DualCPUEMA(
+            raw_model,
+            decays=(
+                float(ema_cfg.get("decay_fast", 0.999)),
+                float(ema_cfg.get("decay_slow", 0.9997)),
+            ),
+            update_every=int(ema_cfg.get("update_every", 10)),
+            dtype=ema_dtype,
+            async_update=(device.type == "cuda"),
         )
-        if trigger_cloud and cloud_enabled:
-            t_cloud = time.perf_counter()
-            cloud_backup.submit(full_p, f"checkpoints/{full_p.name}")
-            if ema_p is not None:
-                cloud_backup.submit(ema_p, f"checkpoints/{ema_p.name}")
-            last_backup_t = time.monotonic()
+        logger.info("DualCPUEMA ready: dtype=%s async=%s", ema_dtype, device.type == "cuda")
+
+        # WSD LR schedule + linear schedules for REPA weight & mask_ratio
+        wsd_cfg = opt_cfg.get("wsd", {})
+        wsd = WSDSchedule(
+            warmup_steps=int(wsd_cfg.get("warmup_steps", 2000)),
+            decay_steps=int(wsd_cfg.get("decay_steps", 0)),
+            decay_start_step=wsd_cfg.get("decay_start_step"),
+            min_lr_ratio=float(wsd_cfg.get("min_lr_ratio", 0.0)),
+        )
+
+        mask_start = float(train_cfg.get("mask_ratio_start", train_cfg.get("mask_ratio", 0.0)))
+        mask_end = float(train_cfg.get("mask_ratio_end", mask_start))
+        mask_steps = int(train_cfg.get("mask_decay_steps", max_steps or 100000))
+        mask_sched = LinearSchedule(mask_start, mask_end, mask_steps)
+
+        repa_start = float(train_cfg.get("repa_weight_start", train_cfg.get("repa_weight", 0.0)))
+        repa_end = float(train_cfg.get("repa_weight_end", repa_start))
+        repa_steps = int(train_cfg.get("repa_decay_steps", max_steps or 100000))
+        repa_sched = LinearSchedule(repa_start, repa_end, repa_steps)
+
+        mask_loss_weight = float(train_cfg.get("mask_loss_weight", 0.1))
+        shift_alpha = float(train_cfg.get("alpha", 2.0))
+        cfg_dropout = float(train_cfg.get("cfg_dropout", 0.10))
+        log_every = max(1, int(args.log_every or train_cfg.get("log_every", 10)))
+
+        # Resume or --init-from
+        ckpt_dir = Path(args.ckpt_dir or ckpt_cfg.get("dir", "outputs/checkpoints"))
+        step = 0
+        seen_images = 0
+        if args.init_from:
+            load_training_checkpoint(
+                args.init_from, raw_model, optimizer=None, ema=ema, wsd=None, init_from_only=True
+            )
+            raw_model.refresh_fp8_weights()
+        elif args.resume:
+            resume_path = (
+                find_latest_checkpoint(ckpt_dir) if args.resume == "auto" else Path(args.resume)
+            )
+            if resume_path is not None and resume_path.is_file():
+                resumed = load_training_checkpoint(
+                    resume_path, raw_model, optimizer=optimizer, ema=ema, wsd=wsd
+                )
+                step = int(resumed["step"])
+                seen_images = int(resumed["seen_images"])
+                raw_model.refresh_fp8_weights()
+            else:
+                logger.info(
+                    "No checkpoint found for --resume=%s; starting from step 0.", args.resume
+                )
+
+        if args.decay_steps is not None and args.decay_steps > 0:
+            wsd.start_decay(at_step=step, decay_steps=int(args.decay_steps))
             logger.info(
-                "Cloud backup queued: path=%s step=%d seen=%d elapsed=%.2fs",
+                "Activated WSD linear decay at step=%d over %d steps.", step, args.decay_steps
+            )
+
+        # Precomputed empty prompt embedding (no Qwen3.5 in training RAM/VRAM!)
+        null_emb_path = args.null_emb or data_cfg.get(
+            "null_text_emb", "pipeline_state/null_text_emb.pt"
+        )
+        null_emb_gpu = _load_null_emb(null_emb_path, model_cfg.d_txt, device)
+
+        # Streaming dataset (with background prefetch thread & interruptible LAN wait)
+        lan_wait_timeout_sec = float(data_cfg.get("lan_wait_timeout_sec", 600.0))
+        syn_hw = _parse_hw(args.synthetic_hw) if args.synthetic_hw else (resolution, resolution)
+        syn_has_dino = (resolution < 1024) if args.synthetic_no_dino is False else False
+        dataset = FP8BatchIterableDataset(
+            source=source,
+            micro_batch_size=micro_bs,
+            resolution=resolution,
+            lan_url=lan_url,
+            local_tar_dir=args.local_tar_dir or data_cfg.get("local_tar_dir"),
+            remote=args.remote or str(data_cfg.get("remote", "gdrive:udit_fp8_dataset")),
+            pipeline_config=args.pipeline_config,
+            prefetch_batches=int(data_cfg.get("prefetch_batches", 6)),
+            pin_memory=(device.type == "cuda"),
+            lan_wait_timeout_sec=lan_wait_timeout_sec,
+            external_stop_event=stop_event,
+            seed=seed + step,
+            synthetic_hw=syn_hw,
+            synthetic_has_dino=syn_has_dino and bool(model_cfg.enable_repa),
+            synthetic_text_len=int(data_cfg.get("synthetic_text_len", 32)),
+        )
+        loader = DataLoader(dataset, batch_size=None, num_workers=0)
+        data_iter = iter(loader)
+
+        # Optional async cloud backup
+        cloud_enabled = (not args.no_cloud) and bool(ckpt_cfg.get("cloud_backup_enabled", False))
+        cloud_backup = AsyncCloudBackup(args.pipeline_config, enabled=cloud_enabled)
+
+        save_every_steps = int(ckpt_cfg.get("save_every_steps", 500))
+        save_every_minutes = float(ckpt_cfg.get("save_every_minutes", 30.0))
+        save_every_sec = save_every_minutes * 60.0
+        if "cloud_backup_every_minutes" in ckpt_cfg:
+            cloud_backup_every_minutes = float(ckpt_cfg["cloud_backup_every_minutes"])
+        else:
+            cloud_backup_every_minutes = float(ckpt_cfg.get("cloud_backup_every_hours", 8.0)) * 60.0
+        backup_every_sec = cloud_backup_every_minutes * 60.0
+        keep_last_k = int(ckpt_cfg.get("keep_last_k", 3))
+
+        logger.info(
+            "Checkpointing: dir=%s | save_every_steps=%d | save_every_minutes=%.1f | "
+            "cloud_backup_every_minutes=%.1f (enabled=%s) | keep_last_k=%d | "
+            "save_on_interrupt=True",
+            ckpt_dir.resolve(),
+            save_every_steps,
+            save_every_minutes,
+            cloud_backup_every_minutes,
+            cloud_enabled,
+            keep_last_k,
+        )
+
+        val_every_steps = int(val_cfg.get("every_steps", 1000))
+        val_every_sec = float(val_cfg.get("every_hours", 8.0)) * 3600.0
+        val_output_dir = Path(args.val_dir or val_cfg.get("output_dir", "outputs/val"))
+        val_prompts_path = val_cfg.get("prompts_path", "pipeline_state/val_prompts.pt")
+        val_steps_nfe = int(args.val_nfe or val_cfg.get("nfe_steps", 25))
+        val_cfg_scale = float(val_cfg.get("cfg_scale", 4.5))
+        val_max_prompts = args.val_max_prompts or val_cfg.get("max_prompts")
+
+        last_save_t = time.monotonic()
+        last_backup_t = time.monotonic()
+        last_val_t = time.monotonic()
+        last_saved_step = step
+        first_step_rec: dict[str, Any] | None = None
+        last_step_rec: dict[str, Any] | None = None
+        max_peak_vram_gb = 0.0
+        val_results: list[dict[str, Any]] = []
+
+        use_async_metrics = device.type == "cuda"
+        metrics_pinned: list[torch.Tensor] = []
+        metrics_events: list[Any] = []
+        step_start_evs: list[Any] = []
+        step_end_evs: list[Any] = []
+        next_metric_slot = 0
+        pending_log: dict[str, Any] | None = None
+        if use_async_metrics:
+            for _ in range(2):
+                try:
+                    buf = torch.empty(5, dtype=torch.float32, pin_memory=True)
+                except RuntimeError:
+                    buf = torch.empty(5, dtype=torch.float32)
+                metrics_pinned.append(buf)
+                metrics_events.append(torch.cuda.Event())
+                step_start_evs.append(torch.cuda.Event(enable_timing=True))
+                step_end_evs.append(torch.cuda.Event(enable_timing=True))
+
+        def _emit_log_record(
+            meta: dict[str, Any],
+            sum_rf: float,
+            sum_repa: float,
+            sum_total: float,
+            gn_muon: float,
+            gn_adamw: float,
+            dt: float,
+            vram_gb: float,
+            peak_gb: float,
+        ) -> None:
+            nonlocal first_step_rec, last_step_rec, max_peak_vram_gb
+            s_step = int(meta["step"])
+            s_seen = int(meta["seen_images"])
+            s_repa_count = int(meta["repa_count"])
+            s_imgs = int(meta["imgs_this_step"])
+            s_hw = meta["last_hw"]
+            avg_rf = sum_rf / float(grad_accum)
+            avg_repa = (sum_repa / float(s_repa_count)) if s_repa_count > 0 else 0.0
+            avg_total = sum_total / float(grad_accum)
+            dt_safe = max(1e-6, dt)
+            rec = {
+                "step": s_step,
+                "seen_images": s_seen,
+                "rf_loss": avg_rf,
+                "repa_loss": avg_repa if s_repa_count > 0 else None,
+                "total_loss": avg_total,
+                "gnorm_muon": gn_muon,
+                "gnorm_adamw": gn_adamw,
+                "lr_muon": float(meta["lr_muon"]),
+                "lr_adamw": float(meta["lr_adamw"]),
+                "mask_ratio": float(meta["mask_ratio"]),
+                "lambda_repa": float(meta["lambda_repa"]),
+                "bucket_hw": list(s_hw),
+                "img_s": s_imgs / dt_safe,
+                "vram_gb": vram_gb,
+                "peak_vram_gb": peak_gb,
+            }
+            if first_step_rec is None:
+                first_step_rec = rec
+            last_step_rec = rec
+            max_peak_vram_gb = max(max_peak_vram_gb, peak_gb)
+
+            repa_str = f"{avg_repa:.4f}" if s_repa_count > 0 else "n/a"
+            logger.info(
+                "step=%d seen=%d | total=%.4f rf=%.4f repa=%s | gn_m=%.3f gn_a=%.3f | "
+                "lr_m=%.2e lr_a=%.2e | mask=%.2f repa_w=%.2f | %dx%d | %.1f img/s | "
+                "vram=%.2fG peak=%.2fG",
+                s_step,
+                s_seen,
+                avg_total,
+                avg_rf,
+                repa_str,
+                gn_muon,
+                gn_adamw,
+                rec["lr_muon"],
+                rec["lr_adamw"],
+                rec["mask_ratio"],
+                rec["lambda_repa"],
+                s_hw[0],
+                s_hw[1],
+                rec["img_s"],
+                vram_gb,
+                peak_gb,
+            )
+
+        def _flush_pending_log() -> None:
+            nonlocal pending_log
+            if pending_log is None:
+                return
+            meta = pending_log
+            pending_log = None
+            slot = int(meta["slot"])
+            metrics_events[slot].synchronize()
+            vals = metrics_pinned[slot].tolist()
+            dt = float(step_start_evs[slot].elapsed_time(step_end_evs[slot])) / 1000.0
+            _emit_log_record(
+                meta,
+                sum_rf=vals[0],
+                sum_repa=vals[1],
+                sum_total=vals[2],
+                gn_muon=vals[3],
+                gn_adamw=vals[4],
+                dt=dt,
+                vram_gb=float(meta["vram_gb"]),
+                peak_gb=float(meta["peak_vram_gb"]),
+            )
+
+        # Graceful SIGINT / SIGTERM handling (1st aborts accum cleanly & saves; 2nd exits).
+        stop_requested = False
+        saving_checkpoint = False
+        interrupt_count = 0
+        interrupt_logged = False
+        pending_interrupt_during_save: int | None = None
+
+        def _log_interrupt_once() -> None:
+            nonlocal interrupt_logged, pending_interrupt_during_save
+            if interrupt_logged:
+                return
+            interrupt_logged = True
+            if pending_interrupt_during_save is not None:
+                sig = pending_interrupt_during_save
+                pending_interrupt_during_save = None
+                logger.warning(
+                    "Interrupt received (sig=%d) during active checkpoint write — "
+                    "finishing atomic os.replace before exiting...",
+                    sig,
+                )
+            else:
+                logger.warning(
+                    "Interrupt received — aborting current accumulation and saving checkpoint..."
+                )
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            nonlocal stop_requested, interrupt_count, pending_interrupt_during_save
+            interrupt_count += 1
+            if interrupt_count >= 2:
+                raise KeyboardInterrupt
+            stop_requested = True
+            stop_event.set()
+            if saving_checkpoint:
+                pending_interrupt_during_save = signum
+
+        def _save_and_log_checkpoint(reason: str, trigger_cloud: bool = False) -> None:
+            nonlocal last_saved_step, last_save_t, last_backup_t, saving_checkpoint
+            assert ema is not None
+            t_save_0 = time.perf_counter()
+            saving_checkpoint = True
+            try:
+                full_p, ema_p = save_training_checkpoint(
+                    ckpt_dir,
+                    raw_model,
+                    optimizer,
+                    ema,
+                    wsd,
+                    step=step,
+                    seen_images=seen_images,
+                    config=cfg,
+                    keep_last_k=keep_last_k,
+                    cloud_backup=cloud_backup if cloud_enabled else None,
+                )
+            finally:
+                saving_checkpoint = False
+            if stop_requested:
+                _log_interrupt_once()
+            save_elapsed = time.perf_counter() - t_save_0
+            last_saved_step = step
+            last_save_t = time.monotonic()
+            logger.info(
+                "Checkpoint saved (%s): path=%s step=%d seen=%d elapsed=%.2fs",
+                reason,
                 full_p.resolve(),
                 step,
                 seen_images,
-                time.perf_counter() - t_cloud,
+                save_elapsed,
             )
+            if trigger_cloud and cloud_enabled and cloud_backup is not None:
+                t_cloud = time.perf_counter()
+                cloud_backup.submit(full_p, f"checkpoints/{full_p.name}")
+                if ema_p is not None:
+                    cloud_backup.submit(ema_p, f"checkpoints/{ema_p.name}")
+                last_backup_t = time.monotonic()
+                logger.info(
+                    "Cloud backup queued: path=%s step=%d seen=%d elapsed=%.2fs",
+                    full_p.resolve(),
+                    step,
+                    seen_images,
+                    time.perf_counter() - t_cloud,
+                )
 
-    if in_main_thread:
-        prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+        if in_main_thread:
+            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
 
-    raw_model.train()
-    optimizer.zero_grad(set_to_none=True)
+        raw_model.train()
+        optimizer.zero_grad(set_to_none=True)
 
-    try:
+        use_h2d_prefetch = device.type == "cuda" and grad_accum > 1
+        prefetch_stream: Any | None = torch.cuda.Stream(device=device) if use_h2d_prefetch else None
+        prefetch_ready_ev: Any | None = torch.cuda.Event() if use_h2d_prefetch else None
+
+        def _fetch_next_gpu_batch_on_prefetch_stream() -> dict[str, Any] | None:
+            nonlocal aborted_accum
+            if stop_requested:
+                aborted_accum = True
+                return None
+            try:
+                raw_b = next(data_iter)
+            except StopIteration:
+                if stop_requested:
+                    aborted_accum = True
+                    return None
+                raise
+            if stop_requested:
+                aborted_accum = True
+                return None
+            assert prefetch_stream is not None and prefetch_ready_ev is not None
+            with torch.cuda.stream(prefetch_stream):
+                gpu_b = dequantize_batch_on_gpu(raw_b, device=device, dtype=torch.bfloat16)
+                prefetch_ready_ev.record(prefetch_stream)
+            return gpu_b
+
         while True:
             if stop_requested or (max_steps > 0 and step >= max_steps):
+                if stop_requested:
+                    _log_interrupt_once()
                 break
 
             t_step_0 = time.perf_counter()
@@ -599,22 +690,42 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             aborted_accum = False
             flush_after_micro = min(4, max(0, grad_accum - 1))
 
+            prefetched_batch: dict[str, Any] | None = None
+            if use_h2d_prefetch:
+                prefetched_batch = _fetch_next_gpu_batch_on_prefetch_stream()
+
             for _micro in range(grad_accum):
-                if stop_requested:
+                if aborted_accum or stop_requested:
                     aborted_accum = True
                     break
-                try:
-                    raw_batch = next(data_iter)
-                except StopIteration:
+                if use_h2d_prefetch:
+                    assert prefetched_batch is not None and prefetch_ready_ev is not None
+                    main_stream = torch.cuda.current_stream(device)
+                    main_stream.wait_event(prefetch_ready_ev)
+                    batch = prefetched_batch
+                    prefetched_batch = None
+                    for key in ("latent", "dino", "text_emb", "text_mask"):
+                        t_val = batch.get(key)
+                        if isinstance(t_val, torch.Tensor):
+                            t_val.record_stream(main_stream)
+                    if _micro + 1 < grad_accum and not stop_requested:
+                        prefetched_batch = _fetch_next_gpu_batch_on_prefetch_stream()
+                        if aborted_accum or stop_requested:
+                            aborted_accum = True
+                            break
+                else:
+                    try:
+                        raw_batch = next(data_iter)
+                    except StopIteration:
+                        if stop_requested:
+                            aborted_accum = True
+                            break
+                        raise
                     if stop_requested:
                         aborted_accum = True
                         break
-                    raise
-                if stop_requested:
-                    aborted_accum = True
-                    break
+                    batch = dequantize_batch_on_gpu(raw_batch, device=device, dtype=torch.bfloat16)
 
-                batch = dequantize_batch_on_gpu(raw_batch, device=device, dtype=torch.bfloat16)
                 x0 = batch["latent"]
                 dino = batch["dino"]
                 txt = batch["text_emb"]
@@ -632,8 +743,11 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 t = sample_stratified_logit_normal_t(bs, shift_alpha=shift_alpha, device=device)
                 eps = torch.randn_like(x0)
                 t_b = t.view(bs, 1, 1, 1)
-                x_t = ((1.0 - t_b) * x0.float() + t_b * eps.float()).to(torch.bfloat16)
-                v_target = (eps.float() - x0.float()).to(torch.bfloat16)
+                x0_f = x0.float()
+                diff = eps.float() - x0_f
+                v_target = diff.to(torch.bfloat16)
+                x_t = (x0_f + t_b * diff).to(torch.bfloat16)
+                del x0_f, diff
 
                 run_repa = has_dino and model_cfg.enable_repa and cur_repa_w > 0.0
                 out = model(
@@ -673,6 +787,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                     break
 
             if aborted_accum:
+                _log_interrupt_once()
                 # Never step optimizer on partial gradients after an interrupt.
                 optimizer.zero_grad(set_to_none=True)
                 break
@@ -692,12 +807,12 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
 
             if should_log:
                 vram_gb = (
-                    float(torch.cuda.memory_allocated() / (1024**3))
+                    float(torch.cuda.memory_allocated(device) / (1024**3))
                     if device.type == "cuda"
                     else 0.0
                 )
                 peak_gb = (
-                    float(torch.cuda.max_memory_allocated() / (1024**3))
+                    float(torch.cuda.max_memory_allocated(device) / (1024**3))
                     if device.type == "cuda"
                     else 0.0
                 )
@@ -791,24 +906,42 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 _save_and_log_checkpoint(reason, trigger_cloud=trigger_cloud)
 
             if stop_requested:
+                _log_interrupt_once()
                 break
 
         _flush_pending_log()
         if stop_requested and not args.no_save and step > last_saved_step:
             _save_and_log_checkpoint("interrupt", trigger_cloud=False)
     finally:
+        primary_exc = sys.exc_info()[0] is not None
         stop_event.set()
         if in_main_thread:
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
-        ema.close()
-        cloud_backup.close()
+        if dataset is not None:
+            try:
+                dataset.close()
+            except Exception as exc:
+                logger.warning("Error closing dataset during teardown: %s", exc)
+        ema_close_exc: BaseException | None = None
+        if ema is not None:
+            try:
+                ema.close()
+            except BaseException as exc:
+                ema_close_exc = exc
+        if cloud_backup is not None:
+            try:
+                cloud_backup.close()
+            except Exception as exc:
+                logger.warning("Error closing cloud_backup during teardown: %s", exc)
+        if ema_close_exc is not None and not primary_exc:
+            raise ema_close_exc
 
     if device.type == "cuda":
         max_peak_vram_gb = max(
-            max_peak_vram_gb, float(torch.cuda.max_memory_allocated() / (1024**3))
+            max_peak_vram_gb, float(torch.cuda.max_memory_allocated(device) / (1024**3))
         )
 
     return {

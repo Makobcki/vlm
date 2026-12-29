@@ -21,8 +21,8 @@ data:
 
 train:
   seed: 42
-  micro_batch_size: 4
-  grad_accum_steps: 64  # global batch size = 256
+  micro_batch_size: 8
+  grad_accum_steps: 32  # global batch size = 256
   max_steps: 0          # run indefinitely until transitioning to Stage 2b
   alpha: 2.0
   mask_ratio: 0.65

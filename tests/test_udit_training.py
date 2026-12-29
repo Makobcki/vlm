@@ -3305,3 +3305,328 @@ def test_redteam_muon_version_bump_and_pinned_slab_fallback_dma_guard() -> None:
     out_gpu = dequantize_batch_on_gpu(raw, device=device, dtype=torch.bfloat16)
     assert lease._has_h2d is True
     assert out_gpu["latent"].device.type == "cuda"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MXFP8 Triton ops")
+def test_mxfp8_triton_quantizers_parity_and_edge_cases() -> None:
+    """Verify single-pass MXFP8 quantizers on parity, NaN/±Inf, zeros, 1e-12 grads, non-128 M."""
+    from udit_train.fp8_linear import (
+        FastFP8Linear,
+        fused_convnext_fp8_mlp,
+        fused_swiglu_fp8_mlp,
+    )
+    from udit_train.native_ops import is_sm120_mxfp8_available
+
+    if not is_sm120_mxfp8_available():
+        pytest.skip("sm_120+ MXFP8 required")
+
+    device = torch.device("cuda")
+    torch.manual_seed(404)
+
+    # 1. NaN and +/-Inf propagation
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        x = torch.randn((37, 128), device=device, dtype=torch.bfloat16)
+        x[5, 70] = bad
+        qr, sfr = torch.ops.udit.quant_mxfp8_row(x)
+        assert not torch.isfinite(qr[5, 64:96].float()).all()
+        assert bool((sfr == 255).any().item())
+        _qr2, sfr2, _qt2, sfc2 = torch.ops.udit.quant_mxfp8_dual(x)
+        assert bool((sfr2 == 255).any().item()) and bool((sfc2 == 255).any().item())
+
+    # 2. Exact zero -> exact zero outputs and sf == 127
+    z0 = torch.zeros((37, 128), device=device, dtype=torch.bfloat16)
+    qr, sfr, qt, sfc = torch.ops.udit.quant_mxfp8_dual(z0)
+    assert bool((qr.float() == 0.0).all().item()) and bool((qt.float() == 0.0).all().item())
+    assert bool((sfr == 127).all().item()) and bool((sfc == 127).all().item())
+
+    # 3. GELU(-inf) == 0.0 and SwiGLU(gate=-inf) == 0.0
+    x_ninf = torch.full((37, 128), float("-inf"), device=device, dtype=torch.bfloat16)
+    b0 = torch.zeros((128,), device=device, dtype=torch.bfloat16)
+    gq, gsf = torch.ops.udit.bias_gelu_quant_mxfp8_row(x_ninf, b0)
+    assert torch.isfinite(gq.float()).all() and bool((gq.float() == 0.0).all().item())
+    assert bool((gsf == 127).all().item())
+
+    gu_ninf = torch.randn((37, 256), device=device, dtype=torch.bfloat16)
+    gu_ninf[:, :128] = float("-inf")
+    sq, ssf = torch.ops.udit.swiglu_quant_mxfp8_row(gu_ninf)
+    assert torch.isfinite(sq.float()).all() and bool((sq.float() == 0.0).all().item())
+    assert bool((ssf == 127).all().item())
+
+    # 4. Tiny-gradient (1e-12) parity on non-128 M through ConvNeXt & SwiGLU MXFP8 MLPs
+    pw1_ref = torch.nn.Linear(128, 256, bias=True, device=device, dtype=torch.bfloat16)
+    pw2_ref = torch.nn.Linear(256, 128, bias=True, device=device, dtype=torch.bfloat16)
+    pw1_mx = FastFP8Linear(
+        torch.nn.Linear(128, 256, bias=True, device=device, dtype=torch.bfloat16),
+        cache_transposed=True,
+    )
+    pw2_mx = FastFP8Linear(
+        torch.nn.Linear(256, 128, bias=True, device=device, dtype=torch.bfloat16),
+        cache_transposed=True,
+    )
+    pw1_mx.load_state_dict(pw1_ref.state_dict())
+    pw2_mx.load_state_dict(pw2_ref.state_dict())
+    h_ref = torch.randn((2, 37, 128), device=device, dtype=torch.bfloat16, requires_grad=True)
+    h_mx = h_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn((2, 37, 128), device=device, dtype=torch.bfloat16) * 1e-12
+    pw2_ref(torch.nn.functional.gelu(pw1_ref(h_ref))).backward(dy)
+    fused_convnext_fp8_mlp(h_mx, pw1_mx, pw2_mx).backward(dy)
+    assert h_ref.grad is not None and h_mx.grad is not None
+    assert pw1_ref.weight.grad is not None and pw1_mx.weight.grad is not None
+    cos_dh = torch.nn.functional.cosine_similarity(
+        h_ref.grad.double().flatten(), h_mx.grad.double().flatten(), dim=0, eps=1e-38
+    ).item()
+    cos_dw1 = torch.nn.functional.cosine_similarity(
+        pw1_ref.weight.grad.double().flatten(),
+        pw1_mx.weight.grad.double().flatten(),
+        dim=0,
+        eps=1e-38,
+    ).item()
+    assert cos_dh >= 0.99 and cos_dw1 >= 0.99
+
+    gu_ref = torch.nn.Linear(128, 256, bias=False, device=device, dtype=torch.bfloat16)
+    dn_ref = torch.nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16)
+    gu_mx = FastFP8Linear(
+        torch.nn.Linear(128, 256, bias=False, device=device, dtype=torch.bfloat16),
+        cache_transposed=True,
+    )
+    dn_mx = FastFP8Linear(
+        torch.nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16),
+        cache_transposed=True,
+    )
+    gu_mx.load_state_dict(gu_ref.state_dict())
+    dn_mx.load_state_dict(dn_ref.state_dict())
+    hs_ref = torch.randn((2, 37, 128), device=device, dtype=torch.bfloat16, requires_grad=True)
+    hs_mx = hs_ref.detach().clone().requires_grad_(True)
+    g_r, u_r = gu_ref(hs_ref).chunk(2, dim=-1)
+    dn_ref(torch.nn.functional.silu(g_r) * u_r).backward(dy)
+    fused_swiglu_fp8_mlp(hs_mx, gu_mx, dn_mx).backward(dy)
+    assert hs_ref.grad is not None and hs_mx.grad is not None
+    cos_sw = torch.nn.functional.cosine_similarity(
+        hs_ref.grad.double().flatten(), hs_mx.grad.double().flatten(), dim=0, eps=1e-38
+    ).item()
+    assert cos_sw >= 0.99
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for native sm_120f ops")
+def test_native_sm120_train_ops_mxfp8_and_dwconv7x7() -> None:
+    """Verify native `libudit_train_ops.so` MXFP8 GEMM (beta=0/1) & dwconv7x7 (fwd/bwd/accum)."""
+    from udit_train.native_ops import (
+        dwconv7x7_native_bwd,
+        dwconv7x7_native_bwd_accum,
+        dwconv7x7_native_fwd,
+        has_native_train_ops,
+        mxfp8_gemm_accum_bf16,
+        mxfp8_gemm_bf16,
+    )
+
+    if not has_native_train_ops():
+        pytest.skip("build/libudit_train_ops.so not built on this host")
+
+    device = torch.device("cuda")
+    torch.manual_seed(505)
+
+    # 1. MXFP8 GEMM beta=0.0 and beta=1.0 accumulation
+    a = torch.randn((200, 256), device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((128, 256), device=device, dtype=torch.bfloat16) * 0.5
+    qa, sfa = torch.ops.udit.quant_mxfp8_row(a)
+    qb, sfb = torch.ops.udit.quant_mxfp8_row(b)
+    ref = a.float() @ b.float().t()
+    out = mxfp8_gemm_bf16(qa[:200], sfa, qb, sfb)
+    cos0 = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0).item()
+    assert cos0 > 0.998
+
+    d_buf = torch.full((200, 128), 42.0, device=device, dtype=torch.bfloat16)
+    flag = torch.tensor([0], dtype=torch.int64, device="cpu")
+    mxfp8_gemm_accum_bf16(qa[:200], sfa, qb, sfb, d_buf, flag)
+    assert torch.allclose(d_buf, out, atol=1e-2, rtol=1e-2)
+    flag[0] = 1
+    mxfp8_gemm_accum_bf16(qa[:200], sfa, qb, sfb, d_buf, flag)
+    cos1 = torch.nn.functional.cosine_similarity(
+        d_buf.float().flatten(), (2.0 * ref).flatten(), dim=0
+    ).item()
+    assert cos1 > 0.998
+
+    # 2. Native dwconv7x7 fwd, bwd, fused dx_add, and accum_dw on square & non-square shapes
+    for bs, h, w, c in ((4, 32, 32, 128), (2, 48, 84, 512)):
+        x = torch.randn((bs, h, w, c), device=device, dtype=torch.bfloat16)
+        wt = torch.randn((c, 1, 7, 7), device=device, dtype=torch.bfloat16)
+        dy = torch.randn((bs, h, w, c), device=device, dtype=torch.bfloat16)
+        dx_add = torch.randn((bs, h, w, c), device=device, dtype=torch.bfloat16)
+
+        xf = x.float().requires_grad_(True)
+        wf = wt.float().requires_grad_(True)
+        yf = torch.nn.functional.conv2d(xf.permute(0, 3, 1, 2), wf, padding=3, groups=c).permute(
+            0, 2, 3, 1
+        )
+        yf.backward(dy.float())
+        assert xf.grad is not None and wf.grad is not None
+
+        y_nat = dwconv7x7_native_fwd(x, wt)
+        assert torch.equal(y_nat, yf.detach().to(torch.bfloat16))
+
+        dx_nat, dw_nat = dwconv7x7_native_bwd(dy, x, wt, dx_add, True, True)
+        cos_dx = torch.nn.functional.cosine_similarity(
+            dx_nat.float().flatten(), (xf.grad + dx_add.float()).flatten(), dim=0
+        ).item()
+        cos_dw = torch.nn.functional.cosine_similarity(
+            dw_nat.float().flatten(), wf.grad.flatten(), dim=0
+        ).item()
+        assert cos_dx > 0.9999 and cos_dw > 0.9999
+
+        dw_buf = torch.full_like(wt, 99.0)
+        f_dw = torch.tensor([0], dtype=torch.int64, device="cpu")
+        dx_a0 = dwconv7x7_native_bwd_accum(dy, x, wt, dx_add, dw_buf, f_dw, True)
+        assert torch.equal(dx_a0, dx_nat)
+        f_dw[0] = 1
+        dx_a1 = dwconv7x7_native_bwd_accum(dy, x, wt, dx_add, dw_buf, f_dw, True)
+        assert torch.equal(dx_a1, dx_nat)
+        cos_acc = torch.nn.functional.cosine_similarity(
+            dw_buf.float().flatten(), (2.0 * wf.grad).flatten(), dim=0
+        ).item()
+        assert cos_acc > 0.9999
+
+    # 3. Native C++20 TORCH_LIBRARY MXFP8 quantizers parity & edge cases
+    from udit_train.native_ops import has_native_torch_ops
+
+    if has_native_torch_ops():
+        x_q = torch.randn((37, 128), device=device, dtype=torch.bfloat16)
+        qr_t, sfr_t, qt_t, sfc_t = torch.ops.udit.quant_mxfp8_dual(x_q)
+        qr_n, sfr_n, qt_n, sfc_n = torch.ops.udit.quant_mxfp8_dual_native(x_q)
+        assert torch.equal(sfr_t, sfr_n) and torch.equal(sfc_t, sfc_n)
+        assert torch.equal(qr_t.view(torch.uint8), qr_n.view(torch.uint8))
+        assert torch.equal(qt_t.view(torch.uint8), qt_n.view(torch.uint8))
+
+        dg_q = torch.randn((37, 128), device=device, dtype=torch.bfloat16)
+        b_q = torch.randn((128,), device=device, dtype=torch.bfloat16)
+        gq_t, gsf_t = torch.ops.udit.bias_gelu_quant_mxfp8_row(x_q, b_q)
+        gq_n, gsf_n = torch.ops.udit.bias_gelu_quant_mxfp8_row_native(x_q, b_q)
+        assert torch.equal(gsf_t, gsf_n) and torch.equal(
+            gq_t.view(torch.uint8), gq_n.view(torch.uint8)
+        )
+        gb_n = torch.ops.udit.gelu_bwd_quant_mxfp8_dual_and_gt_native(dg_q, x_q, b_q.float())
+        assert gb_n[6].dtype == torch.float32 and torch.isfinite(gb_n[6]).all()
+
+        gu_q = torch.randn((37, 256), device=device, dtype=torch.bfloat16)
+        sq_t, ssf_t = torch.ops.udit.swiglu_quant_mxfp8_row(gu_q)
+        sq_n, ssf_n = torch.ops.udit.swiglu_quant_mxfp8_row_native(gu_q)
+        assert torch.equal(ssf_t, ssf_n) and torch.equal(
+            sq_t.view(torch.uint8), sq_n.view(torch.uint8)
+        )
+        sw_n = torch.ops.udit.swiglu_bwd_quant_mxfp8_dual_and_st_native(dg_q, gu_q)
+        assert sw_n[0].shape == (48, 256) and sw_n[4].shape == (128, 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for direct grad accum")
+def test_udit_direct_grad_accum_compiled_parity_and_zero_recompiles() -> None:
+    """Verify compiled UDiTModel direct grad accum (`accum=4`) parity and 0 Dynamo recompiles."""
+    import copy
+
+    from udit_train.native_ops import is_sm120_mxfp8_available
+
+    if not is_sm120_mxfp8_available():
+        pytest.skip("sm_120+ MXFP8 required")
+
+    device = torch.device("cuda")
+    torch.manual_seed(606)
+    torch._dynamo.reset()
+    torch._dynamo.config.cache_size_limit = max(
+        64, int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+    )
+
+    cfg = UDiTConfig(
+        latent_channels=32,
+        d_txt=512,
+        c_conv=512,
+        conv_expansion=2,
+        n_enc_conv=2,
+        n_dec_conv=2,
+        d_model=512,
+        n_heads=8,
+        d_head=64,
+        d_ffn=512,
+        n_dit_blocks=2,
+        n_text_refiner=1,
+        time_sin_dim=128,
+        d_dino=64,
+        repa_tap_block=0,
+        grad_checkpointing="none",
+        fp8_linear=True,
+    )
+    m_std = UDiTModel(cfg).to(device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for name, param in m_std.named_parameters():
+            if "adaln" in name or "out_conv" in name or "uskip" in name:
+                param.normal_(0.0, 0.05)
+
+    m_dir = copy.deepcopy(m_std)
+    m_std.enable_fp8_linear()
+    m_dir.enable_fp8_linear()
+    assert m_dir.has_direct_grad_accum()
+    m_dir.set_direct_grad_accum(True)
+
+    m_std.compile_blocks(dynamic=True)
+    m_dir.compile_blocks(dynamic=True)
+
+    opt_std = torch.optim.SGD(m_std.parameters(), lr=1e-2)
+    opt_dir = torch.optim.SGD(m_dir.parameters(), lr=1e-2)
+
+    frames_before_s0 = int(torch._dynamo.utils.counters["frames"]["total"])
+    frames_after_s0 = -1
+    for step in range(3):
+        opt_std.zero_grad(set_to_none=True)
+        opt_dir.zero_grad(set_to_none=True)
+        m_dir.clear_direct_grad_refs()
+        m_dir.begin_grad_accum_step()
+
+        for micro in range(4):
+            g = torch.Generator(device=device).manual_seed(1000 * step + micro)
+            x = torch.randn((2, 32, 32, 32), device=device, dtype=torch.bfloat16, generator=g)
+            v_tgt = torch.randn((2, 32, 32, 32), device=device, dtype=torch.bfloat16, generator=g)
+            t = torch.rand((2,), device=device, generator=g)
+            txt = torch.randn((2, 32, 512), device=device, dtype=torch.bfloat16, generator=g)
+            mask = torch.ones((2, 32), device=device, dtype=torch.int32)
+            mask[1, 20:] = 0
+            dino = torch.randn((2, 16, 16, 64), device=device, dtype=torch.bfloat16, generator=g)
+            vis_idx = torch.arange(32, device=device, dtype=torch.long).unsqueeze(0).expand(2, -1)
+
+            out_s = m_std(x, t, txt, mask, visible_indices=vis_idx, run_repa=True)
+            assert out_s.repa_pred is not None
+            ls = compute_weighted_rf_loss(
+                out_s.v_pred, v_tgt, out_s.vis_mask_32
+            ) + 0.5 * compute_masked_repa_loss(out_s.repa_pred, dino, out_s.visible_indices)
+            (ls / 4.0).backward()
+
+            out_d = m_dir(x, t, txt, mask, visible_indices=vis_idx, run_repa=True)
+            assert out_d.repa_pred is not None
+            ld = compute_weighted_rf_loss(
+                out_d.v_pred, v_tgt, out_d.vis_mask_32
+            ) + 0.5 * compute_masked_repa_loss(out_d.repa_pred, dino, out_d.visible_indices)
+            (ld / 4.0).backward()
+            if micro == 0:
+                m_dir.mark_first_micro_done()
+
+        if step == 0:
+            for (n1, p1), (n2, p2) in zip(
+                m_std.named_parameters(), m_dir.named_parameters(), strict=True
+            ):
+                assert n1 == n2
+                if p1.grad is not None and float(p1.grad.float().norm().item()) > 1e-6:
+                    assert p2.grad is not None and torch.isfinite(p2.grad).all()
+                    cos = torch.nn.functional.cosine_similarity(
+                        p1.grad.float().flatten(), p2.grad.float().flatten(), dim=0
+                    ).item()
+                    assert cos > 0.999, f"Grad mismatch on {n1}: cos={cos:.6f}"
+
+        opt_std.step()
+        opt_dir.step()
+        m_std.refresh_fp8_weights()
+        m_dir.refresh_fp8_weights()
+
+        cur_frames = int(torch._dynamo.utils.counters["frames"]["total"])
+        if step == 0:
+            frames_after_s0 = cur_frames
+            assert frames_after_s0 > frames_before_s0
+        else:
+            assert cur_frames == frames_after_s0, (
+                f"Dynamo recompiled on step {step}: {frames_after_s0} -> {cur_frames}"
+            )

@@ -19,6 +19,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .native_ops import has_native_torch_ops, is_sm120_mxfp8_available
+
 try:
     import triton
     import triton.language as tl
@@ -37,10 +39,18 @@ logger = logging.getLogger(__name__)
 _FP8_E4M3_MAX = 448.0
 _FP8_E5M2_MAX = 57344.0
 _FP8_MIN_SCALE = 1e-30
-FP8_LINEAR_PREFIXES = ("dit_blocks.", "enc_conv.", "dec_conv.", "up_conv", "skip_conv")
-# Cache transposed FP8 weights only for compact ConvNeXt + up/skip layers (~34.5 MiB total)
-# to avoid 32x/step weight transposes without adding ~300 MiB of permanent VRAM for Core DiT.
-_CACHE_TRANSPOSED_PREFIXES = ("enc_conv.", "dec_conv.", "up_conv", "skip_conv")
+FP8_LINEAR_PREFIXES = (
+    "dit_blocks.",
+    "enc_conv.",
+    "dec_conv.",
+    "up_conv",
+    "skip_conv",
+    "text_refiner.",
+    "txt_proj",
+)
+# Cache transposed FP8/MXFP8 weights for all FP8 linears so backward dX never runs runtime
+# weight transposes or on-the-fly column-major MXFP8 requantization.
+_CACHE_TRANSPOSED_PREFIXES = FP8_LINEAR_PREFIXES
 
 
 def _select_block_size(n_elements: int) -> int:
@@ -1055,6 +1065,881 @@ if _HAS_TRITON:
             num_warps=4,
         )
         return q_row, q_t, scale, s_t
+
+    # -------------------------------------------------------------------------
+    # Single-pass Blackwell MXFP8 (VEC32_UE8M0, 128x4 swizzled scales) kernels
+    # -------------------------------------------------------------------------
+
+    @triton.jit
+    def _mxfp8_quant_vec32(vals):
+        """Quantize `(R, G, 32)` FP32 blocks along axis 2 to E4M3FN + UE8M0 (`uint8`)."""
+        amax = tl.reduce(tl.abs(vals), 2, _max_nan_combine)
+        is_nonfin = (amax != amax) | (amax == float("inf"))
+        has_nz = amax > 0.0
+        raw = amax / 448.0
+        bits = raw.to(tl.uint32, bitcast=True)
+        e_raw = (bits >> 23) & 0xFF
+        has_mant = (bits & 0x007FFFFF) != 0
+        e_ceil = e_raw + has_mant.to(tl.uint32)
+        e_clamped = tl.minimum(e_ceil, 254)
+        inv_bits = tl.where(e_clamped == 254, 0x00400000, (254 - e_clamped) << 23)
+        inv_norm = inv_bits.to(tl.float32, bitcast=True)
+        exp_u8 = tl.where(is_nonfin, 255, tl.where(has_nz, e_clamped, 127)).to(tl.uint8)
+        inv_s = tl.where(is_nonfin, float("nan"), tl.where(has_nz, inv_norm, 0.0))
+        q = tl.clamp(vals * inv_s[:, :, None], -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL).to(
+            tl.float8e4nv
+        )
+        return q, exp_u8
+
+    @triton.jit
+    def _mxfp8_sf_offset(row_idx, kb_idx, n_kb_tiles):
+        """Compute cuBLASLt 128x4 swizzled scale byte offset for `(row_idx, kb_idx)`."""
+        tile_r = row_idx >> 7
+        tile_k = kb_idx >> 2
+        local_r = row_idx & 127
+        local_k = kb_idx & 3
+        intra = (((local_r & 31) << 4) | ((local_r >> 5) << 2))[:, None] | local_k[None, :]
+        return (tile_r[:, None] * n_kb_tiles + tile_k[None, :]) * 512 + intra
+
+    @triton.jit
+    def _quant_mxfp8_row_kernel(
+        x_ptr,
+        q_row_ptr,
+        sf_row_ptr,
+        M,
+        M_pad_row,
+        M_sf_pad,
+        K,
+        Kb_pad,
+        n_kb_tiles,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        G: tl.constexpr = BN // 32
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BM + tl.arange(0, BM)
+        rn = pid_n * BN + tl.arange(0, BN)
+        rk_blk = pid_n * G + tl.arange(0, G)
+
+        in_m = rm < M
+        in_mpad_row = rm < M_pad_row
+        in_msf = rm < M_sf_pad
+        in_n = rn < K
+        in_kb = rk_blk < Kb_pad
+
+        x = tl.load(
+            x_ptr + rm[:, None] * K + rn[None, :],
+            mask=(in_m[:, None] & in_n[None, :]),
+            other=0.0,
+        ).to(tl.float32)
+        q3, sf = _mxfp8_quant_vec32(tl.reshape(x, (BM, G, 32)))
+        q = tl.reshape(q3, (BM, BN))
+
+        tl.store(
+            q_row_ptr + rm[:, None] * K + rn[None, :],
+            q,
+            mask=(in_mpad_row[:, None] & in_n[None, :]),
+            eviction_policy="evict_first",
+        )
+        sf_off = _mxfp8_sf_offset(rm.to(tl.int64), rk_blk.to(tl.int64), n_kb_tiles)
+        tl.store(
+            sf_row_ptr + sf_off,
+            sf,
+            mask=(in_msf[:, None] & in_kb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _quant_mxfp8_dual_kernel(
+        x_ptr,
+        q_row_ptr,
+        sf_row_ptr,
+        q_t_ptr,
+        sf_col_ptr,
+        M,
+        M_pad_row,
+        M_pad,
+        K,
+        K_sf_pad,
+        Kb_pad,
+        Mb_pad,
+        n_kb_tiles,
+        n_mb_tiles,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        GM: tl.constexpr = BM // 32
+        GN: tl.constexpr = BN // 32
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BM + tl.arange(0, BM)
+        rn = pid_n * BN + tl.arange(0, BN)
+        rm_blk = pid_m * GM + tl.arange(0, GM)
+        rk_blk = pid_n * GN + tl.arange(0, GN)
+
+        in_m = rm < M
+        in_mpad_row = rm < M_pad_row
+        in_mpad = rm < M_pad
+        in_n = rn < K
+        in_ksf = rn < K_sf_pad
+        in_kb = rk_blk < Kb_pad
+        in_mb = rm_blk < Mb_pad
+
+        x = tl.load(
+            x_ptr + rm[:, None] * K + rn[None, :],
+            mask=(in_m[:, None] & in_n[None, :]),
+            other=0.0,
+        ).to(tl.float32)
+
+        qr3, sf_r = _mxfp8_quant_vec32(tl.reshape(x, (BM, GN, 32)))
+        q_row = tl.reshape(qr3, (BM, BN))
+        tl.store(
+            q_row_ptr + rm[:, None] * K + rn[None, :],
+            q_row,
+            mask=(in_mpad_row[:, None] & in_n[None, :]),
+            eviction_policy="evict_first",
+        )
+        sf_r_off = _mxfp8_sf_offset(rm.to(tl.int64), rk_blk.to(tl.int64), n_kb_tiles)
+        tl.store(
+            sf_row_ptr + sf_r_off,
+            sf_r,
+            mask=(in_mpad[:, None] & in_kb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+        xt = tl.trans(x)
+        qc3, sf_c = _mxfp8_quant_vec32(tl.reshape(xt, (BN, GM, 32)))
+        q_col = tl.reshape(qc3, (BN, BM))
+        tl.store(
+            q_t_ptr + rn[:, None] * M_pad + rm[None, :],
+            q_col,
+            mask=(in_n[:, None] & in_mpad[None, :]),
+            eviction_policy="evict_first",
+        )
+        sf_c_off = _mxfp8_sf_offset(rn.to(tl.int64), rm_blk.to(tl.int64), n_mb_tiles)
+        tl.store(
+            sf_col_ptr + sf_c_off,
+            sf_c,
+            mask=(in_ksf[:, None] & in_mb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _bias_gelu_quant_mxfp8_row_kernel(
+        x_ptr,
+        b_ptr,
+        q_row_ptr,
+        sf_row_ptr,
+        M,
+        M_pad_row,
+        M_sf_pad,
+        K,
+        Kb_pad,
+        n_kb_tiles,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        G: tl.constexpr = BN // 32
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BM + tl.arange(0, BM)
+        rn = pid_n * BN + tl.arange(0, BN)
+        rk_blk = pid_n * G + tl.arange(0, G)
+
+        in_m = rm < M
+        in_mpad_row = rm < M_pad_row
+        in_msf = rm < M_sf_pad
+        in_n = rn < K
+        in_kb = rk_blk < Kb_pad
+        load_mask = in_m[:, None] & in_n[None, :]
+
+        x = tl.load(x_ptr + rm[:, None] * K + rn[None, :], mask=load_mask, other=0.0).to(tl.float32)
+        b = tl.load(b_ptr + rn, mask=in_n, other=0.0).to(tl.float32)
+        z = x + b[None, :]
+        cdf = 0.5 * (1.0 + tl.extra.cuda.libdevice.erf(z * 0.7071067811865476))
+        g = tl.where(load_mask, tl.where(cdf == 0.0, 0.0, z * cdf), 0.0)
+
+        q3, sf = _mxfp8_quant_vec32(tl.reshape(g, (BM, G, 32)))
+        q = tl.reshape(q3, (BM, BN))
+        tl.store(
+            q_row_ptr + rm[:, None] * K + rn[None, :],
+            q,
+            mask=(in_mpad_row[:, None] & in_n[None, :]),
+            eviction_policy="evict_first",
+        )
+        sf_off = _mxfp8_sf_offset(rm.to(tl.int64), rk_blk.to(tl.int64), n_kb_tiles)
+        tl.store(
+            sf_row_ptr + sf_off,
+            sf,
+            mask=(in_msf[:, None] & in_kb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _gelu_bwd_quant_mxfp8_dual_and_gt_kernel(
+        dg_ptr,
+        x_ptr,
+        b_ptr,
+        dz_q_ptr,
+        dz_sf_row_ptr,
+        dz_t_ptr,
+        dz_sf_col_ptr,
+        g_t_ptr,
+        g_sf_col_ptr,
+        partial_db_ptr,
+        M,
+        M_pad_row,
+        M_pad,
+        K,
+        K_sf_pad,
+        Kb_pad,
+        Mb_pad,
+        n_kb_tiles,
+        n_mb_tiles,
+        BM_OUTER: tl.constexpr,
+        BM_TILE: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        """Single-pass exact GELU' computing dual MXFP8 `dz`, col MXFP8 `g_t`, and partial `db1`."""
+        GM: tl.constexpr = BM_TILE // 32
+        GN: tl.constexpr = BN // 32
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rn = pid_n * BN + tl.arange(0, BN)
+        rk_blk = pid_n * GN + tl.arange(0, GN)
+        in_n = rn < K
+        in_ksf = rn < K_sf_pad
+        in_kb = rk_blk < Kb_pad
+        b = tl.load(b_ptr + rn, mask=in_n, other=0.0).to(tl.float32)
+
+        db_acc = tl.zeros((BN,), dtype=tl.float32)
+        m_start = pid_m * BM_OUTER
+        n_sub: tl.constexpr = BM_OUTER // BM_TILE
+        for si in range(0, n_sub):
+            rm = m_start + si * BM_TILE + tl.arange(0, BM_TILE)
+            rm_blk = (m_start // 32) + si * GM + tl.arange(0, GM)
+            in_m = rm < M
+            in_mpad_row = rm < M_pad_row
+            in_mpad = rm < M_pad
+            in_mb = rm_blk < Mb_pad
+            load_mask = in_m[:, None] & in_n[None, :]
+
+            dg = tl.load(
+                dg_ptr + rm[:, None] * K + rn[None, :],
+                mask=load_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            x = tl.load(
+                x_ptr + rm[:, None] * K + rn[None, :],
+                mask=load_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            z = x + b[None, :]
+            cdf = 0.5 * (1.0 + tl.extra.cuda.libdevice.erf(z * 0.7071067811865476))
+            pdf = 0.3989422804014327 * tl.exp(-0.5 * z * z)
+            z_pdf = tl.where(pdf == 0.0, 0.0, z * pdf)
+            dz = tl.where(load_mask, dg * (cdf + z_pdf), 0.0)
+            db_acc += tl.sum(dz, axis=0)
+
+            dz_r3, dz_sfr = _mxfp8_quant_vec32(tl.reshape(dz, (BM_TILE, GN, 32)))
+            tl.store(
+                dz_q_ptr + rm[:, None] * K + rn[None, :],
+                tl.reshape(dz_r3, (BM_TILE, BN)),
+                mask=(in_mpad_row[:, None] & in_n[None, :]),
+                eviction_policy="evict_first",
+            )
+            sf_r_off = _mxfp8_sf_offset(rm.to(tl.int64), rk_blk.to(tl.int64), n_kb_tiles)
+            tl.store(
+                dz_sf_row_ptr + sf_r_off,
+                dz_sfr,
+                mask=(in_mpad[:, None] & in_kb[None, :]),
+                eviction_policy="evict_first",
+            )
+
+            dz_c3, dz_sfc = _mxfp8_quant_vec32(tl.reshape(tl.trans(dz), (BN, GM, 32)))
+            tl.store(
+                dz_t_ptr + rn[:, None] * M_pad + rm[None, :],
+                tl.reshape(dz_c3, (BN, BM_TILE)),
+                mask=(in_n[:, None] & in_mpad[None, :]),
+                eviction_policy="evict_first",
+            )
+            sf_c_off = _mxfp8_sf_offset(rn.to(tl.int64), rm_blk.to(tl.int64), n_mb_tiles)
+            tl.store(
+                dz_sf_col_ptr + sf_c_off,
+                dz_sfc,
+                mask=(in_ksf[:, None] & in_mb[None, :]),
+                eviction_policy="evict_first",
+            )
+
+            g = tl.where(load_mask, tl.where(cdf == 0.0, 0.0, z * cdf), 0.0)
+            g_c3, g_sfc = _mxfp8_quant_vec32(tl.reshape(tl.trans(g), (BN, GM, 32)))
+            tl.store(
+                g_t_ptr + rn[:, None] * M_pad + rm[None, :],
+                tl.reshape(g_c3, (BN, BM_TILE)),
+                mask=(in_n[:, None] & in_mpad[None, :]),
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                g_sf_col_ptr + sf_c_off,
+                g_sfc,
+                mask=(in_ksf[:, None] & in_mb[None, :]),
+                eviction_policy="evict_first",
+            )
+
+        tl.store(partial_db_ptr + pid_m * K + rn, db_acc, mask=in_n)
+
+    @triton.jit
+    def _reduce_gelu_db_only_kernel(
+        part_db_ptr,
+        db_ptr,
+        gm,
+        K,
+        BLOCK_K: tl.constexpr,
+    ):
+        pk = tl.program_id(0)
+        rk = pk * BLOCK_K + tl.arange(0, BLOCK_K)
+        in_k = rk < K
+        acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+        for mi in range(0, gm):
+            acc += tl.load(part_db_ptr + mi * K + rk, mask=in_k, other=0.0)
+        tl.store(db_ptr + rk, acc.to(db_ptr.dtype.element_ty), mask=in_k)
+
+    @triton.jit
+    def _swiglu_quant_mxfp8_row_kernel(
+        gu_ptr,
+        q_row_ptr,
+        sf_row_ptr,
+        M,
+        M_pad_row,
+        M_sf_pad,
+        D,
+        Db_pad,
+        n_db_tiles,
+        BM: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        GD: tl.constexpr = BD // 32
+        pid_m = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        rm = pid_m * BM + tl.arange(0, BM)
+        rd = pid_d * BD + tl.arange(0, BD)
+        rd_blk = pid_d * GD + tl.arange(0, GD)
+
+        in_m = rm < M
+        in_mpad_row = rm < M_pad_row
+        in_msf = rm < M_sf_pad
+        in_d = rd < D
+        in_db = rd_blk < Db_pad
+        load_mask = in_m[:, None] & in_d[None, :]
+
+        stride_m = 2 * D
+        base = gu_ptr + rm[:, None] * stride_m
+        gate = tl.load(base + rd[None, :], mask=load_mask, other=0.0).to(tl.float32)
+        up = tl.load(base + D + rd[None, :], mask=load_mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(gate)
+        silu_g = tl.where(sig == 0.0, 0.0, gate * sig)
+        s = tl.where(load_mask, silu_g * up, 0.0)
+
+        q3, sf = _mxfp8_quant_vec32(tl.reshape(s, (BM, GD, 32)))
+        tl.store(
+            q_row_ptr + rm[:, None] * D + rd[None, :],
+            tl.reshape(q3, (BM, BD)),
+            mask=(in_mpad_row[:, None] & in_d[None, :]),
+            eviction_policy="evict_first",
+        )
+        sf_off = _mxfp8_sf_offset(rm.to(tl.int64), rd_blk.to(tl.int64), n_db_tiles)
+        tl.store(
+            sf_row_ptr + sf_off,
+            sf,
+            mask=(in_msf[:, None] & in_db[None, :]),
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _swiglu_bwd_quant_mxfp8_dual_and_st_kernel(
+        ds_ptr,
+        gu_ptr,
+        dgu_q_ptr,
+        dgu_sf_row_ptr,
+        dgu_t_ptr,
+        dgu_sf_col_ptr,
+        s_t_ptr,
+        s_sf_col_ptr,
+        M,
+        M_pad_row,
+        M_pad,
+        D,
+        Mb_pad,
+        n_kb_tiles_2d,
+        n_mb_tiles,
+        BM: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        GM: tl.constexpr = BM // 32
+        GD: tl.constexpr = BD // 32
+        pid_m = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        rm = pid_m * BM + tl.arange(0, BM)
+        rd = pid_d * BD + tl.arange(0, BD)
+        rm_blk = pid_m * GM + tl.arange(0, GM)
+        rd_blk = pid_d * GD + tl.arange(0, GD)
+
+        in_m = rm < M
+        in_mpad_row = rm < M_pad_row
+        in_mpad = rm < M_pad
+        in_d = rd < D
+        in_mb = rm_blk < Mb_pad
+        load_mask = in_m[:, None] & in_d[None, :]
+
+        stride_gu = 2 * D
+        d_blk_off = D // 32
+        ds = tl.load(ds_ptr + rm[:, None] * D + rd[None, :], mask=load_mask, other=0.0).to(
+            tl.float32
+        )
+        base = gu_ptr + rm[:, None] * stride_gu
+        gate = tl.load(base + rd[None, :], mask=load_mask, other=0.0).to(tl.float32)
+        up = tl.load(base + D + rd[None, :], mask=load_mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(gate)
+        silu_g = tl.where(sig == 0.0, 0.0, gate * sig)
+        d_silu = sig + tl.where(sig == 1.0, 0.0, silu_g * (1.0 - sig))
+        d_up = tl.where(load_mask, ds * silu_g, 0.0)
+        d_gate = tl.where(load_mask, ds * up * d_silu, 0.0)
+        s = tl.where(load_mask, silu_g * up, 0.0)
+
+        row_mask = in_mpad_row[:, None] & in_d[None, :]
+        t_mask = in_d[:, None] & in_mpad[None, :]
+        rm_i64 = rm.to(tl.int64)
+        rd_i64 = rd.to(tl.int64)
+        rmb_i64 = rm_blk.to(tl.int64)
+        rdb_i64 = rd_blk.to(tl.int64)
+
+        # Row-major d_gate & d_up
+        qg_r3, sfg_r = _mxfp8_quant_vec32(tl.reshape(d_gate, (BM, GD, 32)))
+        tl.store(
+            dgu_q_ptr + rm[:, None] * stride_gu + rd[None, :],
+            tl.reshape(qg_r3, (BM, BD)),
+            mask=row_mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dgu_sf_row_ptr + _mxfp8_sf_offset(rm_i64, rdb_i64, n_kb_tiles_2d),
+            sfg_r,
+            mask=(in_mpad[:, None] & (rd_blk[None, :] < d_blk_off)),
+            eviction_policy="evict_first",
+        )
+
+        qu_r3, sfu_r = _mxfp8_quant_vec32(tl.reshape(d_up, (BM, GD, 32)))
+        tl.store(
+            dgu_q_ptr + rm[:, None] * stride_gu + (D + rd[None, :]),
+            tl.reshape(qu_r3, (BM, BD)),
+            mask=row_mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dgu_sf_row_ptr + _mxfp8_sf_offset(rm_i64, d_blk_off + rdb_i64, n_kb_tiles_2d),
+            sfu_r,
+            mask=(in_mpad[:, None] & (rd_blk[None, :] < d_blk_off)),
+            eviction_policy="evict_first",
+        )
+
+        # Col-major d_gate_t, d_up_t, and s_t
+        sf_g_col_off = _mxfp8_sf_offset(rd_i64, rmb_i64, n_mb_tiles)
+        sf_u_col_off = _mxfp8_sf_offset(D + rd_i64, rmb_i64, n_mb_tiles)
+
+        qg_c3, sfg_c = _mxfp8_quant_vec32(tl.reshape(tl.trans(d_gate), (BD, GM, 32)))
+        tl.store(
+            dgu_t_ptr + rd[:, None] * M_pad + rm[None, :],
+            tl.reshape(qg_c3, (BD, BM)),
+            mask=t_mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dgu_sf_col_ptr + sf_g_col_off,
+            sfg_c,
+            mask=(in_d[:, None] & in_mb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+        qu_c3, sfu_c = _mxfp8_quant_vec32(tl.reshape(tl.trans(d_up), (BD, GM, 32)))
+        tl.store(
+            dgu_t_ptr + (D + rd[:, None]) * M_pad + rm[None, :],
+            tl.reshape(qu_c3, (BD, BM)),
+            mask=t_mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            dgu_sf_col_ptr + sf_u_col_off,
+            sfu_c,
+            mask=(in_d[:, None] & in_mb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+        s_c3, sfs_c = _mxfp8_quant_vec32(tl.reshape(tl.trans(s), (BD, GM, 32)))
+        tl.store(
+            s_t_ptr + rd[:, None] * M_pad + rm[None, :],
+            tl.reshape(s_c3, (BD, BM)),
+            mask=t_mask,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            s_sf_col_ptr + sf_g_col_off,
+            sfs_c,
+            mask=(in_d[:, None] & in_mb[None, :]),
+            eviction_policy="evict_first",
+        )
+
+    def _quant_mxfp8_row_into(x: torch.Tensor, out: torch.Tensor, sf: torch.Tensor) -> None:
+        """Quantize aligned 2D `x [M, K]` (`M%128==0, K%128==0`) directly into `out` and `sf`."""
+        xc = x.contiguous()
+        m, k = int(xc.shape[0]), int(xc.shape[1])
+        m_sf_pad = ((m + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        n_kb_tiles = kb_pad // 4
+        bm, bn = 64, 128
+        grid = ((m_sf_pad + bm - 1) // bm, (k + bn - 1) // bn)
+        _quant_mxfp8_row_kernel[grid](
+            xc,
+            out,
+            sf,
+            m,
+            m,
+            m_sf_pad,
+            k,
+            kb_pad,
+            n_kb_tiles,
+            BM=bm,
+            BN=bn,
+            num_warps=4,
+        )
+        _bump_tensor_versions(out, sf)
+
+    def _quant_mxfp8_dual_into(
+        x: torch.Tensor,
+        out_row: torch.Tensor,
+        sf_row: torch.Tensor,
+        out_t: torch.Tensor,
+        sf_col: torch.Tensor,
+    ) -> None:
+        """Quantize aligned 2D `x [M, K]` (`M%128==0, K%128==0`) into row+col MXFP8 buffers."""
+        xc = x.contiguous()
+        m, k = int(xc.shape[0]), int(xc.shape[1])
+        m_pad = ((m + 127) // 128) * 128
+        k_sf_pad = ((k + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        mb_pad = (((m_pad // 32) + 3) // 4) * 4
+        bm, bn = 64, 64
+        grid = ((m_pad + bm - 1) // bm, (k_sf_pad + bn - 1) // bn)
+        _quant_mxfp8_dual_kernel[grid](
+            xc,
+            out_row,
+            sf_row,
+            out_t,
+            sf_col,
+            m,
+            m,
+            m_pad,
+            k,
+            k_sf_pad,
+            kb_pad,
+            mb_pad,
+            kb_pad // 4,
+            mb_pad // 4,
+            BM=bm,
+            BN=bn,
+            num_warps=4,
+        )
+        _bump_tensor_versions(out_row, sf_row, out_t, sf_col)
+
+    @triton_op("udit::quant_mxfp8_row", mutates_args={})
+    def quant_mxfp8_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass quantize 2D `[M, K]` (`K%32==0`) to row-major MXFP8 (`E4M3FN` + UE8M0)."""
+        xc = x.contiguous()
+        m, k = xc.shape[0], xc.shape[1]
+        m_pad_row = ((m + 15) // 16) * 16
+        m_sf_pad = ((m_pad_row + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        if m == 0 or k == 0:
+            return (
+                torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_sf_pad * kb_pad,), 127, device=xc.device, dtype=torch.uint8),
+            )
+        q_row = torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn)
+        sf_row = torch.empty((m_sf_pad * kb_pad,), device=xc.device, dtype=torch.uint8)
+        bm, bn = 64, 128
+        wrap_triton(_quant_mxfp8_row_kernel)[((m_sf_pad + bm - 1) // bm, (k + bn - 1) // bn)](
+            xc,
+            q_row,
+            sf_row,
+            m,
+            m_pad_row,
+            m_sf_pad,
+            k,
+            kb_pad,
+            kb_pad // 4,
+            BM=bm,
+            BN=bn,
+            num_warps=4,
+        )
+        return q_row, sf_row
+
+    @triton_op("udit::quant_mxfp8_dual", mutates_args={})
+    def quant_mxfp8_dual(
+        x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-pass quantize 2D `[M, K]` (`K%32==0`) to row-major + col-major MXFP8."""
+        xc = x.contiguous()
+        m, k = xc.shape[0], xc.shape[1]
+        m_pad_row = ((m + 15) // 16) * 16
+        m_pad = ((m_pad_row + 127) // 128) * 128
+        k_sf_pad = ((k + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        mb_pad = m_pad // 32
+        if m == 0 or k == 0:
+            return (
+                torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_pad * kb_pad,), 127, device=xc.device, dtype=torch.uint8),
+                torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((k_sf_pad * mb_pad,), 127, device=xc.device, dtype=torch.uint8),
+            )
+        q_row = torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn)
+        sf_row = torch.empty((m_pad * kb_pad,), device=xc.device, dtype=torch.uint8)
+        q_t = torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn)
+        sf_col = torch.empty((k_sf_pad * mb_pad,), device=xc.device, dtype=torch.uint8)
+        bm, bn = 64, 64
+        wrap_triton(_quant_mxfp8_dual_kernel)[((m_pad + bm - 1) // bm, (k_sf_pad + bn - 1) // bn)](
+            xc,
+            q_row,
+            sf_row,
+            q_t,
+            sf_col,
+            m,
+            m_pad_row,
+            m_pad,
+            k,
+            k_sf_pad,
+            kb_pad,
+            mb_pad,
+            kb_pad // 4,
+            mb_pad // 4,
+            BM=bm,
+            BN=bn,
+            num_warps=4,
+        )
+        return q_row, sf_row, q_t, sf_col
+
+    @triton_op("udit::bias_gelu_quant_mxfp8_row", mutates_args={})
+    def bias_gelu_quant_mxfp8_row(
+        x: torch.Tensor, bias: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass exact `GELU(x + bias)` quantized to row-major MXFP8."""
+        xc = x.contiguous()
+        bc = bias.contiguous()
+        m, k = xc.shape[0], xc.shape[1]
+        m_pad_row = ((m + 15) // 16) * 16
+        m_sf_pad = ((m_pad_row + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        if m == 0 or k == 0:
+            return (
+                torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_sf_pad * kb_pad,), 127, device=xc.device, dtype=torch.uint8),
+            )
+        q_row = torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn)
+        sf_row = torch.empty((m_sf_pad * kb_pad,), device=xc.device, dtype=torch.uint8)
+        bm, bn = 64, 128
+        wrap_triton(_bias_gelu_quant_mxfp8_row_kernel)[
+            ((m_sf_pad + bm - 1) // bm, (k + bn - 1) // bn)
+        ](
+            xc,
+            bc,
+            q_row,
+            sf_row,
+            m,
+            m_pad_row,
+            m_sf_pad,
+            k,
+            kb_pad,
+            kb_pad // 4,
+            BM=bm,
+            BN=bn,
+            num_warps=4,
+        )
+        return q_row, sf_row
+
+    @triton_op("udit::gelu_bwd_quant_mxfp8_dual_and_gt", mutates_args={})
+    def gelu_bwd_quant_mxfp8_dual_and_gt(
+        dg: torch.Tensor, x: torch.Tensor, bias: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Single-pass exact `GELU'` dual MXFP8 quant + recomputed col MXFP8 `g_t` + `db1`."""
+        dgc = dg.contiguous()
+        xc = x.contiguous()
+        bc = bias.contiguous()
+        m, k = xc.shape[0], xc.shape[1]
+        m_pad_row = ((m + 15) // 16) * 16
+        m_pad = ((m_pad_row + 127) // 128) * 128
+        k_sf_pad = ((k + 127) // 128) * 128
+        kb_pad = (((k // 32) + 3) // 4) * 4
+        mb_pad = m_pad // 32
+        if m == 0 or k == 0:
+            return (
+                torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_pad * kb_pad,), 127, device=xc.device, dtype=torch.uint8),
+                torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((k_sf_pad * mb_pad,), 127, device=xc.device, dtype=torch.uint8),
+                torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((k_sf_pad * mb_pad,), 127, device=xc.device, dtype=torch.uint8),
+                torch.zeros_like(bc),
+            )
+        bm_outer, bm_tile, bn = 256, 64, 64
+        gm_a = (m_pad + bm_outer - 1) // bm_outer
+        gn_a = (k_sf_pad + bn - 1) // bn
+        dz_q = torch.empty((m_pad_row, k), device=xc.device, dtype=torch.float8_e4m3fn)
+        dz_sf_row = torch.empty((m_pad * kb_pad,), device=xc.device, dtype=torch.uint8)
+        dz_t = torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn)
+        dz_sf_col = torch.empty((k_sf_pad * mb_pad,), device=xc.device, dtype=torch.uint8)
+        g_t = torch.empty((k, m_pad), device=xc.device, dtype=torch.float8_e4m3fn)
+        g_sf_col = torch.empty((k_sf_pad * mb_pad,), device=xc.device, dtype=torch.uint8)
+        partial_db = torch.empty((gm_a, k), device=xc.device, dtype=torch.float32)
+
+        wrap_triton(_gelu_bwd_quant_mxfp8_dual_and_gt_kernel)[(gm_a, gn_a)](
+            dgc,
+            xc,
+            bc,
+            dz_q,
+            dz_sf_row,
+            dz_t,
+            dz_sf_col,
+            g_t,
+            g_sf_col,
+            partial_db,
+            m,
+            m_pad_row,
+            m_pad,
+            k,
+            k_sf_pad,
+            kb_pad,
+            mb_pad,
+            kb_pad // 4,
+            mb_pad // 4,
+            BM_OUTER=bm_outer,
+            BM_TILE=bm_tile,
+            BN=bn,
+            num_warps=4,
+        )
+        db = torch.empty_like(bc)
+        wrap_triton(_reduce_gelu_db_only_kernel)[((k + 127) // 128,)](
+            partial_db,
+            db,
+            gm_a,
+            k,
+            BLOCK_K=128,
+            num_warps=4,
+        )
+        return dz_q, dz_sf_row, dz_t, dz_sf_col, g_t, g_sf_col, db
+
+    @triton_op("udit::swiglu_quant_mxfp8_row", mutates_args={})
+    def swiglu_quant_mxfp8_row(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-pass `silu(gate) * up` from `[M, 2*D]` quantized to row-major MXFP8."""
+        guc = gate_up.contiguous()
+        m, d2 = guc.shape[0], guc.shape[1]
+        d = d2 // 2
+        m_pad_row = ((m + 15) // 16) * 16
+        m_sf_pad = ((m_pad_row + 127) // 128) * 128
+        db_pad = (((d // 32) + 3) // 4) * 4
+        if m == 0 or d == 0:
+            return (
+                torch.empty((m_pad_row, d), device=guc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_sf_pad * db_pad,), 127, device=guc.device, dtype=torch.uint8),
+            )
+        q_row = torch.empty((m_pad_row, d), device=guc.device, dtype=torch.float8_e4m3fn)
+        sf_row = torch.empty((m_sf_pad * db_pad,), device=guc.device, dtype=torch.uint8)
+        bm, bd = 64, 128
+        wrap_triton(_swiglu_quant_mxfp8_row_kernel)[
+            ((m_sf_pad + bm - 1) // bm, (d + bd - 1) // bd)
+        ](
+            guc,
+            q_row,
+            sf_row,
+            m,
+            m_pad_row,
+            m_sf_pad,
+            d,
+            db_pad,
+            db_pad // 4,
+            BM=bm,
+            BD=bd,
+            num_warps=4,
+        )
+        return q_row, sf_row
+
+    @triton_op("udit::swiglu_bwd_quant_mxfp8_dual_and_st", mutates_args={})
+    def swiglu_bwd_quant_mxfp8_dual_and_st(
+        ds: torch.Tensor, gate_up: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Single-pass `SwiGLU'` dual MXFP8 quant + recomputed col MXFP8 `s_t` (`D%128==0`)."""
+        dsc = ds.contiguous()
+        guc = gate_up.contiguous()
+        m, d = dsc.shape[0], dsc.shape[1]
+        m_pad_row = ((m + 15) // 16) * 16
+        m_pad = ((m_pad_row + 127) // 128) * 128
+        kb_2d = (2 * d) // 32
+        mb_pad = m_pad // 32
+        if m == 0 or d == 0:
+            return (
+                torch.empty((m_pad_row, 2 * d), device=guc.device, dtype=torch.float8_e4m3fn),
+                torch.full((m_pad * kb_2d,), 127, device=guc.device, dtype=torch.uint8),
+                torch.empty((2 * d, m_pad), device=guc.device, dtype=torch.float8_e4m3fn),
+                torch.full((2 * d * mb_pad,), 127, device=guc.device, dtype=torch.uint8),
+                torch.empty((d, m_pad), device=guc.device, dtype=torch.float8_e4m3fn),
+                torch.full((d * mb_pad,), 127, device=guc.device, dtype=torch.uint8),
+            )
+        dgu_q = torch.empty((m_pad_row, 2 * d), device=guc.device, dtype=torch.float8_e4m3fn)
+        dgu_sf_row = torch.empty((m_pad * kb_2d,), device=guc.device, dtype=torch.uint8)
+        dgu_t = torch.empty((2 * d, m_pad), device=guc.device, dtype=torch.float8_e4m3fn)
+        dgu_sf_col = torch.empty((2 * d * mb_pad,), device=guc.device, dtype=torch.uint8)
+        s_t = torch.empty((d, m_pad), device=guc.device, dtype=torch.float8_e4m3fn)
+        s_sf_col = torch.empty((d * mb_pad,), device=guc.device, dtype=torch.uint8)
+        bm, bd = 64, 64
+        wrap_triton(_swiglu_bwd_quant_mxfp8_dual_and_st_kernel)[
+            ((m_pad + bm - 1) // bm, (d + bd - 1) // bd)
+        ](
+            dsc,
+            guc,
+            dgu_q,
+            dgu_sf_row,
+            dgu_t,
+            dgu_sf_col,
+            s_t,
+            s_sf_col,
+            m,
+            m_pad_row,
+            m_pad,
+            d,
+            mb_pad,
+            kb_2d // 4,
+            mb_pad // 4,
+            BM=bm,
+            BD=bd,
+            num_warps=4,
+        )
+        return dgu_q, dgu_sf_row, dgu_t, dgu_sf_col, s_t, s_sf_col
 
     @triton.jit
     def _rmsnorm_adaln_dense_fwd_kernel(
@@ -2595,6 +3480,483 @@ class _FastFP8LinearFn(torch.autograd.Function):
         return dx, dw, db, None, None, None
 
 
+def _call_quant_mxfp8_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if has_native_torch_ops():
+        return torch.ops.udit.quant_mxfp8_row_native(x)
+    return torch.ops.udit.quant_mxfp8_row(x)
+
+
+def _call_quant_mxfp8_dual(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if has_native_torch_ops():
+        return torch.ops.udit.quant_mxfp8_dual_native(x)
+    return torch.ops.udit.quant_mxfp8_dual(x)
+
+
+def _call_bias_gelu_quant_mxfp8_row(
+    x: torch.Tensor, bias: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if has_native_torch_ops():
+        return torch.ops.udit.bias_gelu_quant_mxfp8_row_native(x, bias)
+    return torch.ops.udit.bias_gelu_quant_mxfp8_row(x, bias)
+
+
+def _call_gelu_bwd_quant_mxfp8_dual_and_gt(
+    dg: torch.Tensor, x: torch.Tensor, bias: torch.Tensor
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    if has_native_torch_ops():
+        return torch.ops.udit.gelu_bwd_quant_mxfp8_dual_and_gt_native(dg, x, bias)
+    return torch.ops.udit.gelu_bwd_quant_mxfp8_dual_and_gt(dg, x, bias)
+
+
+def _call_swiglu_quant_mxfp8_row(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if has_native_torch_ops():
+        return torch.ops.udit.swiglu_quant_mxfp8_row_native(gate_up)
+    return torch.ops.udit.swiglu_quant_mxfp8_row(gate_up)
+
+
+def _call_swiglu_bwd_quant_mxfp8_dual_and_st(
+    ds: torch.Tensor, gate_up: torch.Tensor
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    if has_native_torch_ops():
+        return torch.ops.udit.swiglu_bwd_quant_mxfp8_dual_and_st_native(ds, gate_up)
+    return torch.ops.udit.swiglu_bwd_quant_mxfp8_dual_and_st(ds, gate_up)
+
+
+class _FastMXFP8LinearFn(torch.autograd.Function):
+    """Autograd function performing Blackwell MXFP8 (`VEC32_UE8M0`) forward, dX, and dW."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        bias: torch.Tensor | None,
+        w_fp8: torch.Tensor,
+        w_sf: torch.Tensor,
+        w_fp8_t: torch.Tensor | None,
+        w_sf_t: torch.Tensor | None,
+        dw_buf: torch.Tensor | None,
+        beta_flag: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1])
+        m = x2d.shape[0]
+        x_q, x_sf_r, x_t, x_sf_c = _call_quant_mxfp8_dual(x2d)
+        out = torch.ops.udit.mxfp8_gemm_bf16(x_q, x_sf_r, w_fp8, w_sf)[:m]
+        if out.dtype != x.dtype:
+            out = out.to(x.dtype)
+        if bias is not None:
+            out = out + bias
+        ctx.save_for_backward(
+            x_t,
+            x_sf_c,
+            w_fp8,
+            w_sf,
+            w if (w_fp8_t is None or w_sf_t is None) else None,
+            w_fp8_t,
+            w_sf_t,
+            dw_buf,
+            beta_flag,
+        )
+        ctx.has_bias = bias is not None
+        ctx.orig_shape = orig_shape
+        ctx.m = m
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = w.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        return out.reshape(*orig_shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_out: torch.Tensor
+    ) -> tuple[Any, ...]:
+        need_dx = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        need_db = ctx.has_bias and ctx.needs_input_grad[2]
+        if not (need_dx or need_dw or need_db):
+            return (None,) * 9
+
+        x_t, x_sf_c, _w_fp8, _w_sf, w_opt, w_fp8_t, w_sf_t, dw_buf, beta_flag = ctx.saved_tensors
+        m = ctx.m
+        dy2d = grad_out.reshape(m, grad_out.shape[-1])
+        dx: torch.Tensor | None = None
+        dw: torch.Tensor | None = None
+        if need_dx or need_dw:
+            dy_q, dy_sf_r, dy_t, dy_sf_c = _call_quant_mxfp8_dual(dy2d)
+            if need_dx:
+                if w_fp8_t is None or w_sf_t is None:
+                    wt_q, wt_sf = _call_quant_mxfp8_row(w_opt.t())
+                else:
+                    wt_q, wt_sf = w_fp8_t, w_sf_t
+                dx_2d = torch.ops.udit.mxfp8_gemm_bf16(dy_q, dy_sf_r, wt_q, wt_sf)[:m]
+                if dx_2d.dtype != ctx.x_dtype:
+                    dx_2d = dx_2d.to(ctx.x_dtype)
+                dx = dx_2d.reshape(ctx.orig_shape)
+            if need_dw:
+                if (
+                    dw_buf is not None
+                    and beta_flag is not None
+                    and dw_buf.dtype == torch.bfloat16
+                    and ctx.w_dtype == torch.bfloat16
+                ):
+                    torch.ops.udit.mxfp8_gemm_accum_bf16(
+                        dy_t, dy_sf_c, x_t, x_sf_c, dw_buf, beta_flag
+                    )
+                    dw = None
+                else:
+                    dw = torch.ops.udit.mxfp8_gemm_bf16(dy_t, dy_sf_c, x_t, x_sf_c)
+                    if dw.dtype != ctx.w_dtype:
+                        dw = dw.to(ctx.w_dtype)
+        db = dy2d.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype) if need_db else None
+        return dx, dw, db, None, None, None, None, None, None
+
+
+class _FusedConvNeXtMXFP8MLPNoB2Fn(torch.autograd.Function):
+    """Single-pass MXFP8 `pw1 -> exact GELU -> pw2(no bias2)` autograd function for ConvNeXt."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        h: torch.Tensor,
+        w1: torch.Tensor,
+        b1: torch.Tensor,
+        w1_fp8: torch.Tensor,
+        w1_sf: torch.Tensor,
+        w1_fp8_t: torch.Tensor | None,
+        w1_sf_t: torch.Tensor | None,
+        dw1_buf: torch.Tensor | None,
+        beta_flag1: torch.Tensor | None,
+        w2: torch.Tensor,
+        w2_fp8: torch.Tensor,
+        w2_sf: torch.Tensor,
+        w2_fp8_t: torch.Tensor | None,
+        w2_sf_t: torch.Tensor | None,
+        dw2_buf: torch.Tensor | None,
+        beta_flag2: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = h.shape
+        h2d = h.reshape(-1, orig_shape[-1])
+        m = h2d.shape[0]
+        h_q, h_sf_r, h_t, h_sf_c = _call_quant_mxfp8_dual(h2d)
+        z1 = torch.ops.udit.mxfp8_gemm_bf16(h_q, h_sf_r, w1_fp8, w1_sf)[:m]
+        g_q, g_sf_r = _call_bias_gelu_quant_mxfp8_row(z1, b1)
+        y = torch.ops.udit.mxfp8_gemm_bf16(g_q, g_sf_r, w2_fp8, w2_sf)[:m]
+        if y.dtype != h.dtype:
+            y = y.to(h.dtype)
+
+        ctx.save_for_backward(
+            h_t,
+            h_sf_c,
+            z1,
+            b1,
+            w1_fp8,
+            w1_sf,
+            w1 if (w1_fp8_t is None or w1_sf_t is None) else None,
+            w1_fp8_t,
+            w1_sf_t,
+            dw1_buf,
+            beta_flag1,
+            w2_fp8,
+            w2_sf,
+            w2 if (w2_fp8_t is None or w2_sf_t is None) else None,
+            w2_fp8_t,
+            w2_sf_t,
+            dw2_buf,
+            beta_flag2,
+        )
+        ctx.orig_shape = orig_shape
+        ctx.m = m
+        ctx.h_dtype = h.dtype
+        ctx.w1_dtype = w1.dtype
+        ctx.w2_dtype = w2.dtype
+        return y.reshape(*orig_shape[:-1], w2.shape[0])
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, dy: torch.Tensor
+    ) -> tuple[Any, ...]:
+        need_dh = ctx.needs_input_grad[0]
+        need_dw1 = ctx.needs_input_grad[1]
+        need_db1 = ctx.needs_input_grad[2]
+        need_dw2 = ctx.needs_input_grad[9]
+        if not (need_dh or need_dw1 or need_db1 or need_dw2):
+            return (None,) * 16
+        (
+            h_t,
+            h_sf_c,
+            z1,
+            b1,
+            _w1_fp8,
+            _w1_sf,
+            w1_opt,
+            w1_fp8_t,
+            w1_sf_t,
+            dw1_buf,
+            beta_flag1,
+            _w2_fp8,
+            _w2_sf,
+            w2_opt,
+            w2_fp8_t,
+            w2_sf_t,
+            dw2_buf,
+            beta_flag2,
+        ) = ctx.saved_tensors
+        m = ctx.m
+        dy2d = dy.reshape(m, dy.shape[-1])
+        dy_q, dy_sf_r, dy_t, dy_sf_c = _call_quant_mxfp8_dual(dy2d)
+
+        if w2_fp8_t is None or w2_sf_t is None:
+            w2t_q, w2t_sf = _call_quant_mxfp8_row(w2_opt.t())
+        else:
+            w2t_q, w2t_sf = w2_fp8_t, w2_sf_t
+        dg = torch.ops.udit.mxfp8_gemm_bf16(dy_q, dy_sf_r, w2t_q, w2t_sf)[:m]
+
+        dz_q, dz_sf_r, dz_t, dz_sf_c, g_t, g_sf_c, db1 = _call_gelu_bwd_quant_mxfp8_dual_and_gt(
+            dg, z1, b1
+        )
+
+        dw2: torch.Tensor | None = None
+        if need_dw2:
+            if (
+                dw2_buf is not None
+                and beta_flag2 is not None
+                and dw2_buf.dtype == torch.bfloat16
+                and ctx.w2_dtype == torch.bfloat16
+            ):
+                torch.ops.udit.mxfp8_gemm_accum_bf16(
+                    dy_t, dy_sf_c, g_t, g_sf_c, dw2_buf, beta_flag2
+                )
+            else:
+                dw2 = torch.ops.udit.mxfp8_gemm_bf16(dy_t, dy_sf_c, g_t, g_sf_c)
+                if dw2.dtype != ctx.w2_dtype:
+                    dw2 = dw2.to(ctx.w2_dtype)
+
+        dh: torch.Tensor | None = None
+        if need_dh:
+            if w1_fp8_t is None or w1_sf_t is None:
+                w1t_q, w1t_sf = _call_quant_mxfp8_row(w1_opt.t())
+            else:
+                w1t_q, w1t_sf = w1_fp8_t, w1_sf_t
+            dh_2d = torch.ops.udit.mxfp8_gemm_bf16(dz_q, dz_sf_r, w1t_q, w1t_sf)[:m]
+            if dh_2d.dtype != ctx.h_dtype:
+                dh_2d = dh_2d.to(ctx.h_dtype)
+            dh = dh_2d.reshape(ctx.orig_shape)
+
+        dw1: torch.Tensor | None = None
+        if need_dw1:
+            if (
+                dw1_buf is not None
+                and beta_flag1 is not None
+                and dw1_buf.dtype == torch.bfloat16
+                and ctx.w1_dtype == torch.bfloat16
+            ):
+                torch.ops.udit.mxfp8_gemm_accum_bf16(
+                    dz_t, dz_sf_c, h_t, h_sf_c, dw1_buf, beta_flag1
+                )
+            else:
+                dw1 = torch.ops.udit.mxfp8_gemm_bf16(dz_t, dz_sf_c, h_t, h_sf_c)
+                if dw1.dtype != ctx.w1_dtype:
+                    dw1 = dw1.to(ctx.w1_dtype)
+
+        return (
+            dh,
+            dw1,
+            db1 if need_db1 else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dw2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _FusedSwiGLUMXFP8MLPFn(torch.autograd.Function):
+    """Single-pass MXFP8 `w_gate_up -> silu(gate) * up -> w_down` autograd function."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        h: torch.Tensor,
+        w_gu: torch.Tensor,
+        w_gu_fp8: torch.Tensor,
+        w_gu_sf: torch.Tensor,
+        w_gu_fp8_t: torch.Tensor | None,
+        w_gu_sf_t: torch.Tensor | None,
+        dw_gu_buf: torch.Tensor | None,
+        beta_flag_gu: torch.Tensor | None,
+        w_dn: torch.Tensor,
+        w_dn_fp8: torch.Tensor,
+        w_dn_sf: torch.Tensor,
+        w_dn_fp8_t: torch.Tensor | None,
+        w_dn_sf_t: torch.Tensor | None,
+        dw_dn_buf: torch.Tensor | None,
+        beta_flag_dn: torch.Tensor | None,
+    ) -> torch.Tensor:
+        orig_shape = h.shape
+        h2d = h.reshape(-1, orig_shape[-1])
+        m = h2d.shape[0]
+        h_q, h_sf_r, h_t, h_sf_c = _call_quant_mxfp8_dual(h2d)
+        gu = torch.ops.udit.mxfp8_gemm_bf16(h_q, h_sf_r, w_gu_fp8, w_gu_sf)[:m]
+        s_q, s_sf_r = _call_swiglu_quant_mxfp8_row(gu)
+        y = torch.ops.udit.mxfp8_gemm_bf16(s_q, s_sf_r, w_dn_fp8, w_dn_sf)[:m]
+        if y.dtype != h.dtype:
+            y = y.to(h.dtype)
+
+        ctx.save_for_backward(
+            h_t,
+            h_sf_c,
+            gu,
+            w_gu_fp8,
+            w_gu_sf,
+            w_gu if (w_gu_fp8_t is None or w_gu_sf_t is None) else None,
+            w_gu_fp8_t,
+            w_gu_sf_t,
+            dw_gu_buf,
+            beta_flag_gu,
+            w_dn_fp8,
+            w_dn_sf,
+            w_dn if (w_dn_fp8_t is None or w_dn_sf_t is None) else None,
+            w_dn_fp8_t,
+            w_dn_sf_t,
+            dw_dn_buf,
+            beta_flag_dn,
+        )
+        ctx.orig_shape = orig_shape
+        ctx.m = m
+        ctx.h_dtype = h.dtype
+        ctx.w_gu_dtype = w_gu.dtype
+        ctx.w_dn_dtype = w_dn.dtype
+        return y.reshape(*orig_shape[:-1], w_dn.shape[0])
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, dy: torch.Tensor
+    ) -> tuple[Any, ...]:
+        need_dh = ctx.needs_input_grad[0]
+        need_dw_gu = ctx.needs_input_grad[1]
+        need_dw_dn = ctx.needs_input_grad[8]
+        if not (need_dh or need_dw_gu or need_dw_dn):
+            return (None,) * 15
+        (
+            h_t,
+            h_sf_c,
+            gu,
+            _w_gu_fp8,
+            _w_gu_sf,
+            w_gu_opt,
+            w_gu_fp8_t,
+            w_gu_sf_t,
+            dw_gu_buf,
+            beta_flag_gu,
+            _w_dn_fp8,
+            _w_dn_sf,
+            w_dn_opt,
+            w_dn_fp8_t,
+            w_dn_sf_t,
+            dw_dn_buf,
+            beta_flag_dn,
+        ) = ctx.saved_tensors
+        m = ctx.m
+        dy2d = dy.reshape(m, dy.shape[-1])
+        dy_q, dy_sf_r, dy_t, dy_sf_c = _call_quant_mxfp8_dual(dy2d)
+
+        if w_dn_fp8_t is None or w_dn_sf_t is None:
+            wdnt_q, wdnt_sf = _call_quant_mxfp8_row(w_dn_opt.t())
+        else:
+            wdnt_q, wdnt_sf = w_dn_fp8_t, w_dn_sf_t
+        ds = torch.ops.udit.mxfp8_gemm_bf16(dy_q, dy_sf_r, wdnt_q, wdnt_sf)[:m]
+
+        dgu_q, dgu_sf_r, dgu_t, dgu_sf_c, s_t, s_sf_c = _call_swiglu_bwd_quant_mxfp8_dual_and_st(
+            ds, gu
+        )
+
+        dw_dn: torch.Tensor | None = None
+        if need_dw_dn:
+            if (
+                dw_dn_buf is not None
+                and beta_flag_dn is not None
+                and dw_dn_buf.dtype == torch.bfloat16
+                and ctx.w_dn_dtype == torch.bfloat16
+            ):
+                torch.ops.udit.mxfp8_gemm_accum_bf16(
+                    dy_t, dy_sf_c, s_t, s_sf_c, dw_dn_buf, beta_flag_dn
+                )
+            else:
+                dw_dn = torch.ops.udit.mxfp8_gemm_bf16(dy_t, dy_sf_c, s_t, s_sf_c)
+                if dw_dn.dtype != ctx.w_dn_dtype:
+                    dw_dn = dw_dn.to(ctx.w_dn_dtype)
+
+        dh: torch.Tensor | None = None
+        if need_dh:
+            if w_gu_fp8_t is None or w_gu_sf_t is None:
+                wgut_q, wgut_sf = _call_quant_mxfp8_row(w_gu_opt.t())
+            else:
+                wgut_q, wgut_sf = w_gu_fp8_t, w_gu_sf_t
+            dh_2d = torch.ops.udit.mxfp8_gemm_bf16(dgu_q, dgu_sf_r, wgut_q, wgut_sf)[:m]
+            if dh_2d.dtype != ctx.h_dtype:
+                dh_2d = dh_2d.to(ctx.h_dtype)
+            dh = dh_2d.reshape(ctx.orig_shape)
+
+        dw_gu: torch.Tensor | None = None
+        if need_dw_gu:
+            if (
+                dw_gu_buf is not None
+                and beta_flag_gu is not None
+                and dw_gu_buf.dtype == torch.bfloat16
+                and ctx.w_gu_dtype == torch.bfloat16
+            ):
+                torch.ops.udit.mxfp8_gemm_accum_bf16(
+                    dgu_t, dgu_sf_c, h_t, h_sf_c, dw_gu_buf, beta_flag_gu
+                )
+            else:
+                dw_gu = torch.ops.udit.mxfp8_gemm_bf16(dgu_t, dgu_sf_c, h_t, h_sf_c)
+                if dw_gu.dtype != ctx.w_gu_dtype:
+                    dw_gu = dw_gu.to(ctx.w_gu_dtype)
+
+        return (
+            dh,
+            dw_gu,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dw_dn,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 class _FusedConvNeXtFP8MLPNoB2Fn(torch.autograd.Function):
     """Fused FP8 `pw1 -> exact GELU -> pw2(no bias2)` autograd function for ConvNeXt blocks.
 
@@ -3500,8 +4862,58 @@ def _(
     return torch.empty_like(w_scale)
 
 
+@torch.library.custom_op("udit::ensure_mxfp8_weight", mutates_args=("meta",))
+def _ensure_mxfp8_weight_op(
+    weight: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_sf: torch.Tensor,
+    w_fp8_t: torch.Tensor | None,
+    w_sf_t: torch.Tensor | None,
+    meta: torch.Tensor,
+) -> torch.Tensor:
+    """Sync cached MXFP8 weight + swizzled scales inside `torch.compile` with 0 recompiles."""
+    if not weight.is_cuda or not w_fp8.is_cuda:
+        return w_sf.clone()
+    is_inf = weight.is_inference()
+    cur_ptr = int(weight.data_ptr()) & 0x7FFF_FFFF_FFFF_FFFF
+    cur_ver = -2 if is_inf else int(weight._version)
+    if (
+        not is_inf
+        and int(meta[0].item()) == 1
+        and int(meta[1].item()) == cur_ptr
+        and int(meta[2].item()) == cur_ver
+    ):
+        return w_sf.clone()
+    w_det = weight.detach()
+    if _HAS_TRITON:
+        if w_fp8_t is not None and w_sf_t is not None:
+            _quant_mxfp8_dual_into(w_det, w_fp8, w_sf, w_fp8_t, w_sf_t)
+        else:
+            _quant_mxfp8_row_into(w_det, w_fp8, w_sf)
+    if is_inf:
+        meta.zero_()
+    else:
+        meta[0] = 1
+        meta[1] = cur_ptr
+        meta[2] = cur_ver
+    return w_sf.clone()
+
+
+@_ensure_mxfp8_weight_op.register_fake
+def _(
+    weight: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_sf: torch.Tensor,
+    w_fp8_t: torch.Tensor | None,
+    w_sf_t: torch.Tensor | None,
+    meta: torch.Tensor,
+) -> torch.Tensor:
+    del weight, w_fp8, w_fp8_t, w_sf_t, meta
+    return torch.empty_like(w_sf)
+
+
 def fp8_linear_forward(mod: nn.Linear, x: torch.Tensor, *, presynced: bool = False) -> torch.Tensor:
-    """Execute `mod(x)`, bypassing compiled `ensure_fp8_weight` when parent already synced."""
+    """Execute `mod(x)`, bypassing compiled weight sync when parent already synced."""
     if (
         presynced
         and isinstance(mod, FastFP8Linear)
@@ -3513,6 +4925,18 @@ def fp8_linear_forward(mod: nn.Linear, x: torch.Tensor, *, presynced: bool = Fal
         and x.dtype == torch.bfloat16
         and x.numel() > 0
     ):
+        if mod._use_mxfp8() and mod._w_sf is not None:
+            return _FastMXFP8LinearFn.apply(
+                x,
+                mod.weight,
+                mod.bias,
+                mod._w_fp8,
+                mod._w_sf,
+                mod._w_fp8_t,
+                mod._w_sf_t,
+                mod._direct_grad_buf,
+                mod._direct_beta_flag,
+            )
         return _FastFP8LinearFn.apply(
             x, mod.weight, mod.bias, mod._w_fp8, mod._w_fp8_t, mod._w_scale
         )
@@ -3544,6 +4968,33 @@ def fused_convnext_fp8_mlp_and_residual(
         and h.numel() > 0
         and pw1.bias is not None
     ):
+        if (
+            pw1._use_mxfp8()
+            and pw2._use_mxfp8()
+            and pw1._w_sf is not None
+            and pw2._w_sf is not None
+        ):
+            w1_sf = pw1._w_sf if presynced else pw1.ensure_mxfp8_weight()
+            w2_sf = pw2._w_sf if presynced else pw2.ensure_mxfp8_weight()
+            mlp_no_b2 = _FusedConvNeXtMXFP8MLPNoB2Fn.apply(
+                h,
+                pw1.weight,
+                pw1.bias,
+                pw1._w_fp8,
+                w1_sf,
+                pw1._w_fp8_t,
+                pw1._w_sf_t,
+                pw1._direct_grad_buf,
+                pw1._direct_beta_flag,
+                pw2.weight,
+                pw2._w_fp8,
+                w2_sf,
+                pw2._w_fp8_t,
+                pw2._w_sf_t,
+                pw2._direct_grad_buf,
+                pw2._direct_beta_flag,
+            )
+            return fused_gated_residual(x, mlp_no_b2, alpha_b, pw2.bias)
         w1_scale = pw1._w_scale if presynced else pw1.ensure_fp8_weight()
         w2_scale = pw2._w_scale if presynced else pw2.ensure_fp8_weight()
         mlp_no_b2 = _FusedConvNeXtFP8MLPNoB2Fn.apply(
@@ -3566,7 +5017,7 @@ def fused_convnext_fp8_mlp_and_residual(
 def fused_convnext_fp8_mlp(
     h: torch.Tensor, pw1: nn.Linear, pw2: nn.Linear, *, presynced: bool = False
 ) -> torch.Tensor:
-    """Execute `pw2(F.gelu(pw1(h)))`, using fused Triton+FP8 kernels when eligible."""
+    """Execute `pw2(F.gelu(pw1(h)))`, using fused Triton+FP8/MXFP8 kernels when eligible."""
     if (
         isinstance(pw1, FastFP8Linear)
         and isinstance(pw2, FastFP8Linear)
@@ -3582,6 +5033,33 @@ def fused_convnext_fp8_mlp(
         and h.numel() > 0
         and pw1.bias is not None
     ):
+        if (
+            pw1._use_mxfp8()
+            and pw2._use_mxfp8()
+            and pw1._w_sf is not None
+            and pw2._w_sf is not None
+        ):
+            w1_sf = pw1._w_sf if presynced else pw1.ensure_mxfp8_weight()
+            w2_sf = pw2._w_sf if presynced else pw2.ensure_mxfp8_weight()
+            out = _FusedConvNeXtMXFP8MLPNoB2Fn.apply(
+                h,
+                pw1.weight,
+                pw1.bias,
+                pw1._w_fp8,
+                w1_sf,
+                pw1._w_fp8_t,
+                pw1._w_sf_t,
+                pw1._direct_grad_buf,
+                pw1._direct_beta_flag,
+                pw2.weight,
+                pw2._w_fp8,
+                w2_sf,
+                pw2._w_fp8_t,
+                pw2._w_sf_t,
+                pw2._direct_grad_buf,
+                pw2._direct_beta_flag,
+            )
+            return (out + pw2.bias) if pw2.bias is not None else out
         w1_scale = pw1._w_scale if presynced else pw1.ensure_fp8_weight()
         w2_scale = pw2._w_scale if presynced else pw2.ensure_fp8_weight()
         out = _FusedConvNeXtFP8MLPNoB2Fn.apply(
@@ -3603,7 +5081,7 @@ def fused_convnext_fp8_mlp(
 def fused_swiglu_fp8_mlp(
     h: torch.Tensor, w_gate_up: nn.Linear, w_down: nn.Linear, *, presynced: bool = False
 ) -> torch.Tensor:
-    """Execute `w_down(F.silu(gate) * up)`, using fused Triton+FP8 kernels when eligible."""
+    """Execute `w_down(F.silu(gate) * up)`, using fused Triton+FP8/MXFP8 kernels when eligible."""
     if (
         isinstance(w_gate_up, FastFP8Linear)
         and isinstance(w_down, FastFP8Linear)
@@ -3620,6 +5098,31 @@ def fused_swiglu_fp8_mlp(
         and w_gate_up.bias is None
         and w_down.bias is None
     ):
+        if (
+            w_gate_up._use_mxfp8()
+            and w_down._use_mxfp8()
+            and w_gate_up._w_sf is not None
+            and w_down._w_sf is not None
+        ):
+            w_gu_sf = w_gate_up._w_sf if presynced else w_gate_up.ensure_mxfp8_weight()
+            w_dn_sf = w_down._w_sf if presynced else w_down.ensure_mxfp8_weight()
+            return _FusedSwiGLUMXFP8MLPFn.apply(
+                h,
+                w_gate_up.weight,
+                w_gate_up._w_fp8,
+                w_gu_sf,
+                w_gate_up._w_fp8_t,
+                w_gate_up._w_sf_t,
+                w_gate_up._direct_grad_buf,
+                w_gate_up._direct_beta_flag,
+                w_down.weight,
+                w_down._w_fp8,
+                w_dn_sf,
+                w_down._w_fp8_t,
+                w_down._w_sf_t,
+                w_down._direct_grad_buf,
+                w_down._direct_beta_flag,
+            )
         w_gu_scale = w_gate_up._w_scale if presynced else w_gate_up.ensure_fp8_weight()
         w_dn_scale = w_down._w_scale if presynced else w_down.ensure_fp8_weight()
         return _FusedSwiGLUFP8MLPFn.apply(
@@ -3638,15 +5141,17 @@ def fused_swiglu_fp8_mlp(
 
 
 class FastFP8Linear(nn.Linear):
-    """Drop-in `nn.Linear` wrapper using cached per-step FP8 weights for training GEMMs.
+    """Drop-in `nn.Linear` wrapper using cached per-step MXFP8 (sm_120) or FP8 weights.
 
     Falls back to exact `F.linear` during `eval()`, on CPU, or for non-BF16 inputs, preventing
-    stale FP8 weight usage during validation or EMA weight swaps.
+    stale quantized weight usage during validation or EMA weight swaps.
     """
 
     _w_fp8: torch.Tensor
     _w_fp8_t: torch.Tensor | None
     _w_scale: torch.Tensor
+    _w_sf: torch.Tensor | None
+    _w_sf_t: torch.Tensor | None
     _w_fp8_meta: torch.Tensor
 
     def __init__(self, orig: nn.Linear, *, cache_transposed: bool = False) -> None:
@@ -3662,9 +5167,12 @@ class FastFP8Linear(nn.Linear):
         self.bias = orig.bias
         self._cache_transposed = bool(cache_transposed)
         self._fp8_dims_ok = (self.in_features % 16 == 0) and (self.out_features % 16 == 0)
+        self._mxfp8_dims_ok = (self.in_features % 128 == 0) and (self.out_features % 128 == 0)
         self._cached_valid: bool = False
         self._cached_ptr: int = 0
         self._cached_ver: int = -1
+        self._direct_grad_buf: torch.Tensor | None = None
+        self._direct_beta_flag: torch.Tensor | None = None
         with torch.inference_mode(False):
             self.register_buffer(
                 "_w_fp8",
@@ -3690,6 +5198,33 @@ class FastFP8Linear(nn.Linear):
                 torch.ones((), device=orig.weight.device, dtype=torch.float32),
                 persistent=False,
             )
+            if self._mxfp8_dims_ok:
+                self.register_buffer(
+                    "_w_sf",
+                    torch.full(
+                        (orig.out_features * (orig.in_features // 32),),
+                        127,
+                        device=orig.weight.device,
+                        dtype=torch.uint8,
+                    ),
+                    persistent=False,
+                )
+                if self._cache_transposed:
+                    self.register_buffer(
+                        "_w_sf_t",
+                        torch.full(
+                            (orig.in_features * (orig.out_features // 32),),
+                            127,
+                            device=orig.weight.device,
+                            dtype=torch.uint8,
+                        ),
+                        persistent=False,
+                    )
+                else:
+                    self._w_sf_t = None
+            else:
+                self._w_sf = None
+                self._w_sf_t = None
             # CPU metadata `[valid, weight_data_ptr, weight_version]` shared by eager & compile.
             self.register_buffer(
                 "_w_fp8_meta",
@@ -3698,8 +5233,12 @@ class FastFP8Linear(nn.Linear):
             )
         self.refresh_fp8_weight()
 
+    def _use_mxfp8(self) -> bool:
+        """Return True if this layer should execute Blackwell native MXFP8 (`VEC32_UE8M0`)."""
+        return self._mxfp8_dims_ok and is_sm120_mxfp8_available()
+
     def _ensure_fp8_buffer_specs(self) -> None:
-        """Ensure FP8 cache buffers match `self.weight.device`, shape, and fixed FP8/FP32 dtypes."""
+        """Ensure FP8/MXFP8 cache buffers match `self.weight.device`, shape, and fixed dtypes."""
         dev = self.weight.device
         with torch.inference_mode(False):
             if (
@@ -3725,6 +5264,26 @@ class FastFP8Linear(nn.Linear):
                 or self._w_scale.is_inference()
             ):
                 self._w_scale = torch.ones((), device=dev, dtype=torch.float32)
+            if self._mxfp8_dims_ok:
+                sf_shape = (self.out_features * (self.in_features // 32),)
+                if (
+                    self._w_sf is None
+                    or self._w_sf.device != dev
+                    or self._w_sf.dtype != torch.uint8
+                    or self._w_sf.shape != sf_shape
+                    or self._w_sf.is_inference()
+                ):
+                    self._w_sf = torch.full(sf_shape, 127, device=dev, dtype=torch.uint8)
+                if self._cache_transposed:
+                    sft_shape = (self.in_features * (self.out_features // 32),)
+                    if (
+                        self._w_sf_t is None
+                        or self._w_sf_t.device != dev
+                        or self._w_sf_t.dtype != torch.uint8
+                        or self._w_sf_t.shape != sft_shape
+                        or self._w_sf_t.is_inference()
+                    ):
+                        self._w_sf_t = torch.full(sft_shape, 127, device=dev, dtype=torch.uint8)
             if (
                 self._w_fp8_meta.device.type != "cpu"
                 or self._w_fp8_meta.dtype != torch.int64
@@ -3749,7 +5308,7 @@ class FastFP8Linear(nn.Linear):
                 self._w_fp8_meta.zero_()
 
     def _apply(self, fn: Any, recurse: bool = True) -> FastFP8Linear:
-        """Preserve FP8/FP32 buffer dtypes across `.to()`/`.bfloat16()` and refresh on CUDA."""
+        """Preserve FP8/MXFP8 buffer dtypes across `.to()`/`.bfloat16()` and refresh on CUDA."""
         bufs = self._buffers
         self._buffers = {}
         try:
@@ -3795,13 +5354,18 @@ class FastFP8Linear(nn.Linear):
 
     @torch.no_grad()
     def refresh_fp8_weight(self) -> None:
-        """Re-quantize the cached FP8 weight buffer(s) in-place after an optimizer step or load."""
+        """Re-quantize the cached FP8/MXFP8 weight buffer(s) in-place after step or load."""
         if not self.weight.is_cuda:
             self._invalidate_fp8_meta()
             return
         self._ensure_fp8_buffer_specs()
         w_det = self.weight.detach()
-        if _HAS_TRITON:
+        if _HAS_TRITON and self._use_mxfp8() and self._w_sf is not None:
+            if self._w_fp8_t is not None and self._w_sf_t is not None:
+                _quant_mxfp8_dual_into(w_det, self._w_fp8, self._w_sf, self._w_fp8_t, self._w_sf_t)
+            else:
+                _quant_mxfp8_row_into(w_det, self._w_fp8, self._w_sf)
+        elif _HAS_TRITON:
             if self._w_fp8_t is not None:
                 _quant_fp8_e4m3_dual_into(w_det, self._w_fp8, self._w_fp8_t, self._w_scale)
             else:
@@ -3847,6 +5411,27 @@ class FastFP8Linear(nn.Linear):
             self.refresh_fp8_weight()
         return self._w_scale
 
+    def ensure_mxfp8_weight(self) -> torch.Tensor:
+        """Ensure cached MXFP8 weights match master weight and return the active `w_sf` tensor."""
+        assert self._w_sf is not None
+        if torch.compiler.is_compiling():
+            return torch.ops.udit.ensure_mxfp8_weight(
+                self.weight.detach(),
+                self._w_fp8,
+                self._w_sf,
+                self._w_fp8_t,
+                self._w_sf_t,
+                self._w_fp8_meta,
+            )
+        if self.weight.is_inference():
+            self.refresh_fp8_weight()
+            return self._w_sf
+        cur_ptr = int(self.weight.data_ptr()) & 0x7FFF_FFFF_FFFF_FFFF
+        cur_ver = int(self.weight._version)
+        if not self._cached_valid or self._cached_ptr != cur_ptr or self._cached_ver != cur_ver:
+            self.refresh_fp8_weight()
+        return self._w_sf
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             self.training
@@ -3857,6 +5442,19 @@ class FastFP8Linear(nn.Linear):
             and x.dtype == torch.bfloat16
             and x.numel() > 0
         ):
+            if self._use_mxfp8() and self._w_sf is not None:
+                w_sf = self.ensure_mxfp8_weight()
+                return _FastMXFP8LinearFn.apply(
+                    x,
+                    self.weight,
+                    self.bias,
+                    self._w_fp8,
+                    w_sf,
+                    self._w_fp8_t,
+                    self._w_sf_t,
+                    self._direct_grad_buf,
+                    self._direct_beta_flag,
+                )
             w_scale = self.ensure_fp8_weight()
             return _FastFP8LinearFn.apply(
                 x, self.weight, self.bias, self._w_fp8, self._w_fp8_t, w_scale

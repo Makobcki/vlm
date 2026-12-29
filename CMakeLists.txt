@@ -64,6 +64,72 @@ target_link_libraries(udit_sm120f PUBLIC
     CUDA::curand
 )
 
+add_library(udit_train_ops SHARED
+    src/engine/udit_train_ops.cu
+)
+
+target_compile_options(udit_train_ops PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:${UDIT_CUDA_FLAGS}>
+    $<$<COMPILE_LANGUAGE:CXX>:${UDIT_CXX_FLAGS}>
+)
+
+target_link_libraries(udit_train_ops PUBLIC
+    CUDA::cudart
+    CUDA::cublasLt
+)
+
+# Optional zero-Python-overhead PyTorch C++20 TORCH_LIBRARY extension
+set(_UDIT_PYTHON_CANDIDATE "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python")
+if(NOT EXISTS "${_UDIT_PYTHON_CANDIDATE}")
+    find_program(_UDIT_PYTHON_CANDIDATE NAMES python3 python)
+endif()
+if(_UDIT_PYTHON_CANDIDATE)
+    execute_process(
+        COMMAND "${_UDIT_PYTHON_CANDIDATE}" -c
+            "import torch.utils.cpp_extension as c; print(';'.join(c.include_paths())); print(c.library_paths()[0])"
+        OUTPUT_VARIABLE _TORCH_PATHS_OUT
+        RESULT_VARIABLE _TORCH_PATHS_RC
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_TORCH_PATHS_RC EQUAL 0)
+        string(REPLACE "\n" ";" _TORCH_LINES "${_TORCH_PATHS_OUT}")
+        list(LENGTH _TORCH_LINES _TORCH_NLINES)
+        if(_TORCH_NLINES GREATER_EQUAL 2)
+            list(POP_BACK _TORCH_LINES _TORCH_LIB_DIR)
+            set(_TORCH_INC_DIRS "${_TORCH_LINES}")
+            add_library(udit_train_torch SHARED
+                src/engine/udit_train_torch.cpp
+            )
+            target_include_directories(udit_train_torch PRIVATE
+                ${_TORCH_INC_DIRS}
+            )
+            target_compile_options(udit_train_torch PRIVATE
+                ${UDIT_CXX_FLAGS}
+                -Wno-unused-parameter
+            )
+            target_link_directories(udit_train_torch PRIVATE
+                ${_TORCH_LIB_DIR}
+            )
+            target_link_libraries(udit_train_torch PRIVATE
+                udit_train_ops
+                CUDA::cudart
+                torch
+                torch_cpu
+                torch_cuda
+                c10
+                c10_cuda
+            )
+            set_target_properties(udit_train_torch PROPERTIES
+                BUILD_RPATH "$ORIGIN;${_TORCH_LIB_DIR}"
+            )
+            message(STATUS "Configured udit_train_torch C++20 TORCH_LIBRARY extension")
+        endif()
+    else()
+        message(STATUS "PyTorch not found via ${_UDIT_PYTHON_CANDIDATE}; skipping udit_train_torch")
+    endif()
+endif()
+
 add_executable(udit_train src/cli/udit_train_main.cu)
 target_compile_options(udit_train PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:${UDIT_CUDA_FLAGS}>

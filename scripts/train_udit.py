@@ -251,6 +251,12 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         n_fp8 = raw_model.enable_fp8_linear()
         logger.info("Enabled Triton FastFP8Linear on %d linear layers", n_fp8)
 
+    if use_fp8_linear and device.type == "cuda" and raw_model.has_direct_grad_accum():
+        raw_model.set_direct_grad_accum(True)
+        logger.info(
+            "Enabled direct BF16 gradient accumulation (cuBLASLt MXFP8 beta=1.0 + native dwconv7x7)"
+        )
+
     model: torch.nn.Module = raw_model
     if compile_model and device.type == "cuda":
         torch._dynamo.config.cache_size_limit = max(
@@ -694,6 +700,8 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             if use_h2d_prefetch:
                 prefetched_batch = _fetch_next_gpu_batch_on_prefetch_stream()
 
+            raw_model.begin_grad_accum_step()
+
             for _micro in range(grad_accum):
                 if aborted_accum or stop_requested:
                     aborted_accum = True
@@ -774,6 +782,8 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                     total_loss = rf_loss
 
                 (total_loss / float(grad_accum)).backward()
+                if _micro == 0:
+                    raw_model.mark_first_micro_done()
 
                 sum_rf_t.add_(rf_loss.detach())
                 sum_total_t.add_(total_loss.detach())
@@ -790,6 +800,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                 _log_interrupt_once()
                 # Never step optimizer on partial gradients after an interrupt.
                 optimizer.zero_grad(set_to_none=True)
+                raw_model.clear_direct_grad_refs()
                 break
 
             gn_muon_t, gn_adamw_t = optimizer.clip_grad_norm_tensors()
@@ -798,6 +809,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             ema.wait_for_copy()
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            raw_model.clear_direct_grad_refs()
             if n_fp8 > 0:
                 raw_model.refresh_fp8_weights()
 

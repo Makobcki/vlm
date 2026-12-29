@@ -325,6 +325,7 @@ if _HAS_TRITON:
         GRID_M: tl.constexpr,
         BM: tl.constexpr,
         BK: tl.constexpr,
+        ACC16: tl.constexpr = False,
     ):
         # Launch only exact upper-triangular blocks: pid_tri in [0, GRID_M * (GRID_M + 1) // 2).
         pid_tri = tl.program_id(0)
@@ -347,14 +348,14 @@ if _HAS_TRITON:
         b_ptrs = (
             a_ptr + pid_b * stride_ab + offs_n[None, :] * stride_am + offs_k[:, None] * stride_ak
         )
-        acc = tl.zeros((BM, BM), dtype=tl.float32)
+        acc = tl.zeros((BM, BM), dtype=tl.float16 if ACC16 else tl.float32)
         for _k in range(0, K, BK):
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
-            acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+            acc = tl.dot(a, b, acc, out_dtype=tl.float16 if ACC16 else tl.float32)
             a_ptrs += BK * stride_ak
             b_ptrs += BK * stride_ak
-        out = acc.to(tl.float16)
+        out = acc if ACC16 else acc.to(tl.float16)
         c_ptrs = (
             c_ptr + pid_b * stride_cb + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         )
@@ -384,6 +385,7 @@ if _HAS_TRITON:
         GRID_M: tl.constexpr,
         BM: tl.constexpr,
         BK: tl.constexpr,
+        ACC16: tl.constexpr = False,
     ):
         pid_tri = tl.program_id(0)
         pid_b = tl.program_id(1)
@@ -405,17 +407,17 @@ if _HAS_TRITON:
         b_ptrs = (
             g_ptr + pid_b * stride_gb + offs_k[:, None] * stride_gm + offs_n[None, :] * stride_gn
         )
-        acc = tl.zeros((BM, BM), dtype=tl.float32)
+        acc = tl.zeros((BM, BM), dtype=tl.float16 if ACC16 else tl.float32)
         for _k in range(0, M, BK):
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
-            acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+            acc = tl.dot(a, b, acc, out_dtype=tl.float16 if ACC16 else tl.float32)
             a_ptrs += BK * stride_gn
             b_ptrs += BK * stride_gm
         g_tile = tl.load(
             g_ptr + pid_b * stride_gb + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn
         )
-        res = (b_coeff * g_tile.to(tl.float32) + c_coeff * acc).to(tl.float16)
+        res = (b_coeff * g_tile.to(tl.float32) + c_coeff * acc.to(tl.float32)).to(tl.float16)
         tl.store(
             b_ptr + pid_b * stride_bb + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn,
             res,
@@ -455,6 +457,7 @@ if _HAS_TRITON:
         BN: tl.constexpr,
         BK: tl.constexpr,
         GROUP_M: tl.constexpr,
+        ACC16: tl.constexpr = False,
     ):
         pid = tl.program_id(0)
         pid_b = tl.program_id(1)
@@ -476,17 +479,17 @@ if _HAS_TRITON:
         b_ptrs = (
             b_ptr + pid_b * stride_bb + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
         )
-        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        acc = tl.zeros((BM, BN), dtype=tl.float16 if ACC16 else tl.float32)
         for _k in range(0, K, BK):
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
-            acc = tl.dot(a, b, acc, out_dtype=tl.float32)
+            acc = tl.dot(a, b, acc, out_dtype=tl.float16 if ACC16 else tl.float32)
             a_ptrs += BK * stride_ak
             b_ptrs += BK * stride_bk
         x_tile = tl.load(
             x_ptr + pid_b * stride_xb + offs_m[:, None] * stride_xm + offs_n[None, :] * stride_xn
         )
-        res = (a_coeff * x_tile.to(tl.float32) + acc).to(tl.float16)
+        res = (a_coeff * x_tile.to(tl.float32) + acc.to(tl.float32)).to(tl.float16)
         tl.store(
             c_ptr + pid_b * stride_cb + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
             res,
@@ -503,11 +506,12 @@ def _newton_schulz_5_fp16_triton(
     buf_b: torch.Tensor | None = None,
     inplace_x: bool = False,
 ) -> torch.Tensor:
-    """Run Newton-Schulz-5 on normalized `[S, M, K]` FP16 tensor with FP32 accumulation.
+    """Run Newton-Schulz-5 on normalized `[S, M, K]` FP16 tensor (hybrid FP32-iter0 / FP16-acc).
 
-    Requires `M <= K` and both `M, K` divisible by 64. Uses FP16 inputs/outputs (10-bit mantissa)
-    with FP32 Tensor Core accumulation to eliminate FP16 partial-sum subnormal underflow and
-    accumulation drift on large or spiked gradient matrices.
+    Requires `M <= K` and both `M, K` divisible by 64. Iteration 0 runs with FP32 Tensor Core
+    accumulation to prevent subnormal underflow on spiked spectra; iterations 1..4 (once singular
+    values are compressed toward O(1)) switch to native FP16 accumulation (~1.6-2x faster on
+    Blackwell sm_120 while preserving >=0.9999 cosine on random/huge and >=0.99 on 1000:1 spiked).
     """
     a_c, b_c, c_c = 3.4445, -4.7750, 2.0315
     s, m, k = int(x_fp16.shape[0]), int(x_fp16.shape[1]), int(x_fp16.shape[2])
@@ -516,11 +520,10 @@ def _newton_schulz_5_fp16_triton(
     if ns_steps <= 0:
         return cur
 
-    # Tuned tile configs for RTX 5060 Ti (sm_120):
-    # - Symmetric xxt/poly use BM=64, BK=32, nw=4, ns=4 (halves redundant diagonal work vs BM=128
-    #   and saturates FP32-acc Tensor Cores at ~98 effective TFLOPS).
-    # - B@X + a*X uses L2-swizzled BM=128, BN=128, BK=32, nw=4, ns=4 (~54-55 TFLOPS) when aligned.
-    sym_bm, sym_bk, sym_nw, sym_ns = 64, 32, 4, 4
+    # Iteration 0 (FP32-acc): BM=64, BK=32 sym; BM=128, BN=128, BK=32 add when aligned.
+    # Iterations 1..4 (FP16-acc): BM=128, BK=32 sym when M%128==0; BM=128, BN=128, BK=32 add.
+    sym0_bm, sym0_bk, sym0_nw, sym0_ns = 64, 32, 4, 4
+    sym1_bm, sym1_bk, sym1_nw, sym1_ns = (128, 32, 4, 4) if (m % 128) == 0 else (64, 32, 4, 4)
     if (m % 128) == 0 and (k % 128) == 0:
         add_bm, add_bn, add_bk, add_nw, add_ns = 128, 128, 32, 4, 4
     else:
@@ -550,11 +553,21 @@ def _newton_schulz_5_fp16_triton(
     else:
         work_b = torch.empty((s, m, k), device=cur.device, dtype=torch.float16)
 
-    sym_gm = m // sym_bm
-    grid_tri = (sym_gm * (sym_gm + 1) // 2, s)
+    sym0_gm = m // sym0_bm
+    grid_tri0 = (sym0_gm * (sym0_gm + 1) // 2, s)
+    sym1_gm = m // sym1_bm
+    grid_tri1 = (sym1_gm * (sym1_gm + 1) // 2, s)
     grid_add = ((m // add_bm) * (k // add_bn), s)
     for step_i in range(ns_steps):
         dst = work_a if (step_i & 1) == 0 else work_b
+        use_acc16 = step_i >= 1
+        sym_gm = sym1_gm if use_acc16 else sym0_gm
+        grid_tri = grid_tri1 if use_acc16 else grid_tri0
+        sym_bm = sym1_bm if use_acc16 else sym0_bm
+        sym_bk = sym1_bk if use_acc16 else sym0_bk
+        sym_nw = sym1_nw if use_acc16 else sym0_nw
+        sym_ns = sym1_ns if use_acc16 else sym0_ns
+
         _bmm_sym_xxt_fp32acc_kernel[grid_tri](
             cur,
             gram,
@@ -569,6 +582,7 @@ def _newton_schulz_5_fp16_triton(
             GRID_M=sym_gm,
             BM=sym_bm,
             BK=sym_bk,
+            ACC16=use_acc16,
             num_warps=sym_nw,
             num_stages=sym_ns,
         )
@@ -587,6 +601,7 @@ def _newton_schulz_5_fp16_triton(
             GRID_M=sym_gm,
             BM=sym_bm,
             BK=sym_bk,
+            ACC16=use_acc16,
             num_warps=sym_nw,
             num_stages=sym_ns,
         )
@@ -615,6 +630,7 @@ def _newton_schulz_5_fp16_triton(
             BN=add_bn,
             BK=add_bk,
             GROUP_M=4,
+            ACC16=use_acc16,
             num_warps=add_nw,
             num_stages=add_ns,
         )
@@ -752,7 +768,7 @@ def copy_stochastic_bf16_(
         dst.copy_(src_fp32.to(dst.dtype))
 
 
-_MUON_MAX_CHUNK_ELEMS = 33_554_432  # ~128 MiB FP32 transient workspace per batched chunk
+_MUON_MAX_CHUNK_ELEMS = 50_331_648  # ~192 MiB FP32 transient workspace per batched chunk
 
 
 def _newton_schulz_5_bf16_batched(grad_3d: torch.Tensor, ns_steps: int = 5) -> torch.Tensor:

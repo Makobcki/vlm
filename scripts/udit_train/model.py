@@ -24,8 +24,10 @@ from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from .fp8_linear import (
     _HAS_TRITON,
+    FastFP8Linear,
     fp8_linear_forward,
     fused_convnext_fp8_mlp_and_residual,
+    fused_gated_residual,
     fused_gated_residual_packed,
     fused_qkv_qk_norm_rope_packed,
     fused_rmsnorm_adaln,
@@ -35,6 +37,7 @@ from .fp8_linear import (
     zero_trailing_out_lse_,
     zero_trailing_qkv_,
 )
+from .native_ops import has_native_train_ops
 
 if _HAS_TRITON:
     from torch.library import triton_op, wrap_triton
@@ -127,6 +130,73 @@ def _dwconv7x7_autograd_bwd(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Ten
 
 
 _dwconv7x7_nhwc_fwd.register_autograd(_dwconv7x7_autograd_bwd, setup_context=_dwconv7x7_setup_ctx)
+
+
+class _SplitResidualDWConv7x7Fn(torch.autograd.Function):
+    """Native sm_120f NHWC 7x7 depthwise conv fusing residual gradient add into dgrad epilogue."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x_nhwc: torch.Tensor,
+        weight: torch.Tensor,
+        dw_buf: torch.Tensor | None,
+        beta_flag: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dw_out = torch.ops.udit.dwconv7x7_native_fwd(x_nhwc, weight)
+        ctx.save_for_backward(x_nhwc, weight, dw_buf, beta_flag)
+        ctx.x_dtype = x_nhwc.dtype
+        ctx.w_dtype = weight.dtype
+        return x_nhwc.view_as(x_nhwc), dw_out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_x_skip: torch.Tensor | None,
+        grad_dw_out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        need_dx = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        if not (need_dx or need_dw):
+            return None, None, None, None
+        if grad_dw_out is None:
+            dx_only = (
+                (grad_x_skip if grad_x_skip.dtype == ctx.x_dtype else grad_x_skip.to(ctx.x_dtype))
+                if (need_dx and grad_x_skip is not None)
+                else None
+            )
+            return dx_only, None, None, None
+
+        x_nhwc, weight, dw_buf, beta_flag = ctx.saved_tensors
+        dy_bf16 = (
+            grad_dw_out if grad_dw_out.dtype == torch.bfloat16 else grad_dw_out.to(torch.bfloat16)
+        )
+        add_bf16 = (
+            (grad_x_skip if grad_x_skip.dtype == torch.bfloat16 else grad_x_skip.to(torch.bfloat16))
+            if (need_dx and grad_x_skip is not None)
+            else None
+        )
+        if (
+            need_dw
+            and dw_buf is not None
+            and beta_flag is not None
+            and dw_buf.dtype == torch.bfloat16
+            and ctx.w_dtype == torch.bfloat16
+        ):
+            dx = torch.ops.udit.dwconv7x7_native_bwd_accum(
+                dy_bf16, x_nhwc, weight, add_bf16, dw_buf, beta_flag, need_dx
+            )
+            return (dx if need_dx else None), None, None, None
+
+        dx, dw = torch.ops.udit.dwconv7x7_native_bwd(
+            dy_bf16, x_nhwc, weight, add_bf16, need_dx, need_dw
+        )
+        return (
+            (dx if dx.dtype == ctx.x_dtype else dx.to(ctx.x_dtype)) if need_dx else None,
+            (dw if dw.dtype == ctx.w_dtype else dw.to(ctx.w_dtype)) if need_dw else None,
+            None,
+            None,
+        )
 
 
 if _CAN_VARLEN_FLASH:
@@ -800,7 +870,9 @@ class TransformerBlock(nn.Module):
         b, n_tot, d = x.shape
 
         # 1. Pre-RMSNorm + AdaLN-Single -> QKV
-        h = _apply_adaln(self.norm1(x), adaln_mod, self.adaln_tbl, 0, 1)
+        g0 = adaln_mod[:, 0, :] + self.adaln_tbl[0, :]
+        b0 = adaln_mod[:, 1, :] + self.adaln_tbl[1, :]
+        h = fused_rmsnorm_adaln(x, self.norm1.weight, g0, b0, self.norm1.eps)
         qkv = fp8_linear_forward(self.w_qkv, h, presynced=fp8_presynced).view(
             b, n_tot, 3, self.n_heads, self.d_head
         )
@@ -826,18 +898,20 @@ class TransformerBlock(nn.Module):
                 attn_out = torch.where(row_valid_mask, attn_out, 0.0)
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(b, n_tot, d)
-        x = _apply_gated_residual(
+        a2 = adaln_mod[:, 2, :] + self.adaln_tbl[2, :]
+        x = fused_gated_residual(
             x,
             fp8_linear_forward(self.w_o, attn_out, presynced=fp8_presynced),
-            adaln_mod,
-            self.adaln_tbl,
-            2,
+            a2,
         )
 
         # 4. Pre-RMSNorm + AdaLN-Single -> SwiGLU FFN
-        h2 = _apply_adaln(self.norm2(x), adaln_mod, self.adaln_tbl, 3, 4)
+        g3 = adaln_mod[:, 3, :] + self.adaln_tbl[3, :]
+        b4 = adaln_mod[:, 4, :] + self.adaln_tbl[4, :]
+        h2 = fused_rmsnorm_adaln(x, self.norm2.weight, g3, b4, self.norm2.eps)
         ffn_out = fused_swiglu_fp8_mlp(h2, self.w_gate_up, self.w_down, presynced=fp8_presynced)
-        x = _apply_gated_residual(x, ffn_out, adaln_mod, self.adaln_tbl, 5)
+        a5 = adaln_mod[:, 5, :] + self.adaln_tbl[5, :]
+        x = fused_gated_residual(x, ffn_out, a5)
         return x
 
 
@@ -858,13 +932,15 @@ class ConvNeXtBlock(nn.Module):
         self.pw2 = nn.Linear(c_mid, c_conv, bias=True)
         _tag_muon(self.pw1.weight, num_slices=1)
         _tag_muon(self.pw2.weight, num_slices=1)
+        self._direct_dw_grad_buf: torch.Tensor | None = None
+        self._direct_beta_flag: torch.Tensor | None = None
 
     def forward(
         self, x_nhwc: torch.Tensor, adaln_conv: torch.Tensor, fp8_presynced: bool = False
     ) -> torch.Tensor:
         # x_nhwc: [B, H16, W16, C]
         b, h16, w16, c = x_nhwc.shape
-        if (
+        is_std_dw7 = (
             x_nhwc.is_cuda
             and self.dw_conv.bias is None
             and self.dw_conv.kernel_size == (7, 7)
@@ -873,9 +949,24 @@ class ConvNeXtBlock(nn.Module):
             and self.dw_conv.dilation == (1, 1)
             and self.dw_conv.padding_mode == "zeros"
             and self.dw_conv.groups == c
+        )
+        if (
+            is_std_dw7
+            and x_nhwc.dtype == torch.bfloat16
+            and self.dw_conv.weight.dtype == torch.bfloat16
+            and has_native_train_ops()
         ):
+            x_skip, dw_out = _SplitResidualDWConv7x7Fn.apply(
+                x_nhwc,
+                self.dw_conv.weight,
+                self._direct_dw_grad_buf,
+                self._direct_beta_flag,
+            )
+        elif is_std_dw7:
+            x_skip = x_nhwc
             dw_out = torch.ops.udit.dwconv7x7_nhwc_fwd(x_nhwc, self.dw_conv.weight)
         else:
+            x_skip = x_nhwc
             dw_in = x_nhwc.permute(0, 3, 1, 2)
             dw_out = self.dw_conv(dw_in).permute(0, 2, 3, 1)  # [B, H16, W16, C]
         dw_flat = dw_out.reshape(b, h16 * w16, c)
@@ -884,7 +975,7 @@ class ConvNeXtBlock(nn.Module):
         h = fused_rmsnorm_adaln(dw_flat, self.norm.weight, g0, b0, self.norm.eps)
         a2 = adaln_conv[:, 2, :] + self.adaln_tbl[2, :]
         out_flat = fused_convnext_fp8_mlp_and_residual(
-            x_nhwc.reshape(b, h16 * w16, c),
+            x_skip.reshape(b, h16 * w16, c),
             h,
             self.pw1,
             self.pw2,
@@ -940,14 +1031,17 @@ class UDiTModel(nn.Module):
             ]
         )
 
-        # 3. Input Stem + Output Head
+        # 3. Input Stem + Output Head (channels_last avoids NCHW <-> NHWC copies)
         self.stem_conv = nn.Conv2d(c_patch, c, kernel_size=3, padding=1, bias=True)
+        self.stem_conv.to(memory_format=torch.channels_last)
         self.out_norm = RMSNorm(c)
         self.out_adaln_tbl = nn.Parameter(torch.zeros(2, c))
         self.out_conv = nn.Conv2d(c, c_patch, kernel_size=3, padding=1, bias=True)
+        self.out_conv.to(memory_format=torch.channels_last)
 
         # 4. Downsample + Upsample + Skip Fusion
         self.down_conv = nn.Conv2d(c, d, kernel_size=2, stride=2, bias=True)
+        self.down_conv.to(memory_format=torch.channels_last)
         self.up_conv = nn.Linear(d, 4 * c, bias=True)
         self.skip_norm = RMSNorm(2 * c)
         self.skip_conv = nn.Linear(2 * c, c, bias=True)
@@ -980,6 +1074,8 @@ class UDiTModel(nn.Module):
             REPAHead(d, self.cfg.d_dino) if self.cfg.enable_repa else None
         )
 
+        self._direct_grad_accum_enabled: bool = False
+        self._direct_beta_flags: list[torch.Tensor] = []
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -1140,6 +1236,88 @@ class UDiTModel(nn.Module):
         from .fp8_linear import refresh_fp8_weights as _refresh_fp8
 
         _refresh_fp8(self)
+
+    def has_direct_grad_accum(self) -> bool:
+        """Return True if direct BF16 gradient accumulation (`beta=1.0`) is supported."""
+        fp8_mods = getattr(self, "_fp8_linears", None)
+        if fp8_mods and any(
+            isinstance(m, FastFP8Linear) and m._use_mxfp8() and m.weight.is_cuda for m in fp8_mods
+        ):
+            return True
+        return has_native_train_ops() and any(
+            blk.dw_conv.weight.is_cuda for blk in (*self.enc_conv, *self.dec_conv)
+        )
+
+    def set_direct_grad_accum(self, enabled: bool) -> None:
+        """Enable or disable direct in-place `dW` accumulation (`beta=0.0/1.0`) across steps."""
+        self._direct_grad_accum_enabled = bool(enabled)
+        if not self._direct_grad_accum_enabled:
+            self.clear_direct_grad_refs()
+
+    def begin_grad_accum_step(self) -> None:
+        """Pre-allocate zeroed BF16 `.grad` buffers for direct accumulation before micro-batch 0."""
+        if not self._direct_grad_accum_enabled:
+            return
+        flags: list[torch.Tensor] = []
+        fp8_mods = getattr(self, "_fp8_linears", None) or []
+        with torch.inference_mode(False):
+            for mod in fp8_mods:
+                if (
+                    isinstance(mod, FastFP8Linear)
+                    and mod._use_mxfp8()
+                    and mod.weight.requires_grad
+                    and mod.weight.is_cuda
+                    and mod.weight.dtype == torch.bfloat16
+                ):
+                    grad = torch.zeros_like(mod.weight)
+                    mod.weight.grad = grad
+                    mod._direct_grad_buf = grad
+                    if mod._direct_beta_flag is None:
+                        mod._direct_beta_flag = torch.zeros((1,), device="cpu", dtype=torch.int64)
+                    else:
+                        mod._direct_beta_flag[0] = 0
+                    flags.append(mod._direct_beta_flag)
+                elif isinstance(mod, FastFP8Linear):
+                    mod._direct_grad_buf = None
+                    mod._direct_beta_flag = None
+            use_native_dw = has_native_train_ops()
+            for blk in (*self.enc_conv, *self.dec_conv):
+                w = blk.dw_conv.weight
+                if use_native_dw and w.requires_grad and w.is_cuda and w.dtype == torch.bfloat16:
+                    grad = torch.zeros(w.shape, device=w.device, dtype=w.dtype)
+                    w.grad = grad
+                    blk._direct_dw_grad_buf = grad
+                    if blk._direct_beta_flag is None:
+                        blk._direct_beta_flag = torch.zeros((1,), device="cpu", dtype=torch.int64)
+                    else:
+                        blk._direct_beta_flag[0] = 0
+                    flags.append(blk._direct_beta_flag)
+                else:
+                    blk._direct_dw_grad_buf = None
+                    blk._direct_beta_flag = None
+        self._direct_beta_flags = flags
+
+    def mark_first_micro_done(self) -> None:
+        """Switch direct gradient accumulation from `beta=0.0` (overwrite) to `beta=1.0` (add)."""
+        if self._direct_grad_accum_enabled:
+            for fl in self._direct_beta_flags:
+                fl[0] = 1
+
+    def clear_direct_grad_refs(self) -> None:
+        """Release references to pre-allocated `.grad` buffers after `optimizer.zero_grad()`."""
+        fp8_mods = getattr(self, "_fp8_linears", None) or []
+        for mod in fp8_mods:
+            if isinstance(mod, FastFP8Linear):
+                mod._direct_grad_buf = None
+        for blk in (*self.enc_conv, *self.dec_conv):
+            blk._direct_dw_grad_buf = None
+        if not self._direct_grad_accum_enabled:
+            for mod in fp8_mods:
+                if isinstance(mod, FastFP8Linear):
+                    mod._direct_beta_flag = None
+            for blk in (*self.enc_conv, *self.dec_conv):
+                blk._direct_beta_flag = None
+            self._direct_beta_flags = []
 
     def compile_blocks(self, *, dynamic: bool = True) -> None:
         """Apply regional `torch.compile` per repeated block without altering `state_dict` keys.
@@ -1352,7 +1530,9 @@ class UDiTModel(nn.Module):
             if text_mask is not None
             else txt_hidden
         )
-        h_txt = self.txt_proj(self.txt_proj_norm(txt_in))
+        h_txt = fp8_linear_forward(
+            self.txt_proj, self.txt_proj_norm(txt_in), presynced=fp8_presynced
+        )
         c_pool = self.txt_pooler(h_txt, text_mask)
 
         t_sin = sinusoidal_timestep_embedding(t, self.cfg.time_sin_dim).to(dtype)
@@ -1376,10 +1556,13 @@ class UDiTModel(nn.Module):
                     sin_txt,
                     txt_attn_mask,
                     row_valid_mask=txt_row_valid,
+                    fp8_presynced=fp8_presynced,
                 )
 
         # 2. Input Stem (stride 8 -> stride 16)
         x_unshuf = F.pixel_unshuffle(x_t, 2)  # [B, 128, H/16, W/16]
+        if x_unshuf.is_cuda:
+            x_unshuf = x_unshuf.to(memory_format=torch.channels_last)
         h_conv = self.stem_conv(x_unshuf).permute(0, 2, 3, 1).contiguous()  # [B, H16, W16, C]
 
         # 3. Encoder ConvNeXt (stride 16)
@@ -1393,8 +1576,8 @@ class UDiTModel(nn.Module):
             )
         h_enc64 = h_conv  # saved for skip fusion after Upsample
 
-        # 4. Downsample (stride 16 -> stride 32)
-        h_img = self.down_conv(h_enc64.permute(0, 3, 1, 2).contiguous())  # [B, D, H32, W32]
+        # 4. Downsample (stride 16 -> stride 32; zero-copy channels_last [B, D, H32, W32])
+        h_img = self.down_conv(h_enc64.permute(0, 3, 1, 2))
         h_img = h_img.permute(0, 2, 3, 1).reshape(b, n_img, d)  # [B, N_img, D]
 
         # 4b. Micro-Diffusion / MaskDiT Token Masking (before Core DiT)
@@ -1644,8 +1827,8 @@ class UDiTModel(nn.Module):
         h_out = fused_rmsnorm_adaln(
             h_dec.reshape(b, h16 * w16, c), self.out_norm.weight, g_out, b_out, self.out_norm.eps
         )
-        h_out_nchw = h_out.view(b, h16, w16, c).permute(0, 3, 1, 2).contiguous()
-        v_pred = F.pixel_shuffle(self.out_conv(h_out_nchw), 2)  # [B, 32, H/8, W/8]
+        h_out_cl = h_out.view(b, h16, w16, c).permute(0, 3, 1, 2)  # zero-copy channels_last
+        v_pred = F.pixel_shuffle(self.out_conv(h_out_cl), 2)  # [B, 32, H/8, W/8]
 
         return UDiTOutput(
             v_pred=v_pred,

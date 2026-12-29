@@ -749,6 +749,282 @@ def test_ram_server_resumable_state_and_live_refresh(
         server.stop()
 
 
+def test_ram_server_rclone_no_traverse_and_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify rclone cat uses --no-traverse, prefetches the next shard, and cleans up on stop."""
+    import io
+    import json
+    import shutil
+    import subprocess
+
+    import ram_server as ram_server_mod
+
+    assert ram_server_mod._build_rclone_cat_cmd("gdrive:ds/shards_512/a.tar") == [
+        "rclone",
+        "cat",
+        "--no-traverse",
+        "gdrive:ds/shards_512/a.tar",
+    ]
+    assert ram_server_mod._build_rclone_cat_cmd("gdrive:ds/shards_512/a.tar", bwlimit="10M") == [
+        "rclone",
+        "cat",
+        "--no-traverse",
+        "gdrive:ds/shards_512/a.tar",
+        "--bwlimit",
+        "10M",
+    ]
+
+    shard_a = tmp_path / "shard_a.tar"
+    shard_b = tmp_path / "shard_b.tar"
+    _write_synthetic_fp8_tar(shard_a, buckets=[(512, 512)], per_bucket=4)
+    _write_synthetic_fp8_tar(shard_b, buckets=[(512, 512)], per_bucket=4)
+    payloads = {
+        "shard_a.tar": shard_a.read_bytes(),
+        "shard_b.tar": shard_b.read_bytes(),
+    }
+
+    first_shard_finished = threading.Event()
+    second_spawned_before_first_eof = threading.Event()
+    allow_first_eof = threading.Event()
+    spawned_cmds: list[list[str]] = []
+    spawned_procs: list[Any] = []
+    spawn_lock = threading.Lock()
+
+    class _GatedReader(io.RawIOBase):
+        def __init__(self, data: bytes, gate_at: int | None, abort_ev: threading.Event) -> None:
+            self._data = data
+            self._pos = 0
+            self._gate_at = gate_at
+            self._gated = False
+            self._abort_ev = abort_ev
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            if self._abort_ev.is_set() or self._pos >= len(self._data):
+                return b""
+            if self._gate_at is not None and not self._gated and self._pos >= self._gate_at:
+                self._gated = True
+                deadline = time.monotonic() + 5.0
+                while (
+                    not allow_first_eof.is_set()
+                    and not self._abort_ev.is_set()
+                    and time.monotonic() < deadline
+                ):
+                    allow_first_eof.wait(timeout=0.01)
+                if self._abort_ev.is_set():
+                    return b""
+            n = len(self._data) - self._pos if size < 0 else min(size, len(self._data) - self._pos)
+            chunk = self._data[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            if self._pos >= len(self._data) and self._gate_at is not None:
+                first_shard_finished.set()
+            return chunk
+
+    class _FakeProc:
+        def __init__(
+            self,
+            cmd: list[str],
+            data: bytes,
+            gate_at: int | None,
+            initial_rc: int | None = None,
+        ) -> None:
+            self.cmd = cmd
+            self._abort_ev = threading.Event()
+            self.stdout = _GatedReader(data, gate_at, self._abort_ev)
+            self.stderr = io.BytesIO(b"prefetched error\n" if initial_rc else b"")
+            self.returncode: int | None = initial_rc
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._abort_ev.set()
+            if self.returncode is None:
+                self.returncode = -15
+
+        def kill(self) -> None:
+            self.terminated = True
+            self._abort_ev.set()
+            if self.returncode is None:
+                self.returncode = -9
+
+    fail_first_prefetch = [False]
+
+    def _fake_popen(cmd: list[str], *args: Any, **kwargs: Any) -> _FakeProc:
+        name = cmd[-1].rsplit("/", 1)[-1]
+        with spawn_lock:
+            idx = len(spawned_cmds)
+            spawned_cmds.append(list(cmd))
+            if idx == 1 and not first_shard_finished.is_set():
+                second_spawned_before_first_eof.set()
+            # Gate the first shard after 60% so prefetch at 50% fires before EOF
+            gate_at = int(len(payloads[name]) * 0.6) if idx == 0 else None
+            initial_rc = 1 if (idx == 1 and fail_first_prefetch[0]) else None
+            proc = _FakeProc(list(cmd), payloads[name], gate_at, initial_rc=initial_rc)
+            spawned_procs.append(proc)
+            return proc
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/rclone")
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+
+    server = RAMShardServer(
+        source="rclone",
+        remote="gdrive:udit_fp8_dataset",
+        resolution=512,
+        host="127.0.0.1",
+        port=0,
+        max_ram_gb=1.0,
+        min_warmup_samples=1,
+        reuse_factor=1,
+        state_file=None,
+        refresh_shards_sec=0.0,
+        max_net_mbps=0.0,
+        seed=5,
+    )
+    lsjson_payload = json.dumps(
+        [
+            {"Name": "shard_a.tar", "Size": len(payloads["shard_a.tar"]), "IsDir": False},
+            {"Name": "shard_b.tar", "Size": len(payloads["shard_b.tar"]), "IsDir": False},
+        ]
+    )
+    monkeypatch.setattr(server, "_run_rclone_lsjson", lambda _remote_dir: lsjson_payload)
+
+    server.start(background=True)
+    try:
+        # Second shard must be pre-spawned while first shard is still gated before EOF
+        assert second_spawned_before_first_eof.wait(timeout=5.0), (
+            "Expected next rclone cat shard to be pre-spawned before first shard reached EOF"
+        )
+        # Live refresh while second shard is prefetched must NOT duplicate it into the queue
+        assert server.refresh_shards_once() == 0
+        h_mid = requests.get(f"{server.url}/health", timeout=3.0).json()
+        assert h_mid["queued_shards_remaining"] == 1
+
+        allow_first_eof.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            h = requests.get(f"{server.url}/health", timeout=3.0).json()
+            if h["shards_read"] >= 2:
+                break
+            time.sleep(0.02)
+        assert h["shards_read"] >= 2
+        assert h["buffered_samples"] >= 8
+    finally:
+        allow_first_eof.set()
+        server.stop()
+
+    with spawn_lock:
+        first_two = spawned_cmds[:2]
+    assert len(first_two) == 2
+    for cmd in first_two:
+        assert cmd[:3] == ["rclone", "cat", "--no-traverse"]
+    # The two shards in epoch 0 must be distinct (adopted without double-spawning)
+    assert first_two[0][3] != first_two[1][3]
+    # Zero leaked stderr or server threads after stop()
+    time.sleep(0.05)
+    assert not [
+        t for t in threading.enumerate() if t.name.startswith(("ram-server-", "rclone-cat-"))
+    ]
+
+    # Verify stop() cleanly terminates an unconsumed prefetched process when halted mid-shard
+    allow_first_eof.clear()
+    first_shard_finished.clear()
+    second_spawned_before_first_eof.clear()
+    with spawn_lock:
+        spawned_cmds.clear()
+        spawned_procs.clear()
+
+    server2 = RAMShardServer(
+        source="rclone",
+        remote="gdrive:udit_fp8_dataset",
+        resolution=512,
+        host="127.0.0.1",
+        port=0,
+        max_ram_gb=1.0,
+        min_warmup_samples=1,
+        reuse_factor=1,
+        state_file=None,
+        refresh_shards_sec=0.0,
+        max_net_mbps=0.0,
+        seed=5,
+    )
+    monkeypatch.setattr(server2, "_run_rclone_lsjson", lambda _remote_dir: lsjson_payload)
+    server2.start(background=True)
+    try:
+        assert second_spawned_before_first_eof.wait(timeout=5.0)
+        # Stop BEFORE releasing allow_first_eof so shard 2 is guaranteed still prefetched
+        server2.stop()
+    finally:
+        allow_first_eof.set()
+        server2.stop()
+
+    assert len(spawned_procs) == 2
+    assert spawned_procs[1].terminated is True
+    time.sleep(0.05)
+    assert not [
+        t for t in threading.enumerate() if t.name.startswith(("ram-server-", "rclone-cat-"))
+    ]
+
+    # Verify a prefetched process that died before adoption (rc != 0) is cleanly respawned
+    fail_first_prefetch[0] = True
+    allow_first_eof.clear()
+    first_shard_finished.clear()
+    second_spawned_before_first_eof.clear()
+    with spawn_lock:
+        spawned_cmds.clear()
+        spawned_procs.clear()
+
+    server3 = RAMShardServer(
+        source="rclone",
+        remote="gdrive:udit_fp8_dataset",
+        resolution=512,
+        host="127.0.0.1",
+        port=0,
+        max_ram_gb=1.0,
+        min_warmup_samples=1,
+        reuse_factor=1,
+        state_file=None,
+        refresh_shards_sec=0.0,
+        max_net_mbps=0.0,
+        seed=5,
+    )
+    monkeypatch.setattr(server3, "_run_rclone_lsjson", lambda _remote_dir: lsjson_payload)
+    server3.start(background=True)
+    try:
+        assert second_spawned_before_first_eof.wait(timeout=5.0)
+        allow_first_eof.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            h3 = requests.get(f"{server3.url}/health", timeout=3.0).json()
+            if h3["shards_read"] >= 2:
+                break
+            time.sleep(0.02)
+        assert h3["shards_read"] >= 2
+        assert h3["buffered_samples"] >= 8
+    finally:
+        allow_first_eof.set()
+        server3.stop()
+
+    with spawn_lock:
+        # idx=0 shard 1, idx=1 dead prefetched shard 2, idx=2 respawned shard 2
+        assert len(spawned_cmds) >= 3
+        assert spawned_cmds[1][3] == spawned_cmds[2][3]
+    time.sleep(0.05)
+    assert not [
+        t for t in threading.enumerate() if t.name.startswith(("ram-server-", "rclone-cat-"))
+    ]
+
+
 def test_adaptive_stream_pacer_curve() -> None:
     """Verify AdaptiveStreamPacer across all 4 fill zones, clamping, and unlimited mode."""
     from ram_server import AdaptiveStreamPacer

@@ -6,7 +6,7 @@ Streams FP8 `.tar` shards straight into a bounded RAM shuffle pool (~10 GB), gro
 PyTorch dependency and zero SSD writes.
 
 Sources:
-  - `rclone`: streams `rclone cat <remote>/<shards_subdir>/<name>.tar --bwlimit ...`
+  - `rclone`: streams `rclone cat --no-traverse <remote>/<shards_subdir>/<name>.tar --bwlimit ...`
   - `gdrive_api`: streams directly via existing `GDriveAPIUploader`
   - `local_dir`: streams `.tar` files from a local directory (e.g. attached HDD)
 """
@@ -414,6 +414,14 @@ def _shard_basename(shard_ref: str) -> str:
     return str(shard_ref).rsplit("/", 1)[-1]
 
 
+def _build_rclone_cat_cmd(shard_ref: str, bwlimit: str | None = None) -> list[str]:
+    """Construct `rclone cat --no-traverse` command to stream a single shard without dir listing."""
+    cmd = ["rclone", "cat", "--no-traverse", shard_ref]
+    if bwlimit:
+        cmd.extend(["--bwlimit", bwlimit])
+    return cmd
+
+
 def _send_buffers(sock: Any, bufs: list[bytes | memoryview]) -> None:
     """Send scatter-gather buffers directly on `sock` via `sendmsg` without concatenating."""
     if not hasattr(sock, "sendmsg"):
@@ -542,10 +550,15 @@ class RAMShardServer:
         self._state_io_lock = threading.Lock()
         self._queue_lock = threading.Lock()
         self._shard_queue: list[str] = []
+        self._shard_sizes: dict[str, int] = {}
         self._completed_shards: set[str] = set()
         self._failed_shard_counts: dict[str, int] = {}
         self._quarantined_shards: set[str] = set()
         self._in_flight_shard: str | None = None
+        self._prefetched_shard: str | None = None
+        self._prefetched_rclone: (
+            tuple[str, subprocess.Popen[Any], bytearray, threading.Thread] | None
+        ) = None
 
         self._stats_lock = threading.Lock()
         self._epoch = 0
@@ -756,17 +769,139 @@ class RAMShardServer:
                 raise RuntimeError(f"Unexpected rclone lsjson output type for {remote_dir}")
             base = remote_dir.rstrip("/")
             out: list[str] = []
+            sizes: dict[str, int] = {}
             for entry in entries:
                 if not isinstance(entry, dict) or entry.get("IsDir"):
                     continue
                 name = str(entry.get("Name") or entry.get("Path") or "")
                 if name.endswith(".tar"):
-                    out.append(f"{base}{name}" if base.endswith(":") else f"{base}/{name}")
+                    ref = f"{base}{name}" if base.endswith(":") else f"{base}/{name}"
+                    out.append(ref)
+                    raw_size = entry.get("Size")
+                    if (
+                        isinstance(raw_size, int)
+                        and not isinstance(raw_size, bool)
+                        and raw_size > 0
+                    ):
+                        sizes[_shard_basename(ref)] = raw_size
+            if sizes:
+                with self._queue_lock:
+                    self._shard_sizes.update(sizes)
             return sorted(out)
 
         uploader = self._get_gdrive_uploader()
         files = uploader.list_remote_files(remote_dir, suffix=".tar")
         return [str(f["remote_path"]) for f in files]
+
+    def _start_rclone_cat_proc(
+        self, shard_ref: str
+    ) -> tuple[subprocess.Popen[Any], bytearray, threading.Thread]:
+        """Spawn `rclone cat --no-traverse` for `shard_ref` with bounded stderr draining."""
+        cmd = _build_rclone_cat_cmd(shard_ref, bwlimit=self.bwlimit)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=1024 * 1024,
+        )
+        with self._active_proc_lock:
+            self._active_procs.add(proc)
+            stopped_early = self._stop_event.is_set()
+        if stopped_early:
+            with self._active_proc_lock:
+                self._active_procs.discard(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            _terminate_proc(proc, timeout_sec=2.0)
+            raise RuntimeError(f"Server stopping before reading {shard_ref}")
+        stderr_buf = bytearray()
+        stderr_thread = threading.Thread(
+            target=_drain_pipe_bounded,
+            args=(proc.stderr, stderr_buf),
+            daemon=True,
+            name="rclone-cat-stderr",
+        )
+        try:
+            stderr_thread.start()
+        except BaseException:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            _terminate_proc(proc, timeout_sec=2.0)
+            with self._active_proc_lock:
+                self._active_procs.discard(proc)
+            raise
+        return proc, stderr_buf, stderr_thread
+
+    def _cleanup_rclone_cat_proc(
+        self,
+        proc: subprocess.Popen[Any],
+        stderr_thread: threading.Thread,
+        *,
+        terminate: bool = True,
+    ) -> None:
+        """Close stdout, wait or terminate `proc`, join `stderr_thread`, and unregister `proc`."""
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        try:
+            if terminate:
+                _terminate_proc(proc, timeout_sec=2.0)
+            else:
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    _terminate_proc(proc, timeout_sec=2.0)
+        finally:
+            with self._active_proc_lock:
+                self._active_procs.discard(proc)
+        stderr_thread.join(timeout=2.0)
+
+    def _discard_prefetched_rclone(self) -> None:
+        """Terminate and clean up any unconsumed pre-spawned `rclone cat` process."""
+        prefetched = self._prefetched_rclone
+        self._prefetched_rclone = None
+        with self._queue_lock:
+            self._prefetched_shard = None
+        if prefetched is None:
+            return
+        _, proc, _, stderr_thread = prefetched
+        self._cleanup_rclone_cat_proc(proc, stderr_thread, terminate=True)
+
+    def _maybe_prefetch_next_rclone(self) -> None:
+        """Pre-spawn `rclone cat --no-traverse` for the next queued shard to hide startup RTT."""
+        if (
+            self.source != "rclone"
+            or self._prefetched_rclone is not None
+            or self._stop_event.is_set()
+        ):
+            return
+        with self._queue_lock:
+            if not self._shard_queue or self._prefetched_shard is not None:
+                return
+            next_ref = self._shard_queue.pop(0)
+            self._prefetched_shard = next_ref
+        try:
+            proc, stderr_buf, stderr_thread = self._start_rclone_cat_proc(next_ref)
+        except Exception as exc:
+            with self._queue_lock:
+                if self._prefetched_shard == next_ref:
+                    self._prefetched_shard = None
+                if not self._stop_event.is_set():
+                    self._shard_queue.insert(0, next_ref)
+            if not self._stop_event.is_set():
+                logger.debug("Prefetch spawn skipped for %s (%s)", next_ref, exc)
+            return
+        self._prefetched_rclone = (next_ref, proc, stderr_buf, stderr_thread)
 
     @contextlib.contextmanager
     def _open_shard_stream(self, shard_ref: str) -> Any:
@@ -776,31 +911,30 @@ class RAMShardServer:
             return
 
         if self.source == "rclone":
-            cmd = ["rclone", "cat", shard_ref]
-            if self.bwlimit:
-                cmd.extend(["--bwlimit", self.bwlimit])
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=1024 * 1024,
-            )
-            with self._active_proc_lock:
-                self._active_procs.add(proc)
-                stopped_early = self._stop_event.is_set()
-            if stopped_early:
-                with self._active_proc_lock:
-                    self._active_procs.discard(proc)
-                _terminate_proc(proc, timeout_sec=2.0)
-                raise RuntimeError(f"Server stopping before reading {shard_ref}")
-            stderr_buf = bytearray()
-            stderr_thread = threading.Thread(
-                target=_drain_pipe_bounded,
-                args=(proc.stderr, stderr_buf),
-                daemon=True,
-                name="rclone-cat-stderr",
-            )
-            stderr_thread.start()
+            adopted = False
+            if self._prefetched_rclone is not None and self._prefetched_rclone[0] == shard_ref:
+                _, proc, stderr_buf, stderr_thread = self._prefetched_rclone
+                self._prefetched_rclone = None
+                with self._queue_lock:
+                    if self._prefetched_shard == shard_ref:
+                        self._prefetched_shard = None
+                if self._stop_event.is_set():
+                    self._cleanup_rclone_cat_proc(proc, stderr_thread, terminate=True)
+                    raise RuntimeError(f"Server stopping before reading {shard_ref}")
+                rc = proc.poll()
+                if rc not in (None, 0):
+                    self._cleanup_rclone_cat_proc(proc, stderr_thread, terminate=True)
+                    stderr_txt = stderr_buf.decode("utf-8", errors="replace").strip()
+                    logger.warning(
+                        "Prefetched rclone cat exited early (rc=%s) for %s: %s; respawning.",
+                        rc,
+                        shard_ref,
+                        stderr_txt,
+                    )
+                else:
+                    adopted = True
+            if not adopted:
+                proc, stderr_buf, stderr_thread = self._start_rclone_cat_proc(shard_ref)
             body_raised = False
             try:
                 assert proc.stdout is not None
@@ -809,21 +943,11 @@ class RAMShardServer:
                 body_raised = True
                 raise
             finally:
-                with self._active_proc_lock:
-                    self._active_procs.discard(proc)
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
-                if body_raised or self._stop_event.is_set():
-                    _terminate_proc(proc, timeout_sec=2.0)
-                else:
-                    try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        _terminate_proc(proc, timeout_sec=2.0)
-                stderr_thread.join(timeout=2.0)
+                self._cleanup_rclone_cat_proc(
+                    proc,
+                    stderr_thread,
+                    terminate=body_raised or self._stop_event.is_set(),
+                )
                 stderr_txt = stderr_buf.decode("utf-8", errors="replace").strip()
                 if (
                     not body_raised
@@ -862,6 +986,8 @@ class RAMShardServer:
             existing_names.update(_shard_basename(s) for s in self._shard_queue)
             if self._in_flight_shard is not None:
                 existing_names.add(_shard_basename(self._in_flight_shard))
+            if self._prefetched_shard is not None:
+                existing_names.add(_shard_basename(self._prefetched_shard))
 
             new_shards = [s for s in shards if _shard_basename(s) not in existing_names]
             was_nonempty = bool(
@@ -869,6 +995,7 @@ class RAMShardServer:
                 or self._completed_shards
                 or self._quarantined_shards
                 or self._in_flight_shard
+                or self._prefetched_shard
             )
             if new_shards:
                 self._queue_rng.shuffle(new_shards)
@@ -928,57 +1055,22 @@ class RAMShardServer:
                 logger.warning("Failed to list shards (%s); retrying in 5s...", exc)
                 self._stop_event.wait(5.0)
 
-        while not self._stop_event.is_set():
-            with self._queue_lock:
-                if self._shard_queue:
-                    shard_ref = self._shard_queue.pop(0)
-                    self._in_flight_shard = shard_ref
-                else:
-                    shard_ref = None
-                    self._in_flight_shard = None
-
-            if shard_ref is None:
-                # Extra check before advancing epoch so newly uploaded shards enter right away.
-                try:
-                    added = self.refresh_shards_once()
-                except Exception as exc:
-                    if self._stop_event.is_set():
-                        return
-                    with self._stats_lock:
-                        self._last_error = str(exc)
-                    logger.warning(
-                        "Failed to refresh shards at epoch end (%s); retrying in 5s...", exc
-                    )
-                    self._stop_event.wait(5.0)
-                    continue
-                if added > 0:
-                    continue
-
-                advanced_epoch: int | None = None
-                cleared_only_quarantine = False
+        try:
+            while not self._stop_event.is_set():
                 with self._queue_lock:
-                    # Re-check queue atomically in case `_refresh_thread` spliced a shard.
-                    if self._shard_queue:
-                        continue
-                    had_completed = bool(self._completed_shards)
-                    had_quarantined = bool(self._quarantined_shards)
-                    if had_completed:
-                        with self._stats_lock:
-                            self._epoch += 1
-                            advanced_epoch = self._epoch
-                        self._completed_shards.clear()
-                        self._quarantined_shards.clear()
-                        self._failed_shard_counts.clear()
-                    elif had_quarantined:
-                        # All shards failed in this pass (e.g., transient outage): back off and
-                        # retry without falsely advancing the epoch counter.
-                        self._quarantined_shards.clear()
-                        self._failed_shard_counts.clear()
-                        cleared_only_quarantine = True
+                    if self._prefetched_rclone is not None:
+                        shard_ref = self._prefetched_rclone[0]
+                        self._in_flight_shard = shard_ref
+                        self._prefetched_shard = None
+                    elif self._shard_queue:
+                        shard_ref = self._shard_queue.pop(0)
+                        self._in_flight_shard = shard_ref
+                    else:
+                        shard_ref = None
+                        self._in_flight_shard = None
 
-                if advanced_epoch is not None:
-                    self._save_state()
-                    logger.info("Epoch advanced -> %d; refreshing shard list.", advanced_epoch)
+                if shard_ref is None:
+                    # Extra check before advancing epoch so newly uploaded shards enter right away.
                     try:
                         added = self.refresh_shards_once()
                     except Exception as exc:
@@ -987,83 +1079,168 @@ class RAMShardServer:
                         with self._stats_lock:
                             self._last_error = str(exc)
                         logger.warning(
-                            "Failed to list shards for new epoch (%s); retrying in 5s...", exc
+                            "Failed to refresh shards at epoch end (%s); retrying in 5s...", exc
                         )
                         self._stop_event.wait(5.0)
                         continue
                     if added > 0:
                         continue
+
+                    advanced_epoch: int | None = None
+                    cleared_only_quarantine = False
                     with self._queue_lock:
+                        # Re-check queue atomically in case `_refresh_thread` spliced a shard.
                         if self._shard_queue:
                             continue
+                        had_completed = bool(self._completed_shards)
+                        had_quarantined = bool(self._quarantined_shards)
+                        if had_completed:
+                            with self._stats_lock:
+                                self._epoch += 1
+                                advanced_epoch = self._epoch
+                            self._completed_shards.clear()
+                            self._quarantined_shards.clear()
+                            self._failed_shard_counts.clear()
+                        elif had_quarantined:
+                            # All shards failed in this pass (e.g., transient outage): back off and
+                            # retry without falsely advancing the epoch counter.
+                            self._quarantined_shards.clear()
+                            self._failed_shard_counts.clear()
+                            cleared_only_quarantine = True
 
-                if cleared_only_quarantine:
+                    if advanced_epoch is not None:
+                        self._save_state()
+                        logger.info("Epoch advanced -> %d; refreshing shard list.", advanced_epoch)
+                        try:
+                            added = self.refresh_shards_once()
+                        except Exception as exc:
+                            if self._stop_event.is_set():
+                                return
+                            with self._stats_lock:
+                                self._last_error = str(exc)
+                            logger.warning(
+                                "Failed to list shards for new epoch (%s); retrying in 5s...", exc
+                            )
+                            self._stop_event.wait(5.0)
+                            continue
+                        if added > 0:
+                            continue
+                        with self._queue_lock:
+                            if self._shard_queue:
+                                continue
+
+                    if cleared_only_quarantine:
+                        logger.warning(
+                            "All shards failed in current pass for source=%s subdir=%s; "
+                            "clearing quarantine and retrying in 5s...",
+                            self.source,
+                            self.shards_subdir,
+                        )
+                        self._stop_event.wait(5.0)
+                        continue
+
                     logger.warning(
-                        "All shards failed in current pass for source=%s subdir=%s; "
-                        "clearing quarantine and retrying in 5s...",
+                        "No .tar shards found for source=%s subdir=%s; retrying in 5s...",
                         self.source,
                         self.shards_subdir,
                     )
                     self._stop_event.wait(5.0)
                     continue
 
-                logger.warning(
-                    "No .tar shards found for source=%s subdir=%s; retrying in 5s...",
-                    self.source,
-                    self.shards_subdir,
-                )
-                self._stop_event.wait(5.0)
-                continue
-
-            shard_name = _shard_basename(shard_ref)
-            stream_ok = False
-            try:
-                with self._open_shard_stream(shard_ref) as raw_stream:
-                    if self.source == "local_dir":
-                        reader: io.RawIOBase = _SpeedCountingReader(raw_stream, self._bw.record)
-                    else:
-                        reader = self._pacer.wrap_stream(
-                            raw_stream, self._bw.record, stop_event=self._stop_event
-                        )
-                    for sample in iter_tar_fp8_samples(reader):  # type: ignore[arg-type]
-                        if not self.pool.put(sample, stop_event=self._stop_event):
-                            return
-                stream_ok = not self._stop_event.is_set()
-            except Exception as exc:
-                if self._stop_event.is_set():
-                    return
-                with self._stats_lock:
-                    self._last_error = str(exc)
-                logger.warning("Error streaming shard %s: %s (continuing)", shard_ref, exc)
-                self._stop_event.wait(1.0)
-            finally:
-                quarantined_now = False
-                fail_count = 0
+                shard_name = _shard_basename(shard_ref)
                 with self._queue_lock:
-                    if self._in_flight_shard == shard_ref:
-                        self._in_flight_shard = None
-                    if stream_ok:
-                        self._completed_shards.add(shard_name)
-                        self._failed_shard_counts.pop(shard_name, None)
-                    elif not self._stop_event.is_set():
-                        fail_count = self._failed_shard_counts.get(shard_name, 0) + 1
-                        self._failed_shard_counts[shard_name] = fail_count
-                        if fail_count >= self.max_shard_retries:
-                            self._quarantined_shards.add(shard_name)
-                            quarantined_now = True
-                if quarantined_now:
-                    logger.error(
-                        "Quarantining shard %s for remainder of current epoch after %d "
-                        "consecutive failures.",
-                        shard_name,
-                        fail_count,
-                    )
+                    shard_size = self._shard_sizes.get(shard_name, 0)
+                # Trigger prefetch ~64 MiB (~5-6s at 11 MiB/s) before EOF, or at 50% for small
+                # shards, so rclone startup (~3.5s) overlaps without long idle pipe waits.
+                prefetch_at = (
+                    max(shard_size // 2, shard_size - 64 * 1024 * 1024)
+                    if (self.source == "rclone" and shard_size > 0)
+                    else 0
+                )
+                streamed_bytes = 0
+                next_prefetch_check = prefetch_at
+                prefetch_started = False
 
-            if stream_ok:
-                with self._stats_lock:
-                    self._shards_read += 1
-                    self._last_error = None
-                self._save_state()
+                def _on_stream_bytes(
+                    nbytes: int,
+                    _prefetch_at: int = prefetch_at,
+                    _shard_size: int = shard_size,
+                ) -> None:
+                    nonlocal streamed_bytes, next_prefetch_check, prefetch_started
+                    self._bw.record(nbytes)
+                    streamed_bytes += nbytes
+                    if (
+                        not prefetch_started
+                        and _prefetch_at > 0
+                        and streamed_bytes >= next_prefetch_check
+                        and self._prefetched_rclone is None
+                    ):
+                        fill = self.pool.fill_ratio()
+                        remaining_bytes = max(0, _shard_size - streamed_bytes)
+                        free_to_high = (
+                            max(0.0, self._pacer.pace_high_fill - fill) * self.pool.max_ram_bytes
+                        )
+                        if fill < self._pacer.pace_mid_fill and remaining_bytes <= free_to_high:
+                            prefetch_started = True
+                            self._maybe_prefetch_next_rclone()
+                        else:
+                            next_prefetch_check = streamed_bytes + (4 * 1024 * 1024)
+
+                stream_ok = False
+                try:
+                    with self._open_shard_stream(shard_ref) as raw_stream:
+                        if self.source == "local_dir":
+                            reader: io.RawIOBase = _SpeedCountingReader(raw_stream, self._bw.record)
+                        else:
+                            reader = self._pacer.wrap_stream(
+                                raw_stream, _on_stream_bytes, stop_event=self._stop_event
+                            )
+                        for sample in iter_tar_fp8_samples(reader):  # type: ignore[arg-type]
+                            if not self.pool.put(sample, stop_event=self._stop_event):
+                                return
+                    stream_ok = not self._stop_event.is_set()
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    with self._stats_lock:
+                        self._last_error = str(exc)
+                    logger.warning("Error streaming shard %s: %s (continuing)", shard_ref, exc)
+                    self._stop_event.wait(1.0)
+                finally:
+                    if (
+                        self._prefetched_rclone is not None
+                        and self._prefetched_rclone[0] == shard_ref
+                    ):
+                        self._discard_prefetched_rclone()
+                    quarantined_now = False
+                    fail_count = 0
+                    with self._queue_lock:
+                        if self._in_flight_shard == shard_ref:
+                            self._in_flight_shard = None
+                        if stream_ok:
+                            self._completed_shards.add(shard_name)
+                            self._failed_shard_counts.pop(shard_name, None)
+                        elif not self._stop_event.is_set():
+                            fail_count = self._failed_shard_counts.get(shard_name, 0) + 1
+                            self._failed_shard_counts[shard_name] = fail_count
+                            if fail_count >= self.max_shard_retries:
+                                self._quarantined_shards.add(shard_name)
+                                quarantined_now = True
+                    if quarantined_now:
+                        logger.error(
+                            "Quarantining shard %s for remainder of current epoch after %d "
+                            "consecutive failures.",
+                            shard_name,
+                            fail_count,
+                        )
+
+                if stream_ok:
+                    with self._stats_lock:
+                        self._shards_read += 1
+                        self._last_error = None
+                    self._save_state()
+        finally:
+            self._discard_prefetched_rclone()
 
     def health_payload(self) -> dict[str, Any]:
         """Build JSON telemetry dict returned by `GET /health`."""
@@ -1074,7 +1251,9 @@ class RAMShardServer:
         with self._queue_lock:
             completed_in_epoch = len(self._completed_shards)
             quarantined_in_epoch = len(self._quarantined_shards)
-            queued_remaining = len(self._shard_queue)
+            queued_remaining = len(self._shard_queue) + (
+                1 if self._prefetched_shard is not None else 0
+            )
             with self._stats_lock:
                 pool_stats.update(
                     {
